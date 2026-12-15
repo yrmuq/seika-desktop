@@ -155,12 +155,10 @@ mod live {
         ) -> Result<Self, String> {
             let _ = livekit::webrtc::enable_zero_playout_delay();
 
-            let mut options = RoomOptions {
-                auto_subscribe: true,
-                adaptive_stream: false,
-                dynacast: true,
-                ..Default::default()
-            };
+            let mut options = RoomOptions::default();
+            options.auto_subscribe = true;
+            options.adaptive_stream = false;
+            options.dynacast = true;
 
             let e2ee_active = if !e2ee_key_b64.trim().is_empty()
                 && let Ok(key_bytes) = STANDARD.decode(e2ee_key_b64.trim())
@@ -539,7 +537,7 @@ mod live {
                 buffer_size: cpal::BufferSize::Default,
             };
             let stream = device.build_output_stream(
-                &config,
+                config,
                 move |data: &mut [f32], _| {
                     if let Ok(mut q) = mixer.lock() {
                         for out in data.iter_mut() {
@@ -621,7 +619,7 @@ mod live {
             let tx_cb = tx.clone();
 
             let stream = device.build_input_stream(
-                &config,
+                config,
                 move |data: &[f32], _| {
                     let muted = !thread_mic_on.load(Ordering::Relaxed);
                     let frames_in = data.len() / in_channels.max(1);
