@@ -1,5 +1,9 @@
+use std::path::Path;
+use std::time::Duration;
+
 use futures_util::StreamExt;
 use reqwest::Client;
+use reqwest::multipart::{Form, Part};
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use tokio_tungstenite::connect_async;
@@ -9,7 +13,7 @@ use uuid::Uuid;
 use crate::errors::{ClientError, ClientResult};
 use crate::models::{
     AuthChallenge, AuthSession, BotInfo, CallJoinInfo, ChatMessage, ChatSummary, GroupVote,
-    ServerMeta, UserInfo, WsEvent,
+    MessageAttachment, ServerMeta, UserInfo, WsEvent,
 };
 
 #[derive(Clone)]
@@ -169,9 +173,63 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-2001").await
     }
 
+    pub async fn upload_my_avatar(&self, path: &Path) -> ClientResult<serde_json::Value> {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", format!("read avatar failed: {e}")))?;
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("avatar.png")
+            .to_string();
+        let part = Part::bytes(bytes).file_name(filename);
+        let form = Form::new().part("avatar", part);
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url("/api/v1/users/me/avatar"))
+                    .multipart(form),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn upload_file(&self, chat_id: Uuid, path: &Path) -> ClientResult<MessageAttachment> {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", format!("read file failed: {e}")))?;
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("upload.bin")
+            .to_string();
+        let part = Part::bytes(bytes).file_name(filename);
+        let form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part("file", part);
+        let resp = self
+            .auth_header(self.http.post(self.url("/api/v1/files")).multipart(form))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
     pub async fn list_chats(&self) -> ClientResult<Vec<ChatSummary>> {
         let resp = self
             .auth_header(self.http.get(self.url("/api/v1/chats")))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn create_direct_chat(&self, peer_user_id: Uuid) -> ClientResult<ChatSummary> {
+        let resp = self
+            .auth_header(self.http.post(self.url("/api/v1/chats/direct")))
+            .json(&serde_json::json!({ "peer_user_id": peer_user_id }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
@@ -191,6 +249,36 @@ impl SeikaClient {
                 "governance_mode": governance_mode,
                 "member_ids": member_ids,
             }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn add_member(
+        &self,
+        chat_id: Uuid,
+        user_id: Uuid,
+    ) -> ClientResult<serde_json::Value> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/members"))),
+            )
+            .json(&serde_json::json!({ "user_id": user_id }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn add_bot(&self, chat_id: Uuid, bot_id: Uuid) -> ClientResult<serde_json::Value> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/bots"))),
+            )
+            .json(&serde_json::json!({ "bot_id": bot_id }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
@@ -231,12 +319,25 @@ impl SeikaClient {
     }
 
     pub async fn send_message(&self, chat_id: Uuid, content: &str) -> ClientResult<ChatMessage> {
+        self.send_message_with_attachments(chat_id, content, &[])
+            .await
+    }
+
+    pub async fn send_message_with_attachments(
+        &self,
+        chat_id: Uuid,
+        content: &str,
+        attachment_ids: &[Uuid],
+    ) -> ClientResult<ChatMessage> {
         let resp = self
             .auth_header(
                 self.http
                     .post(self.url(&format!("/api/v1/chats/{chat_id}/messages"))),
             )
-            .json(&serde_json::json!({ "content": content }))
+            .json(&serde_json::json!({
+                "content": content,
+                "attachment_ids": attachment_ids,
+            }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
@@ -269,6 +370,23 @@ impl SeikaClient {
                 "kind": "change_name",
                 "initial_name": initial_name,
             }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2002", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2002").await
+    }
+
+    pub async fn add_vote_name_option(
+        &self,
+        vote_id: Uuid,
+        value_text: &str,
+    ) -> ClientResult<GroupVote> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/votes/{vote_id}/options"))),
+            )
+            .json(&serde_json::json!({ "value_text": value_text }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2002", e.to_string()))?;
@@ -401,16 +519,22 @@ impl SeikaClient {
         let (tx, rx) = mpsc::unbounded_channel();
 
         tokio::spawn(async move {
-            if let Ok((stream, _)) = connect_async(&ws_url).await {
-                let (_, mut reader) = stream.split();
-                while let Some(Ok(msg)) = reader.next().await {
-                    if let Ok(text) = msg.into_text()
-                        && let Ok(ev) = serde_json::from_str::<WsEvent>(&text)
-                        && tx.send(ev).is_err()
-                    {
-                        break;
+            loop {
+                if tx.is_closed() {
+                    break;
+                }
+                if let Ok((stream, _)) = connect_async(&ws_url).await {
+                    let (_, mut reader) = stream.split();
+                    while let Some(Ok(msg)) = reader.next().await {
+                        if let Ok(text) = msg.into_text()
+                            && let Ok(ev) = serde_json::from_str::<WsEvent>(&text)
+                            && tx.send(ev).is_err()
+                        {
+                            return;
+                        }
                     }
                 }
+                tokio::time::sleep(Duration::from_secs(3)).await;
             }
         });
 

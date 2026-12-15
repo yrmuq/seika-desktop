@@ -12,17 +12,24 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+cpal = "0.18"
 futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+livekit = { version = "0.13", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
+smallvec = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
+v4l = "0.14"
 
 [profile.release]
 lto = "thin"

@@ -4,5 +4,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["livekit-rtc"]
+livekit-rtc = [
+    "dep:base64",
+    "dep:cpal",
+    "dep:futures-util",
+    "dep:image",
+    "dep:livekit",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:v4l",
+]
+
 [dependencies]
+base64 = { workspace = true, optional = true }
+cpal = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+livekit = { workspace = true, optional = true }
 serde.workspace = true
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+v4l = { workspace = true, optional = true }

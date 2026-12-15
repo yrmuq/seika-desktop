@@ -1,21 +1,25 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit,
+    ParentElement, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, px,
 };
+use image::{Frame, RgbaImage};
 use seika_core::client::SeikaClient;
 use seika_core::config::{AppConfig, LanguagePref, ThemePref};
 use seika_core::i18n::Localizer;
 use seika_core::models::{
     AuthChallenge, AuthSession, BotInfo, CallJoinInfo, ChatMessage, ChatSummary, GroupVote,
-    ServerMeta,
+    ServerMeta, UserInfo, WsEvent,
 };
-use seika_media::{
-    AudioSettings, MediaCapabilities, ScreenQualityPreset, build_audio_pipeline,
-    build_screen_share_pipeline, probe_capabilities,
-};
+use seika_media::rtc::{CallSnapshot, LiveCallSession};
+use seika_media::{AudioSettings, MediaCapabilities, ScreenQualityPreset, probe_capabilities};
+use smallvec::smallvec;
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
 use crate::theme::Palette;
@@ -48,6 +52,19 @@ enum AuthMode {
     Register,
 }
 
+struct RenderedVideoTile {
+    id: String,
+    label: String,
+    is_screen: bool,
+    seq: u64,
+    image: Arc<RenderImage>,
+}
+
+struct IncomingCallAlert {
+    chat_id: Uuid,
+    caller_name: String,
+}
+
 pub struct SeikaApp {
     rt: Arc<Runtime>,
     config: AppConfig,
@@ -68,16 +85,19 @@ pub struct SeikaApp {
     challenge: Option<AuthChallenge>,
     session: Option<AuthSession>,
     client: Option<SeikaClient>,
+    ws_rx: Option<UnboundedReceiver<WsEvent>>,
     status_banner: Option<String>,
     error_banner: Option<String>,
 
     // Main workspace state
     tab: ScreenTab,
+    users: Vec<UserInfo>,
     chats: Vec<ChatSummary>,
     selected_chat_id: Option<Uuid>,
     messages: Vec<ChatMessage>,
     votes: Vec<GroupVote>,
     bots: Vec<BotInfo>,
+    incoming_call: Option<IncomingCallAlert>,
 
     // Drafts & modals
     message_draft: String,
@@ -88,17 +108,18 @@ pub struct SeikaApp {
     new_bot_webhook: String,
     last_bot_secret_notice: Option<String>,
     show_owner_leave_prompt: bool,
+    show_dm_picker: bool,
 
-    // Call & screen-sharing state
+    // Live WebRTC call & GPU video rendering state
     active_call: Option<CallJoinInfo>,
-    mic_enabled: bool,
-    cam_enabled: bool,
-    screen_sharing: bool,
-    active_pipeline_preview: Option<String>,
+    live_session: Option<LiveCallSession>,
+    call_snapshot: CallSnapshot,
+    video_tiles: HashMap<String, RenderedVideoTile>,
+    retired_images: Vec<Arc<RenderImage>>,
 }
 
 impl SeikaApp {
-    pub fn new(rt: Arc<Runtime>) -> Self {
+    pub fn new(rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
         let i18n = Localizer::load(config.language);
         let media = probe_capabilities();
@@ -110,6 +131,30 @@ impl SeikaApp {
         };
         let server_url_input = config.server_url.clone();
         let username_input = config.saved_username.clone();
+
+        // Periodic foreground tick for live WebSocket events and 30+ FPS video tile updates
+        cx.spawn(async move |this, cx| {
+            loop {
+                let in_call = this
+                    .read_with(cx, |app, _| app.live_session.is_some())
+                    .unwrap_or(false);
+                let delay = if in_call {
+                    Duration::from_millis(33)
+                } else {
+                    Duration::from_millis(200)
+                };
+                cx.background_executor().timer(delay).await;
+                let ok = this.update(cx, |app, cx| {
+                    if app.poll_live_state() {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         Self {
             rt,
@@ -129,14 +174,17 @@ impl SeikaApp {
             challenge: None,
             session: None,
             client: None,
+            ws_rx: None,
             status_banner: None,
             error_banner: None,
             tab: ScreenTab::Chats,
+            users: Vec::new(),
             chats: Vec::new(),
             selected_chat_id: None,
             messages: Vec::new(),
             votes: Vec::new(),
             bots: Vec::new(),
+            incoming_call: None,
             message_draft: String::new(),
             new_group_name: String::new(),
             new_group_mode: "owner".to_string(),
@@ -145,11 +193,141 @@ impl SeikaApp {
             new_bot_webhook: String::new(),
             last_bot_secret_notice: None,
             show_owner_leave_prompt: false,
+            show_dm_picker: false,
             active_call: None,
-            mic_enabled: true,
-            cam_enabled: false,
-            screen_sharing: false,
-            active_pipeline_preview: None,
+            live_session: None,
+            call_snapshot: CallSnapshot::default(),
+            video_tiles: HashMap::new(),
+            retired_images: Vec::new(),
+        }
+    }
+
+    fn poll_live_state(&mut self) -> bool {
+        let mut changed = false;
+
+        // 1. Drain live WebSocket events
+        let mut ws_events = Vec::new();
+        if let Some(rx) = self.ws_rx.as_mut() {
+            while let Ok(ev) = rx.try_recv() {
+                ws_events.push(ev);
+            }
+        }
+        for ev in ws_events {
+            changed = true;
+            self.apply_ws_event(ev);
+        }
+
+        // 2. Refresh live LiveKit snapshot and video/screen frames
+        if let Some(session) = &self.live_session {
+            let snap = session.snapshot();
+            if snap.connected != self.call_snapshot.connected
+                || snap.participants.len() != self.call_snapshot.participants.len()
+                || snap.status_text != self.call_snapshot.status_text
+                || snap.error_text != self.call_snapshot.error_text
+            {
+                changed = true;
+            }
+            self.call_snapshot = snap;
+
+            let latest = session.latest_frames();
+            let active_ids: Vec<String> = latest.iter().map(|f| f.id.clone()).collect();
+            let stale_keys: Vec<String> = self
+                .video_tiles
+                .keys()
+                .filter(|k| !active_ids.contains(k))
+                .cloned()
+                .collect();
+            for key in stale_keys {
+                if let Some(old) = self.video_tiles.remove(&key) {
+                    self.retired_images.push(old.image);
+                    changed = true;
+                }
+            }
+
+            for frame in latest {
+                let already_latest = self
+                    .video_tiles
+                    .get(&frame.id)
+                    .map(|t| t.seq == frame.seq)
+                    .unwrap_or(false);
+                if already_latest {
+                    continue;
+                }
+                if let Some(rgba) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra) {
+                    let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
+                    if let Some(old) = self.video_tiles.insert(
+                        frame.id.clone(),
+                        RenderedVideoTile {
+                            id: frame.id,
+                            label: frame.label,
+                            is_screen: frame.is_screen,
+                            seq: frame.seq,
+                            image: render_img,
+                        },
+                    ) {
+                        self.retired_images.push(old.image);
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        changed
+    }
+
+    fn apply_ws_event(&mut self, ev: WsEvent) {
+        match ev.event_type.as_str() {
+            "message.created" => {
+                if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload)
+                    && self.selected_chat_id == Some(msg.chat_id)
+                    && !self.messages.iter().any(|m| m.id == msg.id)
+                {
+                    self.messages.push(msg);
+                }
+            }
+            "message.updated" => {
+                if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload)
+                    && let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg.id)
+                {
+                    existing.content = msg.content;
+                    existing.buttons = msg.buttons;
+                }
+            }
+            "chat.created" | "chat.updated" | "chat.member_joined" | "chat.member_left" => {
+                self.refresh_workspace();
+            }
+            "vote.created" | "vote.updated" | "vote.resolved" => {
+                self.refresh_selected_chat();
+            }
+            "call.ringing" => {
+                if let Some(cid_str) = ev.payload.get("chat_id").and_then(|v| v.as_str())
+                    && let Ok(chat_id) = Uuid::parse_str(cid_str)
+                {
+                    let caller_name = ev
+                        .payload
+                        .get("caller_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Someone")
+                        .to_string();
+                    self.incoming_call = Some(IncomingCallAlert {
+                        chat_id,
+                        caller_name,
+                    });
+                }
+            }
+            "call.ended" => {
+                if let Some(cid_str) = ev.payload.get("chat_id").and_then(|v| v.as_str())
+                    && let Ok(cid) = Uuid::parse_str(cid_str)
+                    && self
+                        .incoming_call
+                        .as_ref()
+                        .map(|a| a.chat_id == cid)
+                        .unwrap_or(false)
+                {
+                    self.incoming_call = None;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -168,21 +346,47 @@ impl SeikaApp {
         self.screen_preset = preset;
         self.config.screen_preset = preset.id().to_string();
         let _ = self.config.save();
-        if self.screen_sharing {
-            self.active_pipeline_preview = Some(build_screen_share_pipeline(
-                self.media.display,
-                self.media.preferred_encoder,
-                self.screen_preset,
-                None,
-            ));
+        if self.call_snapshot.screen_sharing
+            && let Some(session) = self.live_session.as_mut()
+        {
+            if let Err(e) = self.rt.block_on(session.set_screen_sharing(true, preset)) {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
+                );
+            } else {
+                self.call_snapshot = session.snapshot();
+            }
         }
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+
+        if ctrl && key == "v" {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+                && let Some(target) = self.active_input_mut()
+            {
+                target.push_str(text.trim_end_matches(['\r', '\n']));
+                cx.notify();
+            }
+            return;
+        }
+        if ctrl && key == "c" {
+            if let Some(target) = self.active_input_ref()
+                && !target.is_empty()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(target.to_string()));
+            }
+            return;
+        }
+
         if key == "escape" {
             self.active_field = ActiveField::None;
             self.show_owner_leave_prompt = false;
+            self.show_dm_picker = false;
             cx.notify();
             return;
         }
@@ -215,6 +419,22 @@ impl SeikaApp {
             target.push(' ');
         }
         cx.notify();
+    }
+
+    fn active_input_ref(&self) -> Option<&str> {
+        match self.active_field {
+            ActiveField::ServerUrl => Some(&self.server_url_input),
+            ActiveField::Username => Some(&self.username_input),
+            ActiveField::Password => None,
+            ActiveField::InviteCode => Some(&self.invite_input),
+            ActiveField::TotpCode => Some(&self.totp_input),
+            ActiveField::MessageDraft => Some(&self.message_draft),
+            ActiveField::GroupName => Some(&self.new_group_name),
+            ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
+            ActiveField::BotName => Some(&self.new_bot_name),
+            ActiveField::BotWebhookUrl => Some(&self.new_bot_webhook),
+            ActiveField::None => None,
+        }
     }
 
     fn active_input_mut(&mut self) -> Option<&mut String> {
@@ -327,7 +547,7 @@ impl SeikaApp {
                 client.set_access_token(Some(session.access_token.clone()));
                 self.config.refresh_token = Some(session.refresh_token.clone());
                 let _ = self.config.save();
-                let _ = client.spawn_websocket();
+                self.ws_rx = client.spawn_websocket().ok();
                 self.session = Some(session);
                 self.challenge = None;
                 self.totp_input.clear();
@@ -347,6 +567,9 @@ impl SeikaApp {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if let Ok(users) = self.rt.block_on(client.list_users("")) {
+            self.users = users;
+        }
         if let Ok(chats) = self.rt.block_on(client.list_chats()) {
             if self.selected_chat_id.is_none() {
                 self.selected_chat_id = chats.first().map(|c| c.id);
@@ -382,7 +605,94 @@ impl SeikaApp {
         match self.rt.block_on(client.send_message(chat_id, &text)) {
             Ok(msg) => {
                 self.message_draft.clear();
-                self.messages.push(msg);
+                if !self.messages.iter().any(|m| m.id == msg.id) {
+                    self.messages.push(msg);
+                }
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn attach_and_send_file(&mut self) {
+        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new().pick_file() else {
+            return;
+        };
+        match self.rt.block_on(client.upload_file(chat_id, &path)) {
+            Ok(att) => {
+                let caption = if self.message_draft.trim().is_empty() {
+                    format!("Uploaded {}", att.filename)
+                } else {
+                    self.message_draft.trim().to_string()
+                };
+                match self.rt.block_on(client.send_message_with_attachments(
+                    chat_id,
+                    &caption,
+                    &[att.id],
+                )) {
+                    Ok(msg) => {
+                        self.message_draft.clear();
+                        if !self.messages.iter().any(|m| m.id == msg.id) {
+                            self.messages.push(msg);
+                        }
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(
+                            self.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn upload_user_avatar(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+            .pick_file()
+        else {
+            return;
+        };
+        match self.rt.block_on(client.upload_my_avatar(&path)) {
+            Ok(_) => self.status_banner = Some("Avatar updated".to_string()),
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn open_or_create_dm(&mut self, peer_user_id: Uuid) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match self.rt.block_on(client.create_direct_chat(peer_user_id)) {
+            Ok(chat) => {
+                self.show_dm_picker = false;
+                self.selected_chat_id = Some(chat.id);
+                if !self.chats.iter().any(|c| c.id == chat.id) {
+                    self.chats.insert(0, chat);
+                }
+                self.refresh_selected_chat();
             }
             Err(e) => {
                 self.error_banner = Some(
@@ -428,10 +738,19 @@ impl SeikaApp {
         if name.is_empty() {
             return;
         }
-        match self.rt.block_on(client.create_name_vote(chat_id, &name)) {
-            Ok(vote) => {
+        let open_name_vote = self
+            .votes
+            .iter()
+            .find(|v| v.status == "open" && v.kind == "change_name")
+            .map(|v| v.id);
+        let res = match open_name_vote {
+            Some(vid) => self.rt.block_on(client.add_vote_name_option(vid, &name)),
+            None => self.rt.block_on(client.create_name_vote(chat_id, &name)),
+        };
+        match res {
+            Ok(_) => {
                 self.vote_name_draft.clear();
-                self.votes.insert(0, vote);
+                self.refresh_selected_chat();
             }
             Err(e) => {
                 self.error_banner = Some(
@@ -574,14 +893,38 @@ impl SeikaApp {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
+        self.error_banner = None;
+        if self.live_session.is_some() {
+            self.leave_active_call();
+        }
         match self.rt.block_on(client.start_or_join_call(chat_id)) {
             Ok(call) => {
-                self.active_call = Some(call);
-                self.status_banner = Some(format!(
-                    "Call active ({} | {})",
-                    self.media.preferred_encoder.label(),
-                    build_audio_pipeline(&self.audio)
-                ));
+                match self.rt.block_on(LiveCallSession::connect(
+                    &call.livekit_url,
+                    &call.livekit_token,
+                    &call.e2ee_key_b64,
+                    &call.room_name,
+                    self.audio.clone(),
+                    self.screen_preset,
+                )) {
+                    Ok(session) => {
+                        self.call_snapshot = session.snapshot();
+                        self.live_session = Some(session);
+                        self.active_call = Some(call);
+                        self.incoming_call = None;
+                        self.status_banner = Some(format!(
+                            "LiveKit call connected ({})",
+                            self.call_snapshot.status_text
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = self.rt.block_on(client.leave_call(chat_id));
+                        self.error_banner = Some(
+                            self.i18n
+                                .t_fmt(58, &[("code", "SEIKA-DESK-4001"), ("message", &e)]),
+                        );
+                    }
+                }
             }
             Err(e) => {
                 self.error_banner = Some(
@@ -593,36 +936,65 @@ impl SeikaApp {
     }
 
     fn leave_active_call(&mut self) {
-        let (Some(client), Some(call)) = (self.client.clone(), self.active_call.take()) else {
-            return;
-        };
-        let _ = self.rt.block_on(client.leave_call(call.chat_id));
-        self.screen_sharing = false;
-        self.active_pipeline_preview = None;
+        if let Some(session) = self.live_session.take() {
+            self.rt.block_on(session.disconnect());
+        }
+        for (_, tile) in self.video_tiles.drain() {
+            self.retired_images.push(tile.image);
+        }
+        self.call_snapshot = CallSnapshot::default();
+        if let (Some(client), Some(call)) = (self.client.clone(), self.active_call.take()) {
+            let _ = self.rt.block_on(client.leave_call(call.chat_id));
+        }
+    }
+
+    fn toggle_mic(&mut self) {
+        if let Some(session) = &self.live_session {
+            let next = !self.call_snapshot.mic_enabled;
+            session.set_mic_enabled(next);
+            self.call_snapshot = session.snapshot();
+        }
+    }
+
+    fn toggle_cam(&mut self) {
+        if let Some(session) = self.live_session.as_mut() {
+            let next = !self.call_snapshot.cam_enabled;
+            if let Err(e) = self.rt.block_on(session.set_cam_enabled(next)) {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
+                );
+            }
+            self.call_snapshot = session.snapshot();
+        }
     }
 
     fn toggle_screen_share(&mut self) {
-        self.screen_sharing = !self.screen_sharing;
-        if self.screen_sharing {
-            self.active_pipeline_preview = Some(build_screen_share_pipeline(
-                self.media.display,
-                self.media.preferred_encoder,
-                self.screen_preset,
-                None,
-            ));
-        } else {
-            self.active_pipeline_preview = None;
+        if let Some(session) = self.live_session.as_mut() {
+            let next = !self.call_snapshot.screen_sharing;
+            if let Err(e) = self
+                .rt
+                .block_on(session.set_screen_sharing(next, self.screen_preset))
+            {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
+                );
+            }
+            self.call_snapshot = session.snapshot();
         }
     }
 
     fn sign_out(&mut self) {
+        self.leave_active_call();
         self.session = None;
         self.challenge = None;
-        self.active_call = None;
+        self.ws_rx = None;
         self.chats.clear();
         self.messages.clear();
         self.votes.clear();
         self.bots.clear();
+        self.users.clear();
         self.config.refresh_token = None;
         let _ = self.config.save();
     }
@@ -723,14 +1095,19 @@ impl SeikaApp {
 
         if let Some(ch) = &self.challenge {
             if let Some(secret) = &ch.totp_secret {
+                let secret_copy = secret.clone();
                 card = card.child(
                     div()
+                        .id("copy-totp-secret")
                         .p(px(10.0))
                         .rounded(px(8.0))
                         .bg(pal.surface_alt)
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(secret_copy.clone()));
+                        }))
                         .child(
                             div()
                                 .text_xs()
@@ -904,9 +1281,8 @@ impl SeikaApp {
             .selected_chat_id
             .and_then(|id| self.chats.iter().find(|c| c.id == id));
 
-        // Left sidebar
         let mut sidebar = div()
-            .w(px(260.0))
+            .w(px(270.0))
             .h_full()
             .p(px(12.0))
             .bg(pal.sidebar)
@@ -988,7 +1364,60 @@ impl SeikaApp {
                             }))
                             .child(self.i18n.t(18).to_string()),
                     ),
+            )
+            .child(
+                div()
+                    .id("btn-toggle-dm-picker")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .text_xs()
+                    .text_color(pal.text)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_dm_picker = !this.show_dm_picker;
+                        cx.notify();
+                    }))
+                    .child(format!("+ {}", self.i18n.t(13))),
             );
+
+        if self.show_dm_picker {
+            let me_id = self.session.as_ref().map(|s| s.user.id);
+            let mut dm_box = div()
+                .p(px(6.0))
+                .rounded(px(6.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.accent)
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            for (idx, u) in self.users.iter().enumerate() {
+                if Some(u.id) == me_id {
+                    continue;
+                }
+                let uid = u.id;
+                let dot = if u.online { "● " } else { "○ " };
+                dm_box = dm_box.child(
+                    div()
+                        .id(("dm-user", idx))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(pal.surface_alt)
+                        .text_xs()
+                        .text_color(pal.text)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_or_create_dm(uid);
+                            cx.notify();
+                        }))
+                        .child(format!("{dot}{} (@{})", u.display_name, u.username)),
+                );
+            }
+            sidebar = sidebar.child(dm_box);
+        }
 
         for (idx, chat) in self.chats.iter().enumerate() {
             let cid = chat.id;
@@ -1001,6 +1430,11 @@ impl SeikaApp {
                 " [Vote]"
             } else if chat.kind == "group" {
                 " [Owner]"
+            } else {
+                ""
+            };
+            let call_dot = if chat.active_call_id.is_some() {
+                " [LIVE]"
             } else {
                 ""
             };
@@ -1020,7 +1454,7 @@ impl SeikaApp {
                         this.refresh_selected_chat();
                         cx.notify();
                     }))
-                    .child(format!("{title}{badge}")),
+                    .child(format!("{title}{badge}{call_dot}")),
             );
         }
 
@@ -1114,7 +1548,6 @@ impl SeikaApp {
                 ),
         );
 
-        // Main center content
         let main_pane = match self.tab {
             ScreenTab::Chats => self
                 .render_chat_pane(selected_chat, pal, cx)
@@ -1137,6 +1570,71 @@ impl SeikaApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut root = div().size_full().flex().flex_col().gap(px(10.0));
+
+        if let Some(err) = &self.error_banner {
+            root = root.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(pal.danger)
+                    .text_color(pal.danger)
+                    .text_xs()
+                    .child(err.clone()),
+            );
+        }
+
+        if let Some(ring) = &self.incoming_call {
+            let cid = ring.chat_id;
+            root = root.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(pal.success)
+                    .text_color(pal.accent_text)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(format!("Incoming call from {}", ring.caller_name))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("btn-accept-ring")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(pal.bg)
+                                    .text_color(pal.text)
+                                    .text_xs()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_chat_id = Some(cid);
+                                        this.refresh_selected_chat();
+                                        this.start_or_join_call();
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(20).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-dismiss-ring")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(pal.danger)
+                                    .text_color(pal.accent_text)
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.incoming_call = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    ),
+            );
+        }
 
         // Call & Screen Share Control Bar
         let mut call_bar = div()
@@ -1172,19 +1670,19 @@ impl SeikaApp {
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
-                        .bg(if self.mic_enabled {
+                        .bg(if self.call_snapshot.mic_enabled {
                             pal.success
                         } else {
                             pal.surface_alt
                         })
-                        .text_color(if self.mic_enabled {
+                        .text_color(if self.call_snapshot.mic_enabled {
                             pal.accent_text
                         } else {
                             pal.text
                         })
                         .text_xs()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.mic_enabled = !this.mic_enabled;
+                            this.toggle_mic();
                             cx.notify();
                         }))
                         .child(self.i18n.t(25).to_string()),
@@ -1195,19 +1693,19 @@ impl SeikaApp {
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
-                        .bg(if self.cam_enabled {
+                        .bg(if self.call_snapshot.cam_enabled {
                             pal.accent
                         } else {
                             pal.surface_alt
                         })
-                        .text_color(if self.cam_enabled {
+                        .text_color(if self.call_snapshot.cam_enabled {
                             pal.accent_text
                         } else {
                             pal.text
                         })
                         .text_xs()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.cam_enabled = !this.cam_enabled;
+                            this.toggle_cam();
                             cx.notify();
                         }))
                         .child(self.i18n.t(24).to_string()),
@@ -1218,12 +1716,12 @@ impl SeikaApp {
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
-                        .bg(if self.screen_sharing {
+                        .bg(if self.call_snapshot.screen_sharing {
                             pal.accent
                         } else {
                             pal.surface_alt
                         })
-                        .text_color(if self.screen_sharing {
+                        .text_color(if self.call_snapshot.screen_sharing {
                             pal.accent_text
                         } else {
                             pal.text
@@ -1233,7 +1731,7 @@ impl SeikaApp {
                             this.toggle_screen_share();
                             cx.notify();
                         }))
-                        .child(if self.screen_sharing {
+                        .child(if self.call_snapshot.screen_sharing {
                             self.i18n.t(23).to_string()
                         } else {
                             self.i18n.t(22).to_string()
@@ -1257,7 +1755,6 @@ impl SeikaApp {
             );
         }
 
-        // Screen quality presets: Low / Medium / High / Original
         for (preset, label_id) in [
             (ScreenQualityPreset::Low, 27u32),
             (ScreenQualityPreset::Medium, 28u32),
@@ -1316,19 +1813,86 @@ impl SeikaApp {
 
         root = root.child(call_bar);
 
-        if let Some(pipe) = &self.active_pipeline_preview {
-            root = root.child(
-                div()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(pal.badge_bg)
-                    .text_xs()
-                    .text_color(pal.text)
-                    .child(format!("Screen pipeline: {pipe}")),
-            );
+        // Live GPU Video & Screen-Share Stage
+        if self.active_call.is_some() {
+            let mut stage = div()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.accent)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child(format!(
+                            "{} | Participants: {} | Preset: {}",
+                            self.call_snapshot.status_text,
+                            self.call_snapshot.participants.len() + 1,
+                            self.screen_preset.id()
+                        ))
+                        .child(if self.call_snapshot.e2ee_active {
+                            "E2EE: AES-GCM"
+                        } else {
+                            "DTLS-SRTP"
+                        }),
+                );
+
+            if let Some(call_err) = &self.call_snapshot.error_text {
+                stage = stage.child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.danger)
+                        .child(call_err.clone()),
+                );
+            }
+
+            if !self.video_tiles.is_empty() {
+                let mut tiles_vec: Vec<&RenderedVideoTile> = self.video_tiles.values().collect();
+                tiles_vec.sort_by(|a, b| b.is_screen.cmp(&a.is_screen).then(a.id.cmp(&b.id)));
+
+                let mut grid = div().flex().flex_wrap().gap(px(8.0));
+                for tile in tiles_vec {
+                    let tile_h = if tile.is_screen { px(320.0) } else { px(180.0) };
+                    let tile_w = if tile.is_screen { px(580.0) } else { px(280.0) };
+                    grid = grid.child(
+                        div()
+                            .w(tile_w)
+                            .rounded(px(8.0))
+                            .bg(pal.bg)
+                            .border_1()
+                            .border_color(pal.border)
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                img(tile.image.clone())
+                                    .w_full()
+                                    .h(tile_h)
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .child(tile.label.clone()),
+                            ),
+                    );
+                }
+                stage = stage.child(grid);
+            }
+
+            root = root.child(stage);
         }
 
-        // Owner leave decision modal (transfer to recently active member OR convert to communist)
+        // Owner leave decision modal
         if self.show_owner_leave_prompt
             && let Some(chat) = selected
         {
@@ -1391,7 +1955,7 @@ impl SeikaApp {
             root = root.child(modal);
         }
 
-        // Communist votes panel when active group is communist
+        // Communist votes panel
         if let Some(chat) = selected
             && chat.governance_mode == "communist"
         {
@@ -1485,7 +2049,7 @@ impl SeikaApp {
             root = root.child(vpanel);
         }
 
-        // Messages list with interactive bot buttons
+        // Messages list with attachments & interactive bot buttons
         let mut feed = div()
             .flex_1()
             .p(px(10.0))
@@ -1516,6 +2080,23 @@ impl SeikaApp {
                         .text_color(pal.text)
                         .child(msg.content.clone()),
                 );
+
+            if !msg.attachments.is_empty() {
+                let mut arow = div().flex().gap(px(6.0));
+                for att in &msg.attachments {
+                    arow = arow.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(pal.badge_bg)
+                            .text_xs()
+                            .text_color(pal.text)
+                            .child(format!("{} ({} B)", att.filename, att.size_bytes)),
+                    );
+                }
+                mbox = mbox.child(arow);
+            }
 
             if !msg.buttons.is_empty() {
                 let mut brow = div().flex().gap(px(6.0));
@@ -1560,6 +2141,23 @@ impl SeikaApp {
                 .flex()
                 .items_end()
                 .gap(px(8.0))
+                .child(
+                    div()
+                        .id("btn-attach-file")
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(pal.surface_alt)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_color(pal.text)
+                        .text_sm()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.attach_and_send_file();
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(33).to_string()),
+                )
                 .child(div().flex_1().child(self.render_input_box(
                     "input-message",
                     self.i18n.t(31).to_string(),
@@ -1637,13 +2235,18 @@ impl SeikaApp {
             );
 
         if let Some(secret_note) = &self.last_bot_secret_notice {
+            let copy_val = secret_note.clone();
             root = root.child(
                 div()
+                    .id("copy-bot-secret")
                     .p(px(10.0))
                     .rounded(px(6.0))
                     .bg(pal.badge_bg)
                     .text_xs()
                     .text_color(pal.text)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
+                    }))
                     .child(secret_note.clone()),
             );
         }
@@ -1956,6 +2559,23 @@ impl SeikaApp {
                                         cx.notify();
                                     }))
                                     .child(self.i18n.t(56).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-upload-avatar")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(pal.surface_alt)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .text_color(pal.text)
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.upload_user_avatar();
+                                        cx.notify();
+                                    }))
+                                    .child("Avatar"),
                             ),
                     ),
             )
@@ -1980,6 +2600,11 @@ impl SeikaApp {
 
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Release GPU textures for replaced video frames to keep VRAM usage flat
+        for old in self.retired_images.drain(..) {
+            let _ = window.drop_image(old);
+        }
+
         let system_dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark

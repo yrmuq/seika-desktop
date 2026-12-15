@@ -1,13 +1,18 @@
 #!/bin/sh
 set -eu
 
-if ! command -v cmake >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1 || ! pkg-config --exists xkbcommon-x11 fontconfig libxcb; then
-    sh shared-ci/desktop/install.sh cmake g++ pkg-config \
+if ! command -v clang++ >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1 || ! pkg-config --exists xkbcommon-x11 fontconfig libxcb alsa glib-2.0 xcomposite xdamage xfixes xrandr gbm libdrm; then
+    sh shared-ci/desktop/install.sh clang cmake g++ pkg-config \
+        libasound2-dev libglib2.0-dev libdrm-dev libgbm-dev \
         libvulkan-dev libfontconfig1-dev libfreetype-dev \
         libxkbcommon-dev libxkbcommon-x11-dev \
         libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
-        libwayland-dev libxcursor-dev libxi-dev libssl-dev desktop-file-utils
+        libwayland-dev libxcursor-dev libxi-dev libxcomposite-dev libxdamage-dev \
+        libxfixes-dev libxrandr-dev libxext-dev libssl-dev desktop-file-utils
 fi
+
+export CC=clang
+export CXX=clang++
 
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
