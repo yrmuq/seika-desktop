@@ -1,11 +1,13 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit,
-    ParentElement, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Window, div, img, px,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, Pixels,
+    Point, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    UTF16Selection, Window, canvas, div, img, px,
 };
 use image::{Frame, RgbaImage};
 use seika_core::client::SeikaClient;
@@ -67,6 +69,7 @@ struct IncomingCallAlert {
 
 pub struct SeikaApp {
     rt: Arc<Runtime>,
+    focus_handle: FocusHandle,
     config: AppConfig,
     i18n: Localizer,
     media: MediaCapabilities,
@@ -120,7 +123,9 @@ pub struct SeikaApp {
 }
 
 impl SeikaApp {
-    pub fn new(rt: Arc<Runtime>, cx: &mut Context<Self>) -> Self {
+    pub fn new(rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
         let config = AppConfig::load();
         let i18n = Localizer::load(config.language);
         let media = probe_capabilities();
@@ -159,6 +164,7 @@ impl SeikaApp {
 
         Self {
             rt,
+            focus_handle,
             config,
             i18n,
             media,
@@ -366,7 +372,7 @@ impl SeikaApp {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
 
-        if ctrl && key == "v" {
+        if ctrl && (key == "v" || key == "м") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
                 && let Some(target) = self.active_input_mut()
@@ -374,14 +380,45 @@ impl SeikaApp {
                 target.push_str(text.trim_end_matches(['\r', '\n']));
                 cx.notify();
             }
+            cx.stop_propagation();
             return;
         }
-        if ctrl && key == "c" {
+        if ctrl && (key == "c" || key == "с") {
             if let Some(target) = self.active_input_ref()
                 && !target.is_empty()
             {
                 cx.write_to_clipboard(ClipboardItem::new_string(target.to_string()));
             }
+            cx.stop_propagation();
+            return;
+        }
+        if ctrl && (key == "u" || key == "г" || key == "backspace") {
+            if let Some(target) = self.active_input_mut() {
+                target.clear();
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if key == "tab" {
+            self.active_field = match self.active_field {
+                ActiveField::ServerUrl => ActiveField::Username,
+                ActiveField::Username => ActiveField::Password,
+                ActiveField::Password => {
+                    if self.auth_mode == AuthMode::Register {
+                        ActiveField::InviteCode
+                    } else {
+                        ActiveField::ServerUrl
+                    }
+                }
+                ActiveField::InviteCode => ActiveField::ServerUrl,
+                ActiveField::BotName => ActiveField::BotWebhookUrl,
+                ActiveField::BotWebhookUrl => ActiveField::BotName,
+                other => other,
+            };
+            cx.notify();
+            cx.stop_propagation();
             return;
         }
 
@@ -390,11 +427,13 @@ impl SeikaApp {
             self.show_owner_leave_prompt = false;
             self.show_dm_picker = false;
             cx.notify();
+            cx.stop_propagation();
             return;
         }
         if key == "enter" {
             match self.active_field {
                 ActiveField::ServerUrl => self.connect_server(),
+                ActiveField::Username => self.active_field = ActiveField::Password,
                 ActiveField::Password | ActiveField::InviteCode => self.submit_auth(),
                 ActiveField::TotpCode => self.submit_totp(),
                 ActiveField::MessageDraft => self.send_current_message(),
@@ -404,23 +443,17 @@ impl SeikaApp {
                 _ => {}
             }
             cx.notify();
+            cx.stop_propagation();
             return;
         }
-
-        let Some(target) = self.active_input_mut() else {
-            return;
-        };
 
         if key == "backspace" {
-            target.pop();
-        } else if let Some(ch) = &event.keystroke.key_char {
-            if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
-                target.push_str(ch);
+            if let Some(target) = self.active_input_mut() {
+                target.pop();
+                cx.notify();
             }
-        } else if key == "space" {
-            target.push(' ');
+            cx.stop_propagation();
         }
-        cx.notify();
     }
 
     fn active_input_ref(&self) -> Option<&str> {
@@ -1046,11 +1079,14 @@ impl SeikaApp {
                     .border_color(if active { pal.accent } else { pal.border })
                     .text_color(pal.text)
                     .min_h(px(34.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.active_field = field;
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }))
-                    .child(if shown.is_empty() {
+                    .child(if active {
+                        SharedString::from(format!("{shown}|"))
+                    } else if shown.is_empty() {
                         SharedString::from(" ")
                     } else {
                         SharedString::from(shown)
@@ -2628,6 +2664,106 @@ impl SeikaApp {
     }
 }
 
+impl Focusable for SeikaApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for SeikaApp {
+    fn text_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self
+            .active_input_mut()
+            .map(|s| s.encode_utf16().count())
+            .unwrap_or(0);
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.active_input_mut() {
+            let cleaned = text.trim_end_matches(['\r', '\n']);
+            if !cleaned.is_empty() {
+                target.push_str(cleaned);
+                cx.notify();
+            }
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target) = self.active_input_mut() {
+            let cleaned = new_text.trim_end_matches(['\r', '\n']);
+            if !cleaned.is_empty() {
+                target.push_str(cleaned);
+                cx.notify();
+            }
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.active_field != ActiveField::None
+    }
+}
+
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Release GPU textures for replaced video frames to keep VRAM usage flat
@@ -2647,13 +2783,31 @@ impl Render for SeikaApp {
             self.render_auth_view(pal, cx).into_any_element()
         };
 
+        let view = cx.entity();
+        let focus_handle = self.focus_handle.clone();
+
         div()
             .size_full()
             .bg(pal.bg)
             .text_color(pal.text)
+            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event, _, cx| {
                 this.handle_key_down(event, cx);
             }))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus_handle,
+                            ElementInputHandler::new(bounds, view),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
             .child(body)
     }
 }

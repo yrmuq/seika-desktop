@@ -58,7 +58,11 @@ fn main() {
                 app_id: Some("io.github.yrmuq.Seika".to_string()),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| SeikaApp::new(rt_clone, cx)),
+            move |window, cx| {
+                let view = cx.new(|cx| SeikaApp::new(rt_clone, window, cx));
+                cx.activate(true);
+                view
+            },
         )
         .detach();
     });
