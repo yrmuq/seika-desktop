@@ -10,9 +10,9 @@ case "$arch" in
     *) printf 'Unsupported architecture: %s\n' "$arch" >&2; exit 1 ;;
 esac
 
-if ! command -v clang++ >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1 || ! command -v patchelf >/dev/null 2>&1 || ! pkg-config --exists xkbcommon-x11 fontconfig libxcb alsa glib-2.0 xcomposite xdamage xfixes xrandr gbm libdrm; then
+if ! command -v clang++ >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1 || ! command -v patchelf >/dev/null 2>&1 || ! pkg-config --exists xkbcommon-x11 fontconfig libxcb alsa glib-2.0 libva xcomposite xdamage xfixes xrandr gbm libdrm; then
     sh shared-ci/desktop/install.sh clang cmake g++ patchelf pkg-config \
-        libasound2-dev libglib2.0-dev libdrm-dev libgbm-dev \
+        libasound2-dev libglib2.0-dev libdrm-dev libgbm-dev libva-dev \
         libvulkan-dev libfontconfig1-dev libfreetype-dev \
         libxkbcommon-dev libxkbcommon-x11-dev \
         libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
@@ -47,13 +47,6 @@ for library in libxkbcommon.so.0 libxcb-xkb.so.1; do
 done
 install -m 644 /usr/share/doc/libxkbcommon-x11-0/copyright "$notices/libxkbcommon-COPYRIGHT"
 install -m 644 /usr/share/doc/libxcb-xkb1/copyright "$notices/libxcb-COPYRIGHT"
-
-# Bundle small non-excluded X11 capture extensions required by libwebrtc when absent in minimal containers
-for xlib in libXcomposite.so.1 libXdamage.so.1 libXfixes.so.3 libXext.so.6 libXrandr.so.2 libXrender.so.1; do
-    if [ -f "/usr/lib/x86_64-linux-gnu/$xlib" ] && ! sh shared-ci/desktop/excluded-library.sh "$xlib"; then
-        install -D -m 644 "/usr/lib/x86_64-linux-gnu/$xlib" "$app_root/usr/lib/$xlib"
-    fi
-done
 
 patchelf --set-rpath '$ORIGIN/../lib' "$binary"
 patchelf --set-rpath '$ORIGIN/xkb' "$xkb"
