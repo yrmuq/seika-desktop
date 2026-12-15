@@ -4,7 +4,7 @@ set -eu
 channel=${1:?Flatpak channel required}
 id=io.github.yrmuq.Seika
 manifest=".github/flatpak/$id.yml"
-sh shared-ci/desktop/install.sh dbus-daemon weston xvfb xauth x11-utils
+sh shared-ci/desktop/install.sh dbus-daemon labwc weston xvfb xauth x11-utils
 
 cleanup() {
     if [ -n "${FLATPAK_USER_DIR:-}" ] && [ -d "$FLATPAK_USER_DIR" ]; then

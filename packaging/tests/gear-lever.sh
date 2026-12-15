@@ -4,7 +4,7 @@ set -eu
 sh shared-ci/desktop/install.sh \
     libgl1 libegl1 libopengl0 libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libvulkan1 \
     libfontconfig1 libwayland-client0 libx11-6 libxcb1 libxcursor1 libxi6 libxrandr2 \
-    libfreetype6 zlib1g fonts-dejavu-core weston x11-utils
+    libfreetype6 zlib1g fonts-dejavu-core labwc weston x11-utils
 
 latest=${RELEASE_TAG:?Missing RELEASE_TAG}
 latest_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest")
