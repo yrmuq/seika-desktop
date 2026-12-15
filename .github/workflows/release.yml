@@ -1,0 +1,33 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        type: choice
+        options: [minor, major, patch]
+        default: minor
+        required: true
+      fixes_only:
+        description: Confirm this manual patch contains only fixes
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 17 * * 5"
+
+permissions:
+  contents: write
+  actions: write
+  pull-requests: read
+  pages: write
+  id-token: write
+
+jobs:
+  release:
+    uses: yrmuq/.github/.github/workflows/release.yml@main
+    with:
+      bump: ${{ github.event_name == 'schedule' && 'patch' || inputs.bump }}
+      fixes_only: ${{ inputs.fixes_only || false }}
+    secrets:
+      FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+      RELEASE_PUSH_TOKEN: ${{ secrets.SEIKA_RELEASE_TOKEN }}

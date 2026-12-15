@@ -1,0 +1,111 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::errors::{ClientError, ClientResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguagePref {
+    #[default]
+    Auto,
+    En,
+    Ru,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_server_url")]
+    pub server_url: String,
+    #[serde(default)]
+    pub language: LanguagePref,
+    #[serde(default)]
+    pub theme: ThemePref,
+    #[serde(default = "default_preset")]
+    pub screen_preset: String,
+    #[serde(default = "default_true")]
+    pub studio_audio: bool,
+    #[serde(default)]
+    pub noise_suppression: bool,
+    #[serde(default)]
+    pub saved_username: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+}
+
+fn default_server_url() -> String {
+    "https://seika.example.com".to_string()
+}
+
+fn default_preset() -> String {
+    "high".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            server_url: default_server_url(),
+            language: LanguagePref::Auto,
+            theme: ThemePref::System,
+            screen_preset: default_preset(),
+            studio_audio: true,
+            noise_suppression: false,
+            saved_username: String::new(),
+            refresh_token: None,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn set_server_url(&mut self, raw: &str) {
+        self.server_url = raw.trim().trim_end_matches('/').to_string();
+    }
+
+    pub fn config_path() -> PathBuf {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("io.github.yrmuq.Seika").join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let path = Self::config_path();
+        Self::load_from(&path).unwrap_or_default()
+    }
+
+    pub fn load_from(path: &Path) -> ClientResult<Self> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| ClientError::new("SEIKA-DESK-5001", format!("read config failed: {e}")))?;
+        serde_json::from_str(&raw)
+            .map_err(|e| ClientError::new("SEIKA-DESK-5001", format!("parse config failed: {e}")))
+    }
+
+    pub fn save(&self) -> ClientResult<()> {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                ClientError::new("SEIKA-DESK-5001", format!("create config dir failed: {e}"))
+            })?;
+        }
+        let raw = serde_json::to_string_pretty(self).map_err(|e| {
+            ClientError::new("SEIKA-DESK-5001", format!("serialize config failed: {e}"))
+        })?;
+        fs::write(&path, raw)
+            .map_err(|e| ClientError::new("SEIKA-DESK-5001", format!("write config failed: {e}")))
+    }
+}

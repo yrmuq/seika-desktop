@@ -1,0 +1,2004 @@
+use std::sync::Arc;
+
+use gpui::{
+    Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
+};
+use seika_core::client::SeikaClient;
+use seika_core::config::{AppConfig, LanguagePref, ThemePref};
+use seika_core::i18n::Localizer;
+use seika_core::models::{
+    AuthChallenge, AuthSession, BotInfo, CallJoinInfo, ChatMessage, ChatSummary, GroupVote,
+    ServerMeta,
+};
+use seika_media::{
+    AudioSettings, MediaCapabilities, ScreenQualityPreset, build_audio_pipeline,
+    build_screen_share_pipeline, probe_capabilities,
+};
+use tokio::runtime::Runtime;
+use uuid::Uuid;
+
+use crate::theme::Palette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveField {
+    None,
+    ServerUrl,
+    Username,
+    Password,
+    InviteCode,
+    TotpCode,
+    MessageDraft,
+    GroupName,
+    VoteNameDraft,
+    BotName,
+    BotWebhookUrl,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenTab {
+    Chats,
+    Bots,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthMode {
+    Login,
+    Register,
+}
+
+pub struct SeikaApp {
+    rt: Arc<Runtime>,
+    config: AppConfig,
+    i18n: Localizer,
+    media: MediaCapabilities,
+    audio: AudioSettings,
+    screen_preset: ScreenQualityPreset,
+    active_field: ActiveField,
+
+    // Auth & connection state
+    auth_mode: AuthMode,
+    server_url_input: String,
+    username_input: String,
+    password_input: String,
+    invite_input: String,
+    totp_input: String,
+    server_meta: Option<ServerMeta>,
+    challenge: Option<AuthChallenge>,
+    session: Option<AuthSession>,
+    client: Option<SeikaClient>,
+    status_banner: Option<String>,
+    error_banner: Option<String>,
+
+    // Main workspace state
+    tab: ScreenTab,
+    chats: Vec<ChatSummary>,
+    selected_chat_id: Option<Uuid>,
+    messages: Vec<ChatMessage>,
+    votes: Vec<GroupVote>,
+    bots: Vec<BotInfo>,
+
+    // Drafts & modals
+    message_draft: String,
+    new_group_name: String,
+    new_group_mode: String,
+    vote_name_draft: String,
+    new_bot_name: String,
+    new_bot_webhook: String,
+    last_bot_secret_notice: Option<String>,
+    show_owner_leave_prompt: bool,
+
+    // Call & screen-sharing state
+    active_call: Option<CallJoinInfo>,
+    mic_enabled: bool,
+    cam_enabled: bool,
+    screen_sharing: bool,
+    active_pipeline_preview: Option<String>,
+}
+
+impl SeikaApp {
+    pub fn new(rt: Arc<Runtime>) -> Self {
+        let config = AppConfig::load();
+        let i18n = Localizer::load(config.language);
+        let media = probe_capabilities();
+        let screen_preset = ScreenQualityPreset::from_id(&config.screen_preset);
+        let audio = AudioSettings {
+            bitrate_kbps: if config.studio_audio { 510 } else { 128 },
+            noise_suppression: config.noise_suppression,
+            ..AudioSettings::default()
+        };
+        let server_url_input = config.server_url.clone();
+        let username_input = config.saved_username.clone();
+
+        Self {
+            rt,
+            config,
+            i18n,
+            media,
+            audio,
+            screen_preset,
+            active_field: ActiveField::ServerUrl,
+            auth_mode: AuthMode::Login,
+            server_url_input,
+            username_input,
+            password_input: String::new(),
+            invite_input: String::new(),
+            totp_input: String::new(),
+            server_meta: None,
+            challenge: None,
+            session: None,
+            client: None,
+            status_banner: None,
+            error_banner: None,
+            tab: ScreenTab::Chats,
+            chats: Vec::new(),
+            selected_chat_id: None,
+            messages: Vec::new(),
+            votes: Vec::new(),
+            bots: Vec::new(),
+            message_draft: String::new(),
+            new_group_name: String::new(),
+            new_group_mode: "owner".to_string(),
+            vote_name_draft: String::new(),
+            new_bot_name: String::new(),
+            new_bot_webhook: String::new(),
+            last_bot_secret_notice: None,
+            show_owner_leave_prompt: false,
+            active_call: None,
+            mic_enabled: true,
+            cam_enabled: false,
+            screen_sharing: false,
+            active_pipeline_preview: None,
+        }
+    }
+
+    fn set_language(&mut self, pref: LanguagePref) {
+        self.config.language = pref;
+        self.i18n = Localizer::load(pref);
+        let _ = self.config.save();
+    }
+
+    fn set_theme(&mut self, pref: ThemePref) {
+        self.config.theme = pref;
+        let _ = self.config.save();
+    }
+
+    fn set_screen_preset(&mut self, preset: ScreenQualityPreset) {
+        self.screen_preset = preset;
+        self.config.screen_preset = preset.id().to_string();
+        let _ = self.config.save();
+        if self.screen_sharing {
+            self.active_pipeline_preview = Some(build_screen_share_pipeline(
+                self.media.display,
+                self.media.preferred_encoder,
+                self.screen_preset,
+                None,
+            ));
+        }
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.active_field = ActiveField::None;
+            self.show_owner_leave_prompt = false;
+            cx.notify();
+            return;
+        }
+        if key == "enter" {
+            match self.active_field {
+                ActiveField::ServerUrl => self.connect_server(),
+                ActiveField::Password | ActiveField::InviteCode => self.submit_auth(),
+                ActiveField::TotpCode => self.submit_totp(),
+                ActiveField::MessageDraft => self.send_current_message(),
+                ActiveField::GroupName => self.create_new_group(),
+                ActiveField::VoteNameDraft => self.propose_group_name_vote(),
+                ActiveField::BotName | ActiveField::BotWebhookUrl => self.create_new_bot(),
+                _ => {}
+            }
+            cx.notify();
+            return;
+        }
+
+        let Some(target) = self.active_input_mut() else {
+            return;
+        };
+
+        if key == "backspace" {
+            target.pop();
+        } else if let Some(ch) = &event.keystroke.key_char {
+            if !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt {
+                target.push_str(ch);
+            }
+        } else if key == "space" {
+            target.push(' ');
+        }
+        cx.notify();
+    }
+
+    fn active_input_mut(&mut self) -> Option<&mut String> {
+        match self.active_field {
+            ActiveField::ServerUrl => Some(&mut self.server_url_input),
+            ActiveField::Username => Some(&mut self.username_input),
+            ActiveField::Password => Some(&mut self.password_input),
+            ActiveField::InviteCode => Some(&mut self.invite_input),
+            ActiveField::TotpCode => Some(&mut self.totp_input),
+            ActiveField::MessageDraft => Some(&mut self.message_draft),
+            ActiveField::GroupName => Some(&mut self.new_group_name),
+            ActiveField::VoteNameDraft => Some(&mut self.vote_name_draft),
+            ActiveField::BotName => Some(&mut self.new_bot_name),
+            ActiveField::BotWebhookUrl => Some(&mut self.new_bot_webhook),
+            ActiveField::None => None,
+        }
+    }
+
+    fn connect_server(&mut self) {
+        self.error_banner = None;
+        self.config.set_server_url(&self.server_url_input);
+        let _ = self.config.save();
+        match SeikaClient::new(&self.config.server_url) {
+            Ok(client) => {
+                let res = self.rt.block_on(client.fetch_meta());
+                match res {
+                    Ok(meta) => {
+                        self.status_banner = Some(format!(
+                            "{} v{} ({})",
+                            self.i18n.t(54),
+                            meta.version,
+                            meta.registration_mode
+                        ));
+                        self.server_meta = Some(meta);
+                        self.client = Some(client);
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(
+                            self.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn submit_auth(&mut self) {
+        if self.client.is_none() {
+            self.connect_server();
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.error_banner = None;
+        let username = self.username_input.trim().to_string();
+        let password = self.password_input.clone();
+        let invite = self.invite_input.trim().to_string();
+
+        let res = match self.auth_mode {
+            AuthMode::Login => self.rt.block_on(client.login(&username, &password)),
+            AuthMode::Register => self.rt.block_on(client.register(
+                &username,
+                Some(&username),
+                &password,
+                if invite.is_empty() {
+                    None
+                } else {
+                    Some(invite.as_str())
+                },
+            )),
+        };
+
+        match res {
+            Ok(challenge) => {
+                self.config.saved_username = username;
+                let _ = self.config.save();
+                self.challenge = Some(challenge);
+                self.active_field = ActiveField::TotpCode;
+                self.password_input.clear();
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn submit_totp(&mut self) {
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        let Some(ch) = &self.challenge else {
+            return;
+        };
+        self.error_banner = None;
+        let res = self
+            .rt
+            .block_on(client.verify_totp(&ch.challenge_token, &self.totp_input));
+        match res {
+            Ok(session) => {
+                client.set_access_token(Some(session.access_token.clone()));
+                self.config.refresh_token = Some(session.refresh_token.clone());
+                let _ = self.config.save();
+                let _ = client.spawn_websocket();
+                self.session = Some(session);
+                self.challenge = None;
+                self.totp_input.clear();
+                self.active_field = ActiveField::MessageDraft;
+                self.refresh_workspace();
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn refresh_workspace(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if let Ok(chats) = self.rt.block_on(client.list_chats()) {
+            if self.selected_chat_id.is_none() {
+                self.selected_chat_id = chats.first().map(|c| c.id);
+            }
+            self.chats = chats;
+        }
+        if let Ok(bots) = self.rt.block_on(client.list_bots()) {
+            self.bots = bots;
+        }
+        self.refresh_selected_chat();
+    }
+
+    fn refresh_selected_chat(&mut self) {
+        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        if let Ok(msgs) = self.rt.block_on(client.list_messages(chat_id)) {
+            self.messages = msgs;
+        }
+        if let Ok(votes) = self.rt.block_on(client.list_votes(chat_id)) {
+            self.votes = votes;
+        }
+    }
+
+    fn send_current_message(&mut self) {
+        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        let text = self.message_draft.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        match self.rt.block_on(client.send_message(chat_id, &text)) {
+            Ok(msg) => {
+                self.message_draft.clear();
+                self.messages.push(msg);
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn create_new_group(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let name = self.new_group_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match self
+            .rt
+            .block_on(client.create_group(&name, &self.new_group_mode, &[]))
+        {
+            Ok(chat) => {
+                self.new_group_name.clear();
+                self.selected_chat_id = Some(chat.id);
+                self.chats.insert(0, chat);
+                self.refresh_selected_chat();
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn propose_group_name_vote(&mut self) {
+        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        let name = self.vote_name_draft.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match self.rt.block_on(client.create_name_vote(chat_id, &name)) {
+            Ok(vote) => {
+                self.vote_name_draft.clear();
+                self.votes.insert(0, vote);
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn cast_vote_binary(&mut self, vote_id: Uuid, approve: bool) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if let Err(e) = self.rt.block_on(client.cast_binary_vote(vote_id, approve)) {
+            self.error_banner = Some(
+                self.i18n
+                    .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+            );
+        } else {
+            self.refresh_workspace();
+        }
+    }
+
+    fn cast_vote_option(&mut self, vote_id: Uuid, option_id: Uuid) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if let Err(e) = self
+            .rt
+            .block_on(client.cast_option_vote(vote_id, option_id))
+        {
+            self.error_banner = Some(
+                self.i18n
+                    .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+            );
+        } else {
+            self.refresh_workspace();
+        }
+    }
+
+    fn trigger_leave_group(&mut self, action: Option<&str>, successor: Option<Uuid>) {
+        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        match self
+            .rt
+            .block_on(client.leave_group(chat_id, action, successor))
+        {
+            Ok(_) => {
+                self.show_owner_leave_prompt = false;
+                self.selected_chat_id = None;
+                self.refresh_workspace();
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn create_new_bot(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let name = self.new_bot_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let webhook = self.new_bot_webhook.trim().to_string();
+        match self.rt.block_on(client.create_bot(
+            &name,
+            if webhook.is_empty() {
+                None
+            } else {
+                Some(webhook.as_str())
+            },
+        )) {
+            Ok(bot) => {
+                self.last_bot_secret_notice = Some(format!(
+                    "Token: {} | HMAC Secret: {}",
+                    bot.api_token.clone().unwrap_or_default(),
+                    bot.signing_secret.clone().unwrap_or_default()
+                ));
+                self.new_bot_name.clear();
+                self.new_bot_webhook.clear();
+                self.bots.insert(0, bot);
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn reroll_bot_token(&mut self, bot_id: Uuid) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match self.rt.block_on(client.reroll_bot_token(bot_id)) {
+            Ok(val) => {
+                if let Some(tok) = val.get("api_token").and_then(|v| v.as_str()) {
+                    self.last_bot_secret_notice = Some(format!("New Token: {tok}"));
+                }
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn click_bot_button(&mut self, msg_id: Uuid, action_id: &str) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match self.rt.block_on(client.click_button(msg_id, action_id)) {
+            Ok(val) => {
+                if let Some(notice) = val.get("ephemeral_notice").and_then(|v| v.as_str()) {
+                    self.status_banner = Some(notice.to_string());
+                }
+                self.refresh_selected_chat();
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn start_or_join_call(&mut self) {
+        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        match self.rt.block_on(client.start_or_join_call(chat_id)) {
+            Ok(call) => {
+                self.active_call = Some(call);
+                self.status_banner = Some(format!(
+                    "Call active ({} | {})",
+                    self.media.preferred_encoder.label(),
+                    build_audio_pipeline(&self.audio)
+                ));
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    fn leave_active_call(&mut self) {
+        let (Some(client), Some(call)) = (self.client.clone(), self.active_call.take()) else {
+            return;
+        };
+        let _ = self.rt.block_on(client.leave_call(call.chat_id));
+        self.screen_sharing = false;
+        self.active_pipeline_preview = None;
+    }
+
+    fn toggle_screen_share(&mut self) {
+        self.screen_sharing = !self.screen_sharing;
+        if self.screen_sharing {
+            self.active_pipeline_preview = Some(build_screen_share_pipeline(
+                self.media.display,
+                self.media.preferred_encoder,
+                self.screen_preset,
+                None,
+            ));
+        } else {
+            self.active_pipeline_preview = None;
+        }
+    }
+
+    fn sign_out(&mut self) {
+        self.session = None;
+        self.challenge = None;
+        self.active_call = None;
+        self.chats.clear();
+        self.messages.clear();
+        self.votes.clear();
+        self.bots.clear();
+        self.config.refresh_token = None;
+        let _ = self.config.save();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_input_box(
+        &self,
+        id: &'static str,
+        label: String,
+        value: &str,
+        masked: bool,
+        field: ActiveField,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.active_field == field;
+        let shown = if masked {
+            "•".repeat(value.chars().count())
+        } else {
+            value.to_string()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(div().text_xs().text_color(pal.muted).child(label))
+            .child(
+                div()
+                    .id(id)
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(pal.bg)
+                    .border_1()
+                    .border_color(if active { pal.accent } else { pal.border })
+                    .text_color(pal.text)
+                    .min_h(px(34.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.active_field = field;
+                        cx.notify();
+                    }))
+                    .child(if shown.is_empty() {
+                        SharedString::from(" ")
+                    } else {
+                        SharedString::from(shown)
+                    }),
+            )
+    }
+
+    fn render_auth_view(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut card = div()
+            .w(px(460.0))
+            .p(px(24.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_xl()
+                    .text_color(pal.text)
+                    .child(self.i18n.t(1).to_string()),
+            )
+            .child(div().text_xs().text_color(pal.muted).child(format!(
+                "{}: {:?} | {:?} | {}",
+                self.i18n.t(52),
+                self.media.display,
+                self.media.gpu_vendor,
+                self.media.preferred_encoder.label()
+            )));
+
+        if let Some(err) = &self.error_banner {
+            card = card.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(pal.danger)
+                    .text_color(pal.danger)
+                    .text_sm()
+                    .child(err.clone()),
+            );
+        }
+        if let Some(st) = &self.status_banner {
+            card = card.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(pal.badge_bg)
+                    .text_color(pal.text)
+                    .text_sm()
+                    .child(st.clone()),
+            );
+        }
+
+        if let Some(ch) = &self.challenge {
+            if let Some(secret) = &ch.totp_secret {
+                card = card.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface_alt)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(pal.muted)
+                                .child(self.i18n.t(11).to_string()),
+                        )
+                        .child(div().text_sm().text_color(pal.text).child(secret.clone())),
+                );
+            }
+            card = card
+                .child(self.render_input_box(
+                    "input-totp",
+                    self.i18n.t(9).to_string(),
+                    &self.totp_input,
+                    false,
+                    ActiveField::TotpCode,
+                    pal,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .id("btn-verify-totp")
+                        .px(px(14.0))
+                        .py(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(pal.accent)
+                        .text_color(pal.accent_text)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.submit_totp();
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(10).to_string()),
+                );
+        } else {
+            card = card
+                .child(self.render_input_box(
+                    "input-server-url",
+                    self.i18n.t(2).to_string(),
+                    &self.server_url_input,
+                    false,
+                    ActiveField::ServerUrl,
+                    pal,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("btn-connect")
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(pal.surface_alt)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_color(pal.text)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.connect_server();
+                                    cx.notify();
+                                }))
+                                .child(self.i18n.t(53).to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("btn-mode-login")
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(if self.auth_mode == AuthMode::Login {
+                                    pal.accent
+                                } else {
+                                    pal.surface_alt
+                                })
+                                .text_color(if self.auth_mode == AuthMode::Login {
+                                    pal.accent_text
+                                } else {
+                                    pal.text
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.auth_mode = AuthMode::Login;
+                                    cx.notify();
+                                }))
+                                .child(self.i18n.t(3).to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("btn-mode-register")
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(if self.auth_mode == AuthMode::Register {
+                                    pal.accent
+                                } else {
+                                    pal.surface_alt
+                                })
+                                .text_color(if self.auth_mode == AuthMode::Register {
+                                    pal.accent_text
+                                } else {
+                                    pal.text
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.auth_mode = AuthMode::Register;
+                                    cx.notify();
+                                }))
+                                .child(self.i18n.t(4).to_string()),
+                        ),
+                )
+                .child(self.render_input_box(
+                    "input-username",
+                    self.i18n.t(5).to_string(),
+                    &self.username_input,
+                    false,
+                    ActiveField::Username,
+                    pal,
+                    cx,
+                ))
+                .child(self.render_input_box(
+                    "input-password",
+                    self.i18n.t(7).to_string(),
+                    &self.password_input,
+                    true,
+                    ActiveField::Password,
+                    pal,
+                    cx,
+                ));
+
+            if self.auth_mode == AuthMode::Register {
+                card = card.child(self.render_input_box(
+                    "input-invite",
+                    self.i18n.t(8).to_string(),
+                    &self.invite_input,
+                    false,
+                    ActiveField::InviteCode,
+                    pal,
+                    cx,
+                ));
+            }
+
+            card = card.child(
+                div()
+                    .id("btn-submit-auth")
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .rounded(px(6.0))
+                    .bg(pal.accent)
+                    .text_color(pal.accent_text)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.submit_auth();
+                        cx.notify();
+                    }))
+                    .child(if self.auth_mode == AuthMode::Login {
+                        self.i18n.t(3).to_string()
+                    } else {
+                        self.i18n.t(4).to_string()
+                    }),
+            );
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
+    }
+
+    fn render_workspace(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected_chat = self
+            .selected_chat_id
+            .and_then(|id| self.chats.iter().find(|c| c.id == id));
+
+        // Left sidebar
+        let mut sidebar = div()
+            .w(px(260.0))
+            .h_full()
+            .p(px(12.0))
+            .bg(pal.sidebar)
+            .border_r_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("nav-chats")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(if self.tab == ScreenTab::Chats {
+                                pal.accent
+                            } else {
+                                pal.surface
+                            })
+                            .text_color(if self.tab == ScreenTab::Chats {
+                                pal.accent_text
+                            } else {
+                                pal.text
+                            })
+                            .text_xs()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab = ScreenTab::Chats;
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(12).to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("nav-bots")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(if self.tab == ScreenTab::Bots {
+                                pal.accent
+                            } else {
+                                pal.surface
+                            })
+                            .text_color(if self.tab == ScreenTab::Bots {
+                                pal.accent_text
+                            } else {
+                                pal.text
+                            })
+                            .text_xs()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab = ScreenTab::Bots;
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(17).to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("nav-settings")
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(if self.tab == ScreenTab::Settings {
+                                pal.accent
+                            } else {
+                                pal.surface
+                            })
+                            .text_color(if self.tab == ScreenTab::Settings {
+                                pal.accent_text
+                            } else {
+                                pal.text
+                            })
+                            .text_xs()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.tab = ScreenTab::Settings;
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(18).to_string()),
+                    ),
+            );
+
+        for (idx, chat) in self.chats.iter().enumerate() {
+            let cid = chat.id;
+            let active = self.selected_chat_id == Some(cid);
+            let title = chat
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("DM {}", &cid.to_string()[..6]));
+            let badge = if chat.governance_mode == "communist" {
+                " [Vote]"
+            } else if chat.kind == "group" {
+                " [Owner]"
+            } else {
+                ""
+            };
+            sidebar = sidebar.child(
+                div()
+                    .id(("chat-item", idx))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(if active { pal.accent } else { pal.surface })
+                    .text_color(if active { pal.accent_text } else { pal.text })
+                    .text_sm()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_chat_id = Some(cid);
+                        this.tab = ScreenTab::Chats;
+                        this.show_owner_leave_prompt = false;
+                        this.refresh_selected_chat();
+                        cx.notify();
+                    }))
+                    .child(format!("{title}{badge}")),
+            );
+        }
+
+        // Create group mini-form at bottom of sidebar
+        sidebar = sidebar.child(
+            div()
+                .mt_auto()
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(self.render_input_box(
+                    "input-group-name",
+                    self.i18n.t(14).to_string(),
+                    &self.new_group_name,
+                    false,
+                    ActiveField::GroupName,
+                    pal,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("btn-gov-owner")
+                                .px(px(6.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(if self.new_group_mode == "owner" {
+                                    pal.accent
+                                } else {
+                                    pal.surface_alt
+                                })
+                                .text_color(if self.new_group_mode == "owner" {
+                                    pal.accent_text
+                                } else {
+                                    pal.text
+                                })
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.new_group_mode = "owner".to_string();
+                                    cx.notify();
+                                }))
+                                .child("Owner"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-gov-communist")
+                                .px(px(6.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(if self.new_group_mode == "communist" {
+                                    pal.accent
+                                } else {
+                                    pal.surface_alt
+                                })
+                                .text_color(if self.new_group_mode == "communist" {
+                                    pal.accent_text
+                                } else {
+                                    pal.text
+                                })
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.new_group_mode = "communist".to_string();
+                                    cx.notify();
+                                }))
+                                .child("Communist"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-create-group")
+                                .ml_auto()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(pal.success)
+                                .text_color(pal.accent_text)
+                                .text_xs()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.create_new_group();
+                                    cx.notify();
+                                }))
+                                .child("+"),
+                        ),
+                ),
+        );
+
+        // Main center content
+        let main_pane = match self.tab {
+            ScreenTab::Chats => self
+                .render_chat_pane(selected_chat, pal, cx)
+                .into_any_element(),
+            ScreenTab::Bots => self.render_bots_pane(pal, cx).into_any_element(),
+            ScreenTab::Settings => self.render_settings_pane(pal, cx).into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .child(sidebar)
+            .child(div().flex_1().h_full().p(px(14.0)).child(main_pane))
+    }
+
+    fn render_chat_pane(
+        &self,
+        selected: Option<&ChatSummary>,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut root = div().size_full().flex().flex_col().gap(px(10.0));
+
+        // Call & Screen Share Control Bar
+        let mut call_bar = div()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .gap(px(8.0));
+
+        if self.active_call.is_some() {
+            call_bar = call_bar
+                .child(
+                    div()
+                        .id("btn-leave-call")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(pal.danger)
+                        .text_color(pal.accent_text)
+                        .text_xs()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.leave_active_call();
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(21).to_string()),
+                )
+                .child(
+                    div()
+                        .id("btn-toggle-mic")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if self.mic_enabled {
+                            pal.success
+                        } else {
+                            pal.surface_alt
+                        })
+                        .text_color(if self.mic_enabled {
+                            pal.accent_text
+                        } else {
+                            pal.text
+                        })
+                        .text_xs()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mic_enabled = !this.mic_enabled;
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(25).to_string()),
+                )
+                .child(
+                    div()
+                        .id("btn-toggle-cam")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if self.cam_enabled {
+                            pal.accent
+                        } else {
+                            pal.surface_alt
+                        })
+                        .text_color(if self.cam_enabled {
+                            pal.accent_text
+                        } else {
+                            pal.text
+                        })
+                        .text_xs()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cam_enabled = !this.cam_enabled;
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(24).to_string()),
+                )
+                .child(
+                    div()
+                        .id("btn-toggle-screen")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(if self.screen_sharing {
+                            pal.accent
+                        } else {
+                            pal.surface_alt
+                        })
+                        .text_color(if self.screen_sharing {
+                            pal.accent_text
+                        } else {
+                            pal.text
+                        })
+                        .text_xs()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_screen_share();
+                            cx.notify();
+                        }))
+                        .child(if self.screen_sharing {
+                            self.i18n.t(23).to_string()
+                        } else {
+                            self.i18n.t(22).to_string()
+                        }),
+                );
+        } else {
+            call_bar = call_bar.child(
+                div()
+                    .id("btn-start-call")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(pal.success)
+                    .text_color(pal.accent_text)
+                    .text_xs()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_or_join_call();
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(19).to_string()),
+            );
+        }
+
+        // Screen quality presets: Low / Medium / High / Original
+        for (preset, label_id) in [
+            (ScreenQualityPreset::Low, 27u32),
+            (ScreenQualityPreset::Medium, 28u32),
+            (ScreenQualityPreset::High, 29u32),
+            (ScreenQualityPreset::Original, 30u32),
+        ] {
+            let active = self.screen_preset == preset;
+            call_bar = call_bar.child(
+                div()
+                    .id(("preset", label_id as usize))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .bg(if active { pal.accent } else { pal.surface_alt })
+                    .text_color(if active { pal.accent_text } else { pal.text })
+                    .text_xs()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_screen_preset(preset);
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(label_id).to_string()),
+            );
+        }
+
+        if let Some(chat) = selected
+            && chat.kind == "group"
+        {
+            let is_owner = self
+                .session
+                .as_ref()
+                .map(|s| chat.owner_id == Some(s.user.id))
+                .unwrap_or(false);
+            call_bar = call_bar.child(
+                div()
+                    .id("btn-leave-group")
+                    .ml_auto()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(5.0))
+                    .bg(pal.surface_alt)
+                    .border_1()
+                    .border_color(pal.danger)
+                    .text_color(pal.danger)
+                    .text_xs()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_owner {
+                            this.show_owner_leave_prompt = true;
+                        } else {
+                            this.trigger_leave_group(None, None);
+                        }
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(40).to_string()),
+            );
+        }
+
+        root = root.child(call_bar);
+
+        if let Some(pipe) = &self.active_pipeline_preview {
+            root = root.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(pal.badge_bg)
+                    .text_xs()
+                    .text_color(pal.text)
+                    .child(format!("Screen pipeline: {pipe}")),
+            );
+        }
+
+        // Owner leave decision modal (transfer to recently active member OR convert to communist)
+        if self.show_owner_leave_prompt
+            && let Some(chat) = selected
+        {
+            let me_id = self.session.as_ref().map(|s| s.user.id);
+            let mut modal = div()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(pal.danger)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(pal.text)
+                        .child(self.i18n.t(41).to_string()),
+                );
+
+            for (idx, member) in chat.members.iter().enumerate() {
+                if Some(member.user_id) == me_id || !member.eligible_owner_successor {
+                    continue;
+                }
+                let target_id = member.user_id;
+                modal = modal.child(
+                    div()
+                        .id(("successor", idx))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(pal.accent)
+                        .text_color(pal.accent_text)
+                        .text_xs()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.trigger_leave_group(Some("transfer"), Some(target_id));
+                            cx.notify();
+                        }))
+                        .child(format!("Transfer -> {}", member.display_name)),
+                );
+            }
+
+            modal = modal.child(
+                div()
+                    .id("btn-convert-communist")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .text_color(pal.text)
+                    .text_xs()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_leave_group(Some("convert_communist"), None);
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(42).to_string()),
+            );
+            root = root.child(modal);
+        }
+
+        // Communist votes panel when active group is communist
+        if let Some(chat) = selected
+            && chat.governance_mode == "communist"
+        {
+            let mut vpanel = div()
+                .p(px(10.0))
+                .rounded(px(8.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child(self.i18n.t(34).to_string()),
+                )
+                .child(self.render_input_box(
+                    "input-vote-name",
+                    self.i18n.t(35).to_string(),
+                    &self.vote_name_draft,
+                    false,
+                    ActiveField::VoteNameDraft,
+                    pal,
+                    cx,
+                ));
+
+            for (vidx, vote) in self.votes.iter().filter(|v| v.status == "open").enumerate() {
+                let vid = vote.id;
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_xs()
+                    .text_color(pal.text)
+                    .child(format!(
+                        "[{}] yes {}/{}",
+                        vote.kind, vote.yes_votes, vote.required_yes
+                    ));
+                if vote.kind == "change_name" || vote.kind == "change_avatar" {
+                    for (oidx, opt) in vote.options.iter().enumerate() {
+                        let oid = opt.id;
+                        row = row.child(
+                            div()
+                                .id(("vote-opt", vidx * 100 + oidx))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(pal.badge_bg)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cast_vote_option(vid, oid);
+                                    cx.notify();
+                                }))
+                                .child(format!("{} ({})", opt.label, opt.votes)),
+                        );
+                    }
+                } else {
+                    row = row
+                        .child(
+                            div()
+                                .id(("vote-yes", vidx))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(pal.success)
+                                .text_color(pal.accent_text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cast_vote_binary(vid, true);
+                                    cx.notify();
+                                }))
+                                .child(self.i18n.t(38).to_string()),
+                        )
+                        .child(
+                            div()
+                                .id(("vote-no", vidx))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(pal.danger)
+                                .text_color(pal.accent_text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cast_vote_binary(vid, false);
+                                    cx.notify();
+                                }))
+                                .child(self.i18n.t(39).to_string()),
+                        );
+                }
+                vpanel = vpanel.child(row);
+            }
+            root = root.child(vpanel);
+        }
+
+        // Messages list with interactive bot buttons
+        let mut feed = div()
+            .flex_1()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        for (midx, msg) in self.messages.iter().enumerate() {
+            let sender = msg
+                .sender_name
+                .clone()
+                .unwrap_or_else(|| "Member".to_string());
+            let mut mbox = div()
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(pal.surface_alt)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().text_xs().text_color(pal.muted).child(sender))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(pal.text)
+                        .child(msg.content.clone()),
+                );
+
+            if !msg.buttons.is_empty() {
+                let mut brow = div().flex().gap(px(6.0));
+                for (bidx, btn) in msg.buttons.iter().enumerate() {
+                    let mid = msg.id;
+                    let aid = btn.id.clone();
+                    let bg = match btn.style.as_str() {
+                        "primary" => pal.accent,
+                        "danger" => pal.danger,
+                        _ => pal.surface,
+                    };
+                    let fg = if btn.style == "primary" || btn.style == "danger" {
+                        pal.accent_text
+                    } else {
+                        pal.text
+                    };
+                    brow = brow.child(
+                        div()
+                            .id(("msg-btn", midx * 32 + bidx))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(bg)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_color(fg)
+                            .text_xs()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.click_bot_button(mid, &aid);
+                                cx.notify();
+                            }))
+                            .child(btn.label.clone()),
+                    );
+                }
+                mbox = mbox.child(brow);
+            }
+            feed = feed.child(mbox);
+        }
+
+        root = root.child(feed).child(
+            div()
+                .flex()
+                .items_end()
+                .gap(px(8.0))
+                .child(div().flex_1().child(self.render_input_box(
+                    "input-message",
+                    self.i18n.t(31).to_string(),
+                    &self.message_draft,
+                    false,
+                    ActiveField::MessageDraft,
+                    pal,
+                    cx,
+                )))
+                .child(
+                    div()
+                        .id("btn-send-msg")
+                        .px(px(14.0))
+                        .py(px(9.0))
+                        .rounded(px(6.0))
+                        .bg(pal.accent)
+                        .text_color(pal.accent_text)
+                        .text_sm()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.send_current_message();
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(32).to_string()),
+                ),
+        );
+
+        root
+    }
+
+    fn render_bots_pane(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(pal.text)
+                    .child(self.i18n.t(17).to_string()),
+            )
+            .child(self.render_input_box(
+                "input-bot-name",
+                self.i18n.t(43).to_string(),
+                &self.new_bot_name,
+                false,
+                ActiveField::BotName,
+                pal,
+                cx,
+            ))
+            .child(self.render_input_box(
+                "input-bot-webhook",
+                "n8n Outbound Webhook URL".to_string(),
+                &self.new_bot_webhook,
+                false,
+                ActiveField::BotWebhookUrl,
+                pal,
+                cx,
+            ))
+            .child(
+                div()
+                    .id("btn-create-bot")
+                    .w(px(160.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(pal.accent)
+                    .text_color(pal.accent_text)
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.create_new_bot();
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(43).to_string()),
+            );
+
+        if let Some(secret_note) = &self.last_bot_secret_notice {
+            root = root.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(pal.badge_bg)
+                    .text_xs()
+                    .text_color(pal.text)
+                    .child(secret_note.clone()),
+            );
+        }
+
+        for (idx, bot) in self.bots.iter().enumerate() {
+            let bid = bot.id;
+            root = root.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().text_color(pal.text).child(bot.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .child(bot.webhook_path.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("bot-reroll", idx))
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(pal.surface_alt)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_xs()
+                            .text_color(pal.text)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reroll_bot_token(bid);
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(44).to_string()),
+                    ),
+            );
+        }
+
+        root
+    }
+
+    fn render_settings_pane(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_lg()
+                    .text_color(pal.text)
+                    .child(self.i18n.t(18).to_string()),
+            )
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(self.i18n.t(46).to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("lang-auto")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.config.language == LanguagePref::Auto {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    })
+                                    .text_color(if self.config.language == LanguagePref::Auto {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_language(LanguagePref::Auto);
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(48).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("lang-en")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.config.language == LanguagePref::En {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    })
+                                    .text_color(if self.config.language == LanguagePref::En {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_language(LanguagePref::En);
+                                        cx.notify();
+                                    }))
+                                    .child("English"),
+                            )
+                            .child(
+                                div()
+                                    .id("lang-ru")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.config.language == LanguagePref::Ru {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    })
+                                    .text_color(if self.config.language == LanguagePref::Ru {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_language(LanguagePref::Ru);
+                                        cx.notify();
+                                    }))
+                                    .child("Русский"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(self.i18n.t(47).to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("theme-system")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.config.theme == ThemePref::System {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    })
+                                    .text_color(if self.config.theme == ThemePref::System {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_theme(ThemePref::System);
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(48).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("theme-light")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.config.theme == ThemePref::Light {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    })
+                                    .text_color(if self.config.theme == ThemePref::Light {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_theme(ThemePref::Light);
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(49).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("theme-dark")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.config.theme == ThemePref::Dark {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    })
+                                    .text_color(if self.config.theme == ThemePref::Dark {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_theme(ThemePref::Dark);
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(50).to_string()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().text_sm().text_color(pal.text).child(format!(
+                        "{}: {:?} / {:?} / {}",
+                        self.i18n.t(52),
+                        self.media.display,
+                        self.media.gpu_vendor,
+                        self.media.preferred_encoder.label()
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("toggle-studio-audio")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.config.studio_audio {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    })
+                                    .text_color(if self.config.studio_audio {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    })
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.studio_audio = !this.config.studio_audio;
+                                        this.audio.bitrate_kbps =
+                                            if this.config.studio_audio { 510 } else { 128 };
+                                        let _ = this.config.save();
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(57).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-noise-suppression")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if self.config.noise_suppression {
+                                        pal.accent
+                                    } else {
+                                        pal.surface_alt
+                                    })
+                                    .text_color(if self.config.noise_suppression {
+                                        pal.accent_text
+                                    } else {
+                                        pal.text
+                                    })
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.noise_suppression =
+                                            !this.config.noise_suppression;
+                                        this.audio.noise_suppression =
+                                            this.config.noise_suppression;
+                                        let _ = this.config.save();
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(56).to_string()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("btn-sign-out")
+                    .w(px(140.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(pal.danger)
+                    .text_color(pal.accent_text)
+                    .text_sm()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sign_out();
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(51).to_string()),
+            )
+    }
+}
+
+impl Render for SeikaApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
+        let pal = Palette::resolve(self.config.theme, system_dark);
+
+        let body = if self.session.is_some() {
+            self.render_workspace(pal, cx).into_any_element()
+        } else {
+            self.render_auth_view(pal, cx).into_any_element()
+        };
+
+        div()
+            .size_full()
+            .bg(pal.bg)
+            .text_color(pal.text)
+            .on_key_down(cx.listener(|this, event, _, cx| {
+                this.handle_key_down(event, cx);
+            }))
+            .child(body)
+    }
+}

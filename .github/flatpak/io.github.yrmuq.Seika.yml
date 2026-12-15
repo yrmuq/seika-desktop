@@ -1,0 +1,44 @@
+app-id: io.github.yrmuq.Seika
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: seika-desktop
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=all
+  - --filesystem=xdg-run/pipewire-0:ro
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.portal.ScreenCast
+  - --talk-name=org.freedesktop.FileManager1
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_NET_OFFLINE: 'true'
+modules:
+  - name: seika-desktop
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline --locked -p seika-gui
+      - install -Dm755 target/release/seika-desktop /app/bin/seika-desktop
+      - install -Dm644 packaging/io.github.yrmuq.Seika.desktop /app/share/applications/io.github.yrmuq.Seika.desktop
+      - install -Dm644 assets/io.github.yrmuq.Seika.png /app/share/icons/hicolor/256x256/apps/io.github.yrmuq.Seika.png
+      - install -Dm644 .github/flatpak/io.github.yrmuq.Seika.metainfo.xml /app/share/metainfo/io.github.yrmuq.Seika.metainfo.xml
+      - install -Dm644 languages/English.ini /app/share/seika/languages/English.ini
+      - install -Dm644 languages/Russian.ini /app/share/seika/languages/Russian.ini
+      - install -Dm644 LICENSE /app/share/doc/seika/LICENSE
+      - cargo metadata --offline --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu | python3 packaging/collect-notices.py > /app/share/doc/seika/THIRD_PARTY_NOTICES
+    sources:
+      - type: dir
+        path: ../../
+        skip:
+          - .git
+          - .flatpak-builder
+          - dist
+          - shared-ci
+          - target

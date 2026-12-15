@@ -1,0 +1,7 @@
+/target
+/dist
+/vendor
+/.cargo
+/.flatpak-builder
+*.log
+.DS_Store

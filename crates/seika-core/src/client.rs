@@ -1,0 +1,419 @@
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde::de::DeserializeOwned;
+use tokio::sync::mpsc;
+use tokio_tungstenite::connect_async;
+use url::Url;
+use uuid::Uuid;
+
+use crate::errors::{ClientError, ClientResult};
+use crate::models::{
+    AuthChallenge, AuthSession, BotInfo, CallJoinInfo, ChatMessage, ChatSummary, GroupVote,
+    ServerMeta, UserInfo, WsEvent,
+};
+
+#[derive(Clone)]
+pub struct SeikaClient {
+    base_url: String,
+    access_token: Option<String>,
+    http: Client,
+}
+
+impl SeikaClient {
+    pub fn new(base_url: &str) -> ClientResult<Self> {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        let parsed = Url::parse(trimmed)
+            .map_err(|_| ClientError::new("SEIKA-DESK-1001", "Invalid server URL"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ClientError::new(
+                "SEIKA-DESK-1001",
+                "Server URL must start with https:// or http://",
+            ));
+        }
+        Ok(Self {
+            base_url: trimmed.to_string(),
+            access_token: None,
+            http: Client::new(),
+        })
+    }
+
+    pub fn set_access_token(&mut self, token: Option<String>) {
+        self.access_token = token;
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    async fn decode_response<T: DeserializeOwned>(
+        &self,
+        resp: reqwest::Response,
+        err_code: &'static str,
+    ) -> ClientResult<T> {
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| ClientError::new(err_code, format!("response read failed: {e}")))?;
+        if !status.is_success() {
+            let msg = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    let c = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
+                    let m = v.get("message").and_then(|x| x.as_str()).unwrap_or("");
+                    if !c.is_empty() {
+                        Some(format!("{c}: {m}"))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| format!("HTTP {status}: {text}"));
+            return Err(ClientError::new(err_code, msg));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| ClientError::new(err_code, format!("invalid JSON: {e}")))
+    }
+
+    fn auth_header(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.access_token {
+            Some(tok) => req.bearer_auth(tok),
+            None => req,
+        }
+    }
+
+    pub async fn fetch_meta(&self) -> ClientResult<ServerMeta> {
+        let resp = self
+            .http
+            .get(self.url("/api/v1/meta"))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-1001", format!("server unreachable: {e}")))?;
+        self.decode_response(resp, "SEIKA-DESK-1001").await
+    }
+
+    pub async fn register(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        password: &str,
+        invite_code: Option<&str>,
+    ) -> ClientResult<AuthChallenge> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/auth/register"))
+            .json(&serde_json::json!({
+                "username": username,
+                "display_name": display_name,
+                "password": password,
+                "invite_code": invite_code,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-1002", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-1002").await
+    }
+
+    pub async fn login(&self, username: &str, password: &str) -> ClientResult<AuthChallenge> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/auth/login"))
+            .json(&serde_json::json!({
+                "username": username,
+                "password": password,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-1002", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-1002").await
+    }
+
+    pub async fn verify_totp(
+        &self,
+        challenge_token: &str,
+        code: &str,
+    ) -> ClientResult<AuthSession> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/auth/totp/verify"))
+            .json(&serde_json::json!({
+                "challenge_token": challenge_token,
+                "code": code,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-1003", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-1003").await
+    }
+
+    pub async fn refresh(&self, refresh_token: &str) -> ClientResult<AuthSession> {
+        let resp = self
+            .http
+            .post(self.url("/api/v1/auth/refresh"))
+            .json(&serde_json::json!({ "refresh_token": refresh_token }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-1002", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-1002").await
+    }
+
+    pub async fn list_users(&self, q: &str) -> ClientResult<Vec<UserInfo>> {
+        let resp = self
+            .auth_header(self.http.get(self.url("/api/v1/users")).query(&[("q", q)]))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn list_chats(&self) -> ClientResult<Vec<ChatSummary>> {
+        let resp = self
+            .auth_header(self.http.get(self.url("/api/v1/chats")))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn create_group(
+        &self,
+        name: &str,
+        governance_mode: &str,
+        member_ids: &[Uuid],
+    ) -> ClientResult<ChatSummary> {
+        let resp = self
+            .auth_header(self.http.post(self.url("/api/v1/chats/group")))
+            .json(&serde_json::json!({
+                "name": name,
+                "governance_mode": governance_mode,
+                "member_ids": member_ids,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn leave_group(
+        &self,
+        chat_id: Uuid,
+        action: Option<&str>,
+        new_owner_id: Option<Uuid>,
+    ) -> ClientResult<serde_json::Value> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/leave"))),
+            )
+            .json(&serde_json::json!({
+                "action": action,
+                "new_owner_id": new_owner_id,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2003", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2003").await
+    }
+
+    pub async fn list_messages(&self, chat_id: Uuid) -> ClientResult<Vec<ChatMessage>> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .get(self.url(&format!("/api/v1/chats/{chat_id}/messages"))),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn send_message(&self, chat_id: Uuid, content: &str) -> ClientResult<ChatMessage> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/messages"))),
+            )
+            .json(&serde_json::json!({ "content": content }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn list_votes(&self, chat_id: Uuid) -> ClientResult<Vec<GroupVote>> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .get(self.url(&format!("/api/v1/chats/{chat_id}/votes"))),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2002", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2002").await
+    }
+
+    pub async fn create_name_vote(
+        &self,
+        chat_id: Uuid,
+        initial_name: &str,
+    ) -> ClientResult<GroupVote> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/votes"))),
+            )
+            .json(&serde_json::json!({
+                "kind": "change_name",
+                "initial_name": initial_name,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2002", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2002").await
+    }
+
+    pub async fn cast_binary_vote(&self, vote_id: Uuid, approve: bool) -> ClientResult<GroupVote> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/votes/{vote_id}/cast"))),
+            )
+            .json(&serde_json::json!({ "approve": approve }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2002", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2002").await
+    }
+
+    pub async fn cast_option_vote(
+        &self,
+        vote_id: Uuid,
+        option_id: Uuid,
+    ) -> ClientResult<GroupVote> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/votes/{vote_id}/cast"))),
+            )
+            .json(&serde_json::json!({ "option_id": option_id }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2002", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2002").await
+    }
+
+    pub async fn list_bots(&self) -> ClientResult<Vec<BotInfo>> {
+        let resp = self
+            .auth_header(self.http.get(self.url("/api/v1/bots")))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn create_bot(
+        &self,
+        name: &str,
+        outbound_webhook_url: Option<&str>,
+    ) -> ClientResult<BotInfo> {
+        let resp = self
+            .auth_header(self.http.post(self.url("/api/v1/bots")))
+            .json(&serde_json::json!({
+                "name": name,
+                "outbound_webhook_url": outbound_webhook_url,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn reroll_bot_token(&self, bot_id: Uuid) -> ClientResult<serde_json::Value> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/bots/{bot_id}/reroll-token"))),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn click_button(
+        &self,
+        message_id: Uuid,
+        action_id: &str,
+    ) -> ClientResult<serde_json::Value> {
+        let resp = self
+            .auth_header(self.http.post(self.url(&format!(
+                "/api/v1/messages/{message_id}/actions/{action_id}"
+            ))))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn start_or_join_call(&self, chat_id: Uuid) -> ClientResult<CallJoinInfo> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/call/start"))),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-4001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-4001").await
+    }
+
+    pub async fn leave_call(&self, chat_id: Uuid) -> ClientResult<serde_json::Value> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/call/leave"))),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-4001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-4001").await
+    }
+
+    pub fn spawn_websocket(&self) -> ClientResult<mpsc::UnboundedReceiver<WsEvent>> {
+        let token = self
+            .access_token
+            .clone()
+            .ok_or_else(|| ClientError::new("SEIKA-DESK-1004", "Missing access token"))?;
+        let ws_base = if let Some(rest) = self.base_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.base_url.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            return Err(ClientError::new(
+                "SEIKA-DESK-1004",
+                "Unsupported URL scheme",
+            ));
+        };
+        let ws_url = format!("{ws_base}/api/v1/ws?token={token}");
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = connect_async(&ws_url).await {
+                let (_, mut reader) = stream.split();
+                while let Some(Ok(msg)) = reader.next().await {
+                    if let Ok(text) = msg.into_text()
+                        && let Ok(ev) = serde_json::from_str::<WsEvent>(&text)
+                        && tx.send(ev).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+}

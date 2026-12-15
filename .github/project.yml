@@ -1,0 +1,39 @@
+profile: desktop
+name: Seika
+id: io.github.yrmuq.Seika
+ecosystem: cargo
+architectures: [x86_64]
+formats: [appimage, flatpak]
+versions: [VERSION, Cargo.toml, Cargo.lock]
+inputs:
+  - Cargo.toml
+  - Cargo.lock
+  - crates/seika-core/Cargo.toml
+  - crates/seika-media/Cargo.toml
+  - crates/seika-gui/Cargo.toml
+  - packaging/check.sh
+  - packaging/collect-notices.py
+  - packaging/io.github.yrmuq.Seika.desktop
+  - packaging/appimage/build.sh
+  - packaging/appimage/check.sh
+  - packaging/flatpak/build.sh
+  - packaging/flatpak/test.sh
+  - packaging/flatpak/upgrade.sh
+  - packaging/tests/gear-lever.sh
+  - .github/flatpak/io.github.yrmuq.Seika.yml
+  - .github/flatpak/io.github.yrmuq.Seika.metainfo.xml
+commands:
+  check: sh packaging/check.sh
+  appimage: sh packaging/appimage/build.sh && sh packaging/appimage/check.sh
+  flatpak: sh packaging/flatpak/build.sh "$ARCH" "$CHANNEL"
+  test: sh packaging/flatpak/test.sh "$CHANNEL"
+  upgrade: sh packaging/flatpak/upgrade.sh
+  gear: sh packaging/tests/gear-lever.sh
+desktop:
+  title: Seika
+  manifest: .github/flatpak/io.github.yrmuq.Seika.yml
+  remote: seika
+  key: seika.gpg
+  key_sha256: 0000000000000000000000000000000000000000000000000000000000000000
+  url: https://yrmuq.github.io/seika-desktop/
+  config: io.github.yrmuq.Seika/config.json
