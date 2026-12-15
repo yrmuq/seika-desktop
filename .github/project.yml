@@ -34,6 +34,6 @@ desktop:
   manifest: .github/flatpak/io.github.yrmuq.Seika.yml
   remote: seika
   key: seika.gpg
-  key_sha256: 0000000000000000000000000000000000000000000000000000000000000000
+  key_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
   url: https://yrmuq.github.io/seika-desktop/
   config: io.github.yrmuq.Seika/config.json
