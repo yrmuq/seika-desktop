@@ -16,6 +16,7 @@ livekit-rtc = ["seika-media/livekit-rtc"]
 gpui = { version = "0.3", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 image.workspace = true
+qrcode.workspace = true
 rfd.workspace = true
 seika-core = { path = "../seika-core" }
 seika-media = { path = "../seika-media", default-features = false }

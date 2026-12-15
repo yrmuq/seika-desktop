@@ -83,6 +83,7 @@ pub struct SeikaApp {
     totp_input: String,
     server_meta: Option<ServerMeta>,
     challenge: Option<AuthChallenge>,
+    totp_qr_image: Option<Arc<RenderImage>>,
     session: Option<AuthSession>,
     client: Option<SeikaClient>,
     ws_rx: Option<UnboundedReceiver<WsEvent>>,
@@ -172,6 +173,7 @@ impl SeikaApp {
             totp_input: String::new(),
             server_meta: None,
             challenge: None,
+            totp_qr_image: None,
             session: None,
             client: None,
             ws_rx: None,
@@ -518,6 +520,12 @@ impl SeikaApp {
             Ok(challenge) => {
                 self.config.saved_username = username;
                 let _ = self.config.save();
+                if let Some(old) = self.totp_qr_image.take() {
+                    self.retired_images.push(old);
+                }
+                if let Some(uri) = challenge.totp_uri.as_deref() {
+                    self.totp_qr_image = build_qr_render_image(uri);
+                }
                 self.challenge = Some(challenge);
                 self.active_field = ActiveField::TotpCode;
                 self.password_input.clear();
@@ -550,6 +558,9 @@ impl SeikaApp {
                 self.ws_rx = client.spawn_websocket().ok();
                 self.session = Some(session);
                 self.challenge = None;
+                if let Some(old) = self.totp_qr_image.take() {
+                    self.retired_images.push(old);
+                }
                 self.totp_input.clear();
                 self.active_field = ActiveField::MessageDraft;
                 self.refresh_workspace();
@@ -989,6 +1000,9 @@ impl SeikaApp {
         self.leave_active_call();
         self.session = None;
         self.challenge = None;
+        if let Some(old) = self.totp_qr_image.take() {
+            self.retired_images.push(old);
+        }
         self.ws_rx = None;
         self.chats.clear();
         self.messages.clear();
@@ -1094,6 +1108,22 @@ impl SeikaApp {
         }
 
         if let Some(ch) = &self.challenge {
+            if let Some(qr_img) = &self.totp_qr_image {
+                card = card.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(gpui::rgb(0xffffff))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            img(qr_img.clone())
+                                .w(px(210.0))
+                                .h(px(210.0))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                );
+            }
             if let Some(secret) = &ch.totp_secret {
                 let secret_copy = secret.clone();
                 card = card.child(
@@ -2626,4 +2656,37 @@ impl Render for SeikaApp {
             }))
             .child(body)
     }
+}
+
+fn build_qr_render_image(uri: &str) -> Option<Arc<RenderImage>> {
+    let code = qrcode::QrCode::new(uri.as_bytes()).ok()?;
+    let width = code.width();
+    let quiet = 4usize;
+    let total = width + quiet * 2;
+    let scale = (220 / total).max(4);
+    let img_side = (total * scale) as u32;
+    let colors = code.to_colors();
+
+    let mut bgra = vec![255u8; (img_side as usize) * (img_side as usize) * 4];
+    for my in 0..width {
+        for mx in 0..width {
+            if matches!(colors[my * width + mx], qrcode::Color::Dark) {
+                let x0 = (mx + quiet) * scale;
+                let y0 = (my + quiet) * scale;
+                for dy in 0..scale {
+                    let row = (y0 + dy) * (img_side as usize);
+                    for dx in 0..scale {
+                        let idx = (row + x0 + dx) * 4;
+                        bgra[idx] = 0;
+                        bgra[idx + 1] = 0;
+                        bgra[idx + 2] = 0;
+                        bgra[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    let rgba = RgbaImage::from_raw(img_side, img_side, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba)])))
 }
