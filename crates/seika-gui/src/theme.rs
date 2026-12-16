@@ -57,7 +57,7 @@ impl Palette {
 
             Self {
                 bg: rgb(0x141416),
-                chat_bg: rgb(0x111113),
+                chat_bg: rgb(0x1c1c20),
                 sidebar: rgb(0x1a1a1d),
                 surface: rgb(0x1c1c1f),
                 surface_alt: rgb(0x27272b),
@@ -207,4 +207,29 @@ pub fn avatar_color_for(seed: &str) -> Rgba {
         acc.wrapping_mul(31).wrapping_add(b as usize)
     });
     rgb(COLORS[hash % COLORS.len()])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_system_theme_follows_desktop_changes() {
+        let background = |pref, dark| Palette::resolve(pref, dark, None, None, None).chat_bg;
+        for dark in [false, true] {
+            assert_eq!(background(ThemePref::Dark, dark), rgb(0x1c1c20));
+            assert_eq!(background(ThemePref::Light, dark), rgb(0xe7ebf0));
+            assert_eq!(
+                background(ThemePref::System, dark),
+                background(
+                    if dark {
+                        ThemePref::Dark
+                    } else {
+                        ThemePref::Light
+                    },
+                    dark
+                )
+            );
+        }
+    }
 }

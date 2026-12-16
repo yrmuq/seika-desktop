@@ -246,6 +246,40 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-2001").await
     }
 
+    pub async fn download_file(&self, id: Uuid, size: i64, path: &Path) -> ClientResult<()> {
+        use tokio::io::AsyncWriteExt;
+        let network = |e: reqwest::Error| ClientError::new("SEIKA-DESK-2004", e.to_string());
+        let storage = |e: std::io::Error| ClientError::new("SEIKA-DESK-2005", e.to_string());
+        let mismatch = || ClientError::new("SEIKA-DESK-2006", "Attachment size mismatch");
+        let mut remaining = u64::try_from(size).map_err(|_| mismatch())?;
+        let mut response = self
+            .auth_header(self.http.get(self.url(&format!("/api/v1/files/{id}"))))
+            .timeout(Duration::from_secs(1800))
+            .send()
+            .await
+            .map_err(network)?
+            .error_for_status()
+            .map_err(network)?;
+        // Commit only a complete download, even when replacing an existing file.
+        let (file, temp) = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+            .map_err(storage)?
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        while let Some(bytes) = response.chunk().await.map_err(network)? {
+            remaining = remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or_else(mismatch)?;
+            file.write_all(&bytes).await.map_err(storage)?;
+        }
+        if remaining != 0 {
+            return Err(mismatch());
+        }
+        file.flush().await.map_err(storage)?;
+        drop(file);
+        temp.persist(path).map_err(|e| storage(e.error))?;
+        Ok(())
+    }
+
     pub async fn upload_file(&self, chat_id: Uuid, path: &Path) -> ClientResult<MessageAttachment> {
         let bytes = tokio::fs::read(path)
             .await
@@ -693,5 +727,53 @@ impl SeikaClient {
         });
 
         Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    #[tokio::test]
+    async fn attachment_replaces_destination_only_after_complete_authenticated_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("отчёт.txt");
+        std::fs::write(&path, "original").unwrap();
+        let id = Uuid::now_v7();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client =
+            SeikaClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        client.set_access_token(Some("test-token".into()));
+        let server = std::thread::spawn(move || {
+            for body in ["short", "complete"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
+                assert_eq!(
+                    lines.next().unwrap(),
+                    format!("GET /api/v1/files/{id} HTTP/1.1")
+                );
+                assert!(
+                    lines
+                        .take_while(|line| !line.is_empty())
+                        .any(|line| line.eq_ignore_ascii_case("authorization: Bearer test-token"))
+                );
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        assert_eq!(
+            client.download_file(id, 8, &path).await.unwrap_err().code,
+            "SEIKA-DESK-2006"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        client.download_file(id, 8, &path).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        server.join().unwrap();
     }
 }

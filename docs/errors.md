@@ -9,6 +9,9 @@
 | `SEIKA-DESK-2001` | Failed to load or send chat messages, attachments, or group updates. |
 | `SEIKA-DESK-2002` | Communist group vote action rejected by server (cooldown, closed vote, or invalid option). |
 | `SEIKA-DESK-2003` | Owner-mode group leave requires selecting an active successor or converting to communist mode. |
+| `SEIKA-DESK-2004` | Attachment request failed or the server rejected the download. |
+| `SEIKA-DESK-2005` | Cannot write or replace the selected local file. |
+| `SEIKA-DESK-2006` | Received file length differs from the attachment size. |
 | `SEIKA-DESK-3001` | Bot creation, token reroll, or interactive button callback failed. |
 | `SEIKA-DESK-4001` | Failed to start or join LiveKit call session. |
 | `SEIKA-DESK-4002` | Screen capture initialization failed (Wayland XDG Portal / PipeWire or X11 capture unavailable). |

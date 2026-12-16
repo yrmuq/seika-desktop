@@ -252,6 +252,7 @@ pub struct SeikaApp {
     pub(crate) session: Option<AuthSession>,
     pub(crate) client: Option<SeikaClient>,
     ws_rx: Option<UnboundedReceiver<WsEvent>>,
+    downloads: HashMap<Uuid, oneshot::Receiver<seika_core::errors::ClientResult<()>>>,
     pending_auth_rx: Option<oneshot::Receiver<AuthTaskResult>>,
     pending_call_rx: Option<oneshot::Receiver<CallConnectResult>>,
     token_refreshed_at: Option<Instant>,
@@ -347,6 +348,16 @@ impl SeikaApp {
     pub fn new(rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        cx.observe_window_appearance(window, |app, window, cx| {
+            if app.config.theme == ThemePref::System {
+                app.refresh_theme_inputs(matches!(
+                    window.appearance(),
+                    gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+                ));
+                cx.notify();
+            }
+        })
+        .detach();
         let mut config = AppConfig::load();
         let i18n = Localizer::load(config.language);
         let screen_preset = ScreenQualityPreset::from_id(&config.screen_preset);
@@ -457,6 +468,7 @@ impl SeikaApp {
             session: None,
             client: None,
             ws_rx: None,
+            downloads: HashMap::new(),
             pending_auth_rx: None,
             pending_call_rx: None,
             token_refreshed_at: None,
@@ -614,6 +626,28 @@ impl SeikaApp {
     fn poll_live_state(&mut self) -> bool {
         let mut changed = false;
 
+        self.downloads.retain(|_, rx| {
+            let code = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.code),
+                Err(TryRecvError::Closed) => Some("SEIKA-DESK-2004"),
+            };
+            if let Some(code) = code {
+                let key = match code {
+                    "SEIKA-DESK-2005" => 127,
+                    "SEIKA-DESK-2006" => 128,
+                    _ => 126,
+                };
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", code), ("message", self.i18n.t(key))]),
+                );
+            }
+            changed = true;
+            false
+        });
+
         // -2. Poll non-blocking auth / TOTP task
         if let Some(rx) = self.pending_auth_rx.as_mut() {
             match rx.try_recv() {
@@ -705,6 +739,10 @@ impl SeikaApp {
                             });
                             self.live_session = Some(session_arc);
                             self.missed_calls.remove(&call.chat_id);
+                            if let Some(chat) = self.chats.iter_mut().find(|c| c.id == call.chat_id)
+                            {
+                                chat.active_call_id = Some(call.call_id);
+                            }
                             self.active_call = Some(*call);
                             self.incoming_call = None;
                             self.ringtone = None;
@@ -960,10 +998,20 @@ impl SeikaApp {
             "vote.created" | "vote.updated" | "vote.resolved" => {
                 self.refresh_selected_chat();
             }
-            "call.ringing" => {
+            "call.ringing" | "call.participant_joined" => {
                 if let Some(cid_str) = ev.payload.get("chat_id").and_then(|v| v.as_str())
                     && let Ok(chat_id) = Uuid::parse_str(cid_str)
                 {
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id)
+                        && let Some(id) = ev.payload["call_id"]
+                            .as_str()
+                            .and_then(|v| Uuid::parse_str(v).ok())
+                    {
+                        chat.active_call_id = Some(id);
+                    }
+                    if ev.event_type == "call.participant_joined" {
+                        return;
+                    }
                     let already_in_chat_call = self
                         .active_call
                         .as_ref()
@@ -991,6 +1039,18 @@ impl SeikaApp {
                 if let Some(cid_str) = ev.payload.get("chat_id").and_then(|v| v.as_str())
                     && let Ok(cid) = Uuid::parse_str(cid_str)
                 {
+                    let ended = ev.payload["call_id"]
+                        .as_str()
+                        .and_then(|v| Uuid::parse_str(v).ok());
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.id == cid) {
+                        if ended.is_some()
+                            && chat.active_call_id.is_some()
+                            && chat.active_call_id != ended
+                        {
+                            return;
+                        }
+                        chat.active_call_id = None;
+                    }
                     if self
                         .incoming_call
                         .as_ref()
@@ -1038,6 +1098,10 @@ impl SeikaApp {
     pub(crate) fn set_theme(&mut self, pref: ThemePref, system_dark: bool) {
         self.config.theme = pref;
         let _ = self.config.save();
+        self.refresh_theme_inputs(system_dark);
+    }
+
+    fn refresh_theme_inputs(&mut self, system_dark: bool) {
         let pal = Palette::resolve(
             self.config.theme,
             system_dark,
@@ -2298,6 +2362,33 @@ impl SeikaApp {
         }
     }
 
+    pub(crate) fn downloading(&self, id: Uuid) -> bool {
+        self.downloads.contains_key(&id)
+    }
+
+    pub(crate) fn save_attachment(&mut self, att: &seika_core::models::MessageAttachment) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let id = att.id;
+        if self.downloading(id) {
+            return;
+        }
+        let filename = std::path::Path::new(&att.filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file.bin");
+        let Some(path) = rfd::FileDialog::new().set_file_name(filename).save_file() else {
+            return;
+        };
+        let size = att.size_bytes;
+        let (tx, rx) = oneshot::channel();
+        self.downloads.insert(id, rx);
+        self.rt.spawn(async move {
+            let _ = tx.send(client.download_file(id, size, &path).await);
+        });
+    }
+
     pub(crate) fn attach_and_send_file(&mut self) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
@@ -2307,14 +2398,10 @@ impl SeikaApp {
         };
         match self.rt.block_on(client.upload_file(chat_id, &path)) {
             Ok(att) => {
-                let caption = if self.message_draft.trim().is_empty() {
-                    format!("Uploaded {}", att.filename)
-                } else {
-                    self.message_draft.trim().to_string()
-                };
+                let caption = self.message_draft.trim();
                 match self.rt.block_on(client.send_message_with_attachments(
                     chat_id,
-                    &caption,
+                    caption,
                     &[att.id],
                 )) {
                     Ok(msg) => {

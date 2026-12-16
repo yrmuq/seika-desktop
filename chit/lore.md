@@ -7,3 +7,7 @@
 - Server URL is stored only in user preferences (`XDG_DATA_HOME/io.github.yrmuq.Seika/config.json`) and never baked into data structures, allowing instant reconnection when a Seika server migrates to a new domain.
 - Media capture and hardware encoding support both Wayland (XDG Desktop Portal + PipeWire) and X11 across AMD/Intel VA-API, NVIDIA NVENC, and Intel QSV, with four screen-share presets (`low`, `medium`, `high`, `original`), live `livekit 0.13` + E2EE (`AES-GCM`), `cpal` 48 kHz stereo audio I/O, and V4L2 webcam capture.
 - `webrtc-sys` (used by `livekit`) links Chromium's hermetic `libc++` and requires `CC=clang CXX=clang++` (Clang 21+) during Linux builds; `AppImage` bundles only non-excluded X11 capture extensions (`libXcomposite`, `libXdamage`, `libXfixes`, `libXext`, `libXrandr`, `libXrender`) plus private `libxkbcommon-x11` helpers.
+
+## Compatibility Workarounds
+
+- For E2EE screen sharing, use hardware H.264 or software VP9. WebRTC a6e4448 encrypts the AV1 OBU headers needed by the RTP packetizer. Re-enable encrypted AV1 only after an SDK upgrade passes a two-client decode test.

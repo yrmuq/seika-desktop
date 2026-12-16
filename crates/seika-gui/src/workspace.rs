@@ -624,9 +624,8 @@ impl SeikaApp {
             top_row = top_row.child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(pal.danger));
         }
         if has_call {
-            top_row = top_row.child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(pal.success));
-        }
-        if !time_str.is_empty() {
+            top_row = top_row.child(render_handset(rgb(0x33c46c), 17.0));
+        } else if !time_str.is_empty() {
             top_row = top_row.child(div().text_xs().text_color(sub_color).child(time_str));
         }
 
@@ -896,6 +895,56 @@ impl SeikaApp {
             );
         };
 
+        let in_this_call = self
+            .active_call
+            .as_ref()
+            .map(|c| c.chat_id == chat.id)
+            .unwrap_or(false);
+
+        if !in_this_call {
+            container = container.child(self.render_chat_header(chat, pal, cx));
+        }
+
+        // Call stage when in call in this chat
+        if in_this_call {
+            container = container.child(self.render_call_stage(pal, cx));
+            if !self.call_fullscreen {
+                container = container.child(
+                    div()
+                        .id("call-stage-resize-handle")
+                        .w_full()
+                        .h(px(5.0))
+                        .flex_shrink_0()
+                        .cursor_ns_resize()
+                        .bg(pal.border)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                this.start_call_stage_resize(ev.position.y);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+        }
+
+        // Messages feed + composer (hidden only when call stage is expanded fullscreen)
+        if !(in_this_call && self.call_fullscreen) {
+            container = container
+                .child(self.render_messages_feed(chat, pal, cx))
+                .child(self.render_composer(pal, cx));
+        }
+
+        container
+    }
+
+    fn render_chat_header(
+        &self,
+        chat: &ChatSummary,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let title = self.chat_display_title(chat);
         let online = self.chat_is_peer_online(chat);
         let bot_dm_bot = if chat.is_bot_dm {
@@ -918,12 +967,6 @@ impl SeikaApp {
             "offline".to_string()
         };
 
-        let in_this_call = self
-            .active_call
-            .as_ref()
-            .map(|c| c.chat_id == chat.id)
-            .unwrap_or(false);
-
         let mut header_actions = div().flex().items_center().gap(px(8.0));
         if !chat.is_bot_dm {
             header_actions = header_actions.child(
@@ -932,9 +975,7 @@ impl SeikaApp {
                     .px(px(14.0))
                     .h(px(36.0))
                     .rounded(px(8.0))
-                    .bg(if in_this_call {
-                        pal.danger
-                    } else if chat.active_call_id.is_some() {
+                    .bg(if chat.active_call_id.is_some() {
                         pal.success
                     } else {
                         pal.accent
@@ -946,16 +987,10 @@ impl SeikaApp {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if in_this_call {
-                            this.leave_active_call();
-                        } else {
-                            this.start_or_join_call();
-                        }
+                        this.start_or_join_call();
                         cx.notify();
                     }))
-                    .child(if in_this_call {
-                        self.i18n.t(21).to_string()
-                    } else if self.is_connecting_call() {
+                    .child(if self.is_connecting_call() {
                         "...".to_string()
                     } else if chat.active_call_id.is_some() {
                         self.i18n.t(20).to_string()
@@ -1041,7 +1076,7 @@ impl SeikaApp {
             id_box
         };
 
-        let chat_header = div()
+        div()
             .h(px(58.0))
             .px(px(16.0))
             .bg(pal.surface)
@@ -1052,42 +1087,7 @@ impl SeikaApp {
             .justify_between()
             .gap(px(12.0))
             .child(header_identity)
-            .child(header_actions);
-
-        container = container.child(chat_header);
-
-        // Call stage when in call in this chat
-        if in_this_call {
-            container = container.child(self.render_call_stage(pal, cx));
-            if !self.call_fullscreen {
-                container = container.child(
-                    div()
-                        .id("call-stage-resize-handle")
-                        .w_full()
-                        .h(px(5.0))
-                        .flex_shrink_0()
-                        .cursor_ns_resize()
-                        .bg(pal.border)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                this.start_call_stage_resize(ev.position.y);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }),
-                        ),
-                );
-            }
-        }
-
-        // Messages feed + composer (hidden only when call stage is expanded fullscreen)
-        if !(in_this_call && self.call_fullscreen) {
-            container = container
-                .child(self.render_messages_feed(chat, pal, cx))
-                .child(self.render_composer(pal, cx));
-        }
-
-        container
+            .child(header_actions)
     }
 
     fn screen_preset_short_label(&self, preset: ScreenQualityPreset) -> String {
@@ -1836,7 +1836,25 @@ impl SeikaApp {
             );
         }
 
-        controls = controls.child(speaker_anchor);
+        controls = controls.child(speaker_anchor).child(
+            div()
+                .id("stage-btn-hangup")
+                .aria_label(self.i18n.t(21).to_string())
+                .size(px(40.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(0xe33340))
+                .hover(|s| s.bg(rgb(0xc72030)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.leave_active_call();
+                    cx.notify();
+                }))
+                .child(render_handset(rgb(0xffffff), 23.0)),
+        );
 
         let mut wrapper = div()
             .bg(rgb(0x111113))
@@ -1952,7 +1970,9 @@ impl SeikaApp {
                 pal.bubble_in_muted
             };
 
-            if !msg.content.trim().is_empty() {
+            let legacy_caption = matches!(msg.attachments.as_slice(), [file]
+                if msg.content.strip_prefix("Uploaded ") == Some(file.filename.as_str()));
+            if !legacy_caption && !msg.content.trim().is_empty() {
                 bubble = bubble.child(
                     div()
                         .text_sm()
@@ -1961,28 +1981,70 @@ impl SeikaApp {
                 );
             }
 
-            for att in &msg.attachments {
+            for (index, att) in msg.attachments.iter().enumerate() {
+                let pending = self.downloading(att.id);
+                let mut download = div()
+                    .id(SharedString::from(format!("save-{}-{index}", msg.id)))
+                    .aria_label(format!("{} {}", self.i18n.t(125), att.filename))
+                    .size(px(32.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                if pending {
+                    download = download.child("…");
+                } else {
+                    let attachment = att.clone();
+                    download = download
+                        .cursor_pointer()
+                        .hover(|btn| btn.bg(pal.item_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_attachment(&attachment);
+                            cx.notify();
+                        }))
+                        .child(render_file_icon(true, pal.text));
+                }
                 bubble = bubble.child(
                     div()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
                         .bg(pal.surface_alt)
+                        .text_color(pal.text)
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(16.0))
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(pal.text)
-                                .child(att.filename.clone()),
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(render_file_icon(false, pal.text))
+                                .child(
+                                    div()
+                                        .max_w(px(220.0))
+                                        .text_xs()
+                                        .truncate()
+                                        .child(att.filename.clone()),
+                                ),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(pal.muted)
-                                .child(format_bytes(att.size_bytes)),
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(pal.muted)
+                                        .child(format_bytes(att.size_bytes)),
+                                )
+                                .child(download),
                         ),
                 );
             }
@@ -5333,6 +5395,83 @@ fn render_screen_icon(color: gpui::Rgba) -> impl IntoElement {
     )
     .w(px(20.0))
     .h(px(20.0))
+}
+
+fn render_handset(color: gpui::Rgba, side: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let p = |x: f32, y: f32| {
+                point(
+                    bounds.origin.x + px(x * side / 24.),
+                    bounds.origin.y + px(y * side / 24.),
+                )
+            };
+            let mut path = PathBuilder::fill();
+            path.move_to(p(12., 2.));
+            path.curve_to(p(14., 1.), p(12., 1.));
+            path.line_to(p(18., 2.));
+            path.curve_to(p(20., 5.), p(20., 2.));
+            path.curve_to(p(10., 22.), p(21., 16.));
+            path.curve_to(p(6., 22.), p(8., 23.));
+            path.line_to(p(3., 19.));
+            path.curve_to(p(3., 17.), p(2., 18.));
+            path.line_to(p(7., 14.));
+            path.curve_to(p(9., 14.), p(8., 13.));
+            path.line_to(p(11., 16.));
+            path.curve_to(p(15., 8.), p(14., 13.));
+            path.line_to(p(12., 7.));
+            path.curve_to(p(11., 5.), p(11., 7.));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(side))
+}
+
+fn render_file_icon(download: bool, color: gpui::Rgba) -> impl IntoElement {
+    let side = if download { 20.0 } else { 28.0 };
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let p = |x: f32, y: f32| {
+                point(
+                    bounds.origin.x + px(x * side / 24.),
+                    bounds.origin.y + px(y * side / 24.),
+                )
+            };
+            let mut path = PathBuilder::stroke(px(1.7));
+            if download {
+                path.move_to(p(12., 2.));
+                path.line_to(p(12., 16.));
+                path.move_to(p(5., 10.));
+                path.line_to(p(12., 17.));
+                path.line_to(p(19., 10.));
+                path.move_to(p(3., 21.));
+                path.line_to(p(21., 21.));
+            } else {
+                path.move_to(p(5., 2.));
+                path.line_to(p(14., 2.));
+                path.line_to(p(20., 8.));
+                path.line_to(p(20., 22.));
+                path.line_to(p(5., 22.));
+                path.close();
+                path.move_to(p(14., 2.));
+                path.line_to(p(14., 8.));
+                path.line_to(p(20., 8.));
+                path.move_to(p(8., 13.));
+                path.line_to(p(17., 13.));
+                path.move_to(p(8., 17.));
+                path.line_to(p(15., 17.));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(side))
 }
 
 fn render_speaker_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {

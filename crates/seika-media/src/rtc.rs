@@ -1937,7 +1937,8 @@ mod live {
 
                     source.capture_frame(&VideoFrame {
                         rotation: VideoRotation::VideoRotation0,
-                        timestamp_us: ts_us,
+                        // Use the same clock as the LiveKit raw source startup frames.
+                        timestamp_us: 0,
                         frame_metadata: None,
                         buffer: final_buf,
                     });
@@ -1978,7 +1979,7 @@ mod live {
                 let mut last_sent_ts_us: i64 = 0;
                 let mut kf_pending = false;
                 let mut kf_miss_frames: u32 = 0;
-                let mut total_encoded_frames: u64 = 0;
+                let mut last_encoded = Instant::now();
                 let mut logged_streaming = false;
 
                 loop {
@@ -2003,17 +2004,12 @@ mod live {
                         kf_pending = true;
                     }
 
-                    // On Wayland, static desktops do not push new PipeWire frames until damage
-                    // occurs. If WebRTC requested a keyframe (e.g. right after switching onto
-                    // PassthroughVideoEncoder, or a new viewer joined) or during the first few
-                    // frames after startup, re-encode the latest captured frame without cloning
-                    // the pixel buffer so the viewer gets an immediate picture even on an idle
-                    // desktop.
+                    // Refresh static Wayland desktops so WebRTC can forward late keyframe requests.
                     let frame_ts_us = if let Some(f) = incoming {
                         let ts = f.timestamp_us;
                         last_frame = Some(f);
                         Some(ts)
-                    } else if kf_pending || (total_encoded_frames > 0 && total_encoded_frames < 5) {
+                    } else if kf_pending || last_encoded.elapsed() >= Duration::from_secs(1) {
                         last_frame
                             .as_ref()
                             .map(|_| worker_started.elapsed().as_micros() as i64)
@@ -2130,8 +2126,12 @@ mod live {
                             },
                             frame_metadata: None,
                         };
-                        let _ = source.capture_encoded_frame(&encoded);
-                        total_encoded_frames = total_encoded_frames.saturating_add(1);
+                        if !source.capture_encoded_frame(&encoded) {
+                            kf_pending = true;
+                            saw_keyframe = false;
+                            continue;
+                        }
+                        last_encoded = Instant::now();
                         if !logged_streaming && pkt.is_keyframe {
                             logged_streaming = true;
                             tracing::info!(
@@ -2140,7 +2140,7 @@ mod live {
                                 width = dst_w,
                                 height = dst_h,
                                 keyframe_bytes = pkt.data.len(),
-                                "GPU PreEncoded screen stream delivered keyframe"
+                                "GPU screen keyframe submitted to WebRTC"
                             );
                         }
                     }
@@ -2173,8 +2173,9 @@ mod live {
         #[cfg(target_os = "linux")]
         let hw_cand = {
             let bitrate = spec.bitrate_kbps;
+            let encrypted = room.e2ee_manager().encryption_type() != EncryptionType::None;
             tokio::task::spawn_blocking(move || {
-                HwEncoderSession::probe_best(probe_w, probe_h, target_fps, bitrate)
+                HwEncoderSession::probe_best(probe_w, probe_h, target_fps, bitrate, encrypted)
             })
             .await
             .ok()

@@ -47,6 +47,7 @@ pub fn playback_gain(percent: u16) -> f32 {
 /// Runs on 48 kHz 10 ms (`480`-sample) stereo frames BEFORE `StudioVoiceLeveler` so steady fan,
 /// AC, and room hum are removed prior to auto-gain boost instead of being amplified.
 pub struct StudioNoiseSuppressor {
+    dry_frame: [[f32; 2]; RNNOISE_FRAME_SIZE],
     state_l: Box<DenoiseState<'static>>,
     state_r: Box<DenoiseState<'static>>,
     in_l: [f32; RNNOISE_FRAME_SIZE],
@@ -75,6 +76,7 @@ impl Default for StudioNoiseSuppressor {
 impl StudioNoiseSuppressor {
     pub fn new() -> Self {
         Self {
+            dry_frame: [[0.0; 2]; RNNOISE_FRAME_SIZE],
             state_l: DenoiseState::new(),
             state_r: DenoiseState::new(),
             in_l: [0.0; RNNOISE_FRAME_SIZE],
@@ -105,6 +107,7 @@ impl StudioNoiseSuppressor {
     ) -> f32 {
         let level = ns_level.min(4);
         if level == 0 && !click_suppression {
+            self.dry_frame = *frames;
             self.gate_gain = 1.0;
             return 1.0;
         }
@@ -149,13 +152,9 @@ impl StudioNoiseSuppressor {
         let speech_active = self.speech_hold_blocks > 0;
 
         // Wet/dry blend by NS strength level (0%..100%).
-        let wet = match level {
-            0 => 0.0f32,
-            1 => 0.50,
-            2 => 0.80,
-            3 => 0.95,
-            _ => 1.0,
-        };
+        let wet = f32::from(level) * 0.25;
+        // RNNoise synthesis returns the previous 10 ms block.
+        let aligned = std::mem::replace(&mut self.dry_frame, *frames);
         let dry = 1.0 - wet;
 
         // Residual floor attenuation during non-speech for NS and/or click suppression.
@@ -164,9 +163,9 @@ impl StudioNoiseSuppressor {
         } else {
             let ns_floor = match level {
                 0 => 1.0f32,
-                1 => 0.40,
-                2 => 0.12,
-                3 => 0.03,
+                1 => 0.80,
+                2 => 0.45,
+                3 => 0.12,
                 _ => 0.005, // -46 dB dead-quiet floor on max NS
             };
             if click_suppression {
@@ -180,32 +179,23 @@ impl StudioNoiseSuppressor {
         const LP_ALPHA: f32 = 0.25;
 
         for (i, frame) in frames.iter_mut().enumerate() {
-            let mut l = frame[0] * dry + (self.out_l[i] / 32768.0) * wet;
-            let mut r = frame[1] * dry + (self.out_r[i] / 32768.0) * wet;
+            let [left, right] = if level == 0 { *frame } else { aligned[i] };
+            let mut l = left * dry + (self.out_l[i] / 32768.0) * wet;
+            let mut r = right * dry + (self.out_r[i] / 32768.0) * wet;
 
             if click_suppression {
-                self.hf_lp_l += (l - self.hf_lp_l) * LP_ALPHA;
-                self.hf_lp_r += (r - self.hf_lp_r) * LP_ALPHA;
+                // Limit the innovation before updating the filters so a click cannot raise its own threshold.
                 let hf_l = l - self.hf_lp_l;
                 let hf_r = r - self.hf_lp_r;
                 let hf_mag = hf_l.abs().max(hf_r.abs());
-
-                // Track normal speech HF energy slowly (ignore short <10 ms spikes).
-                let env_coeff = if speech_active { 0.002 } else { 0.0005 };
-                self.hf_slow_env =
-                    (self.hf_slow_env + (hf_mag - self.hf_slow_env) * env_coeff).max(0.003);
-
-                let spike_thresh = if speech_active {
-                    self.hf_slow_env * 4.2
-                } else {
-                    self.hf_slow_env * 1.8
-                };
-                if hf_mag > spike_thresh && hf_mag > 0.012 {
-                    // Attenuate just the sharp impulsive HF click while leaving voice body intact.
-                    let ratio = (spike_thresh / hf_mag).clamp(0.08, 1.0);
-                    l = self.hf_lp_l + hf_l * ratio;
-                    r = self.hf_lp_r + hf_r * ratio;
-                }
+                let threshold =
+                    (self.hf_slow_env * if speech_active { 3.0 } else { 2.0 }).max(0.012);
+                let ratio = threshold / hf_mag.max(threshold);
+                l = self.hf_lp_l + hf_l * ratio;
+                r = self.hf_lp_r + hf_r * ratio;
+                self.hf_lp_l += (l - self.hf_lp_l) * LP_ALPHA;
+                self.hf_lp_r += (r - self.hf_lp_r) * LP_ALPHA;
+                self.hf_slow_env += (hf_mag.min(threshold) - self.hf_slow_env) * 0.002;
             }
 
             // Per-sample smooth gate transition (~4 ms attack, ~60 ms release -> zero clicks).
@@ -418,6 +408,43 @@ mod tests {
         assert!(
             peak_after < 0.08,
             "expected mouse click impulse to be heavily attenuated, got peak={peak_after}"
+        );
+    }
+
+    #[test]
+    fn quarter_strength_blends_the_same_audio_block() {
+        let mut ns = StudioNoiseSuppressor::new();
+        ns.speech_hold_blocks = 18;
+        let mut first = [[0.1; 2]; RNNOISE_FRAME_SIZE];
+        ns.process_frame_in_place(&mut first, 1, false);
+        let mut next = [[-0.1; 2]; RNNOISE_FRAME_SIZE];
+        ns.process_frame_in_place(&mut next, 1, false);
+        for (frame, wet) in next.iter().zip(ns.out_l) {
+            assert!((frame[0] - (0.075 + wet / 32768.0 * 0.25)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn attenuates_clicks_over_voiced_audio_without_muting_the_tone() {
+        let mut ns = StudioNoiseSuppressor::new();
+        let tone =
+            std::array::from_fn(|i| [0.12 * (std::f32::consts::TAU * i as f32 / 240.0).sin(); 2]);
+        for _ in 0..10 {
+            let mut frame = tone;
+            ns.speech_hold_blocks = 18;
+            ns.process_frame_in_place(&mut frame, 0, true);
+        }
+        let mut frame = tone;
+        for (i, sample) in frame[160..240].iter_mut().enumerate() {
+            *sample = [sample[0] + if i % 2 == 0 { 0.5 } else { -0.5 }; 2];
+        }
+        ns.process_frame_in_place(&mut frame, 0, true);
+        assert!(frame[160..240].iter().all(|s| s[0].abs() < 0.22));
+        assert!(
+            frame[280..]
+                .iter()
+                .zip(&tone[280..])
+                .all(|(a, b)| (a[0] - b[0]).abs() < 0.005)
         );
     }
 

@@ -12,6 +12,11 @@ pub enum HwCodec {
 }
 
 impl HwCodec {
+    // WebRTC a6e4448 encrypts AV1 OBU headers before the RTP packetizer can read them.
+    pub fn supports_screen_share(self, encrypted: bool) -> bool {
+        !encrypted || self == Self::H264
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Av1 => "AV1",
@@ -495,6 +500,7 @@ mod linux_gst {
             dst_h: u32,
             fps: u32,
             bitrate_kbps: u32,
+            encrypted: bool,
         ) -> Option<HwEncoderCandidate> {
             let w = (dst_w & !1).max(64);
             let h = (dst_h & !1).max(64);
@@ -504,7 +510,7 @@ mod linux_gst {
             }
             let dummy = vec![0u8; (w as usize) * (h as usize) * 4];
             for cand in candidate_list() {
-                if !has_factory(api, cand.element) {
+                if !cand.codec.supports_screen_share(encrypted) || !has_factory(api, cand.element) {
                     continue;
                 }
                 if cand.use_vapostproc && !has_factory(api, "vapostproc") {
@@ -854,6 +860,14 @@ pub use linux_gst::{HwEncoderCandidate, HwEncoderSession};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encrypted_screen_share_uses_packetizable_codecs() {
+        assert!(!HwCodec::Av1.supports_screen_share(true));
+        assert!(HwCodec::H264.supports_screen_share(true));
+        assert!(HwCodec::Av1.supports_screen_share(false));
+        assert!(HwCodec::H264.supports_screen_share(false));
+    }
 
     #[test]
     fn h264_param_cache_prepends_sps_pps_on_idr() {
