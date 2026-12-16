@@ -1164,46 +1164,45 @@ impl SeikaApp {
             }
         } else {
             for tile in tiles {
-                let tile_w = if tile.is_screen {
-                    if self.call_fullscreen { 840.0 } else { 540.0 }
+                let mut card = div()
+                    .rounded(px(10.0))
+                    .bg(rgb(0x000000))
+                    .border_1()
+                    .border_color(if tile.is_screen {
+                        pal.accent
+                    } else {
+                        rgb(0x2e2e34)
+                    })
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col();
+
+                if tile.is_screen {
+                    if self.call_fullscreen {
+                        card = card.flex_1().w_full().min_h(px(480.0)).h_full();
+                    } else {
+                        card = card.w(px(720.0)).h(px(405.0));
+                    }
                 } else {
-                    240.0
-                };
-                let tile_h = if tile.is_screen {
-                    if self.call_fullscreen { 480.0 } else { 300.0 }
-                } else {
-                    150.0
-                };
+                    card = card.w(px(260.0)).h(px(160.0));
+                }
+
                 video_area = video_area.child(
-                    div()
-                        .w(px(tile_w))
-                        .h(px(tile_h))
-                        .rounded(px(10.0))
-                        .bg(rgb(0x000000))
-                        .border_1()
-                        .border_color(if tile.is_screen {
-                            pal.accent
-                        } else {
-                            rgb(0x2b3a4a)
-                        })
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            img(tile.image.clone())
-                                .flex_1()
-                                .w_full()
-                                .object_fit(ObjectFit::Contain),
-                        )
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .bg(rgb(0x111922))
-                                .text_xs()
-                                .text_color(rgb(0xe8eef8))
-                                .child(tile.label.clone()),
-                        ),
+                    card.child(
+                        img(tile.image.clone())
+                            .flex_1()
+                            .w_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .bg(rgb(0x18181b))
+                            .text_xs()
+                            .text_color(rgb(0xe8e8ed))
+                            .child(tile.label.clone()),
+                    ),
                 );
             }
         }

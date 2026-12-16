@@ -360,14 +360,23 @@ impl SeikaApp {
         let username_input = config.saved_username.clone();
         let app_icon_image = build_png_render_image(APP_ICON_PNG);
 
-        // Periodic foreground tick for live WebSocket events and 30+ FPS video tile updates
+        // Periodic foreground tick for live WebSocket events and up to 120 FPS video tile updates
         cx.spawn(async move |this, cx| {
             loop {
-                let in_call = this
-                    .read_with(cx, |app, _| app.live_session.is_some())
-                    .unwrap_or(false);
-                let delay = if in_call {
-                    Duration::from_millis(33)
+                let (in_call, has_video) = this
+                    .read_with(cx, |app, _| {
+                        (
+                            app.live_session.is_some(),
+                            !app.video_tiles.is_empty()
+                                || app.call_snapshot.screen_sharing
+                                || app.call_snapshot.cam_enabled,
+                        )
+                    })
+                    .unwrap_or((false, false));
+                let delay = if has_video {
+                    Duration::from_millis(8)
+                } else if in_call {
+                    Duration::from_millis(16)
                 } else {
                     Duration::from_millis(100)
                 };

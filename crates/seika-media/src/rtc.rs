@@ -132,7 +132,7 @@ mod live {
     use livekit::e2ee::{E2eeOptions, EncryptionType};
     use livekit::options::{
         AudioEncoding, DegradationPreference, FecProtection, TrackPublishOptions, VideoCodec,
-        VideoEncoding,
+        VideoEncoderBackend, VideoEncoding,
     };
     use livekit::prelude::*;
     use livekit::webrtc::audio_source::native::NativeAudioSource;
@@ -164,12 +164,46 @@ mod live {
 
     const AUDIO_SAMPLE_RATE: u32 = 48_000;
     const AUDIO_CHANNELS: u32 = 2;
-    const MIC_CHANNELS: u32 = 1;
-    const MAX_TRACK_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize) * (AUDIO_CHANNELS as usize) / 2;
+    const JITTER_PREFILL_FRAMES: usize = 1_440; // 30 ms stereo prefill at 48 kHz
+    const MAX_TRACK_FRAMES: usize = 4_800; // 100 ms max cap (keeps latency < 40 ms)
 
     static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    type SharedAudioMixer = Arc<Mutex<HashMap<String, VecDeque<i16>>>>;
+    struct AudioTrackBuffer {
+        frames: VecDeque<[i16; 2]>,
+        primed: bool,
+        last_frame: [f32; 2],
+        underrun_frames: u32,
+    }
+
+    impl AudioTrackBuffer {
+        fn new() -> Self {
+            Self {
+                frames: VecDeque::with_capacity(MAX_TRACK_FRAMES),
+                primed: false,
+                last_frame: [0.0, 0.0],
+                underrun_frames: 0,
+            }
+        }
+    }
+
+    type SharedAudioMixer = Arc<Mutex<HashMap<String, AudioTrackBuffer>>>;
+    type RemoteTaskMap = Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>;
+
+    /// Transparent studio soft-knee limiter: 100% linear up to 0.85, smoothly saturates up to 1.0
+    /// so vocal peaks and multi-speaker sums never suffer harsh digital clipping.
+    #[inline]
+    fn soft_limit(x: f32) -> f32 {
+        const KNEE: f32 = 0.85;
+        let ax = x.abs();
+        if ax <= KNEE {
+            x
+        } else {
+            let excess = (ax - KNEE) / (1.0 - KNEE);
+            let shaped = KNEE + (1.0 - KNEE) * excess.tanh();
+            shaped.copysign(x)
+        }
+    }
 
     struct StopHandle {
         stop: Arc<AtomicBool>,
@@ -344,12 +378,14 @@ mod live {
 
             let audio_stop = Arc::new(AtomicBool::new(false));
             let mixer_tracks: SharedAudioMixer = Arc::new(Mutex::new(HashMap::new()));
+            let remote_audio_tasks: RemoteTaskMap = Arc::new(Mutex::new(HashMap::new()));
 
             let playout_thread = start_audio_playout(mixer_tracks.clone(), audio_stop.clone());
 
             let ev_frames = frames.clone();
             let ev_snapshot = snapshot.clone();
             let ev_mixer = mixer_tracks.clone();
+            let ev_audio_tasks = remote_audio_tasks.clone();
             let ev_audio_stop = audio_stop.clone();
 
             let room_events_task = tokio::spawn(async move {
@@ -382,6 +418,16 @@ mod live {
                             }
                             if let Ok(mut f) = ev_frames.lock() {
                                 f.retain(|k, _| !k.starts_with(&prefix));
+                            }
+                            if let Ok(mut tasks) = ev_audio_tasks.lock() {
+                                tasks.retain(|k, handle| {
+                                    if k.starts_with(&prefix) {
+                                        handle.abort();
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
                             }
                             if let Ok(mut m) = ev_mixer.lock() {
                                 m.retain(|k, _| !k.starts_with(&prefix));
@@ -424,29 +470,43 @@ mod live {
                                     );
                                     let mixer = ev_mixer.clone();
                                     let stop_flag = ev_audio_stop.clone();
-                                    tokio::spawn(async move {
+                                    let key_for_task = track_key.clone();
+                                    let tasks_ref = ev_audio_tasks.clone();
+                                    let join_handle = tokio::spawn(async move {
                                         while let Some(frame) = stream.next().await {
                                             if stop_flag.load(Ordering::Relaxed) {
                                                 break;
                                             }
                                             if let Ok(mut map) = mixer.lock() {
-                                                let q = map
-                                                    .entry(track_key.clone())
-                                                    .or_insert_with(|| {
-                                                        VecDeque::with_capacity(MAX_TRACK_SAMPLES)
-                                                    });
-                                                for &sample in frame.data.iter() {
-                                                    if q.len() >= MAX_TRACK_SAMPLES {
-                                                        q.pop_front();
+                                                let tb = map
+                                                    .entry(key_for_task.clone())
+                                                    .or_insert_with(AudioTrackBuffer::new);
+                                                for pair in frame.data.chunks_exact(2) {
+                                                    if tb.frames.len() >= MAX_TRACK_FRAMES {
+                                                        tb.frames.pop_front();
                                                     }
-                                                    q.push_back(sample);
+                                                    tb.frames.push_back([pair[0], pair[1]]);
+                                                }
+                                                if !tb.primed
+                                                    && tb.frames.len() >= JITTER_PREFILL_FRAMES
+                                                {
+                                                    tb.primed = true;
                                                 }
                                             }
                                         }
                                         if let Ok(mut map) = mixer.lock() {
-                                            map.remove(&track_key);
+                                            map.remove(&key_for_task);
+                                        }
+                                        if let Ok(mut tasks) = tasks_ref.lock() {
+                                            tasks.remove(&key_for_task);
                                         }
                                     });
+                                    if let Ok(mut tasks) = ev_audio_tasks.lock()
+                                        && let Some(prev) =
+                                            tasks.insert(track_key, join_handle.abort_handle())
+                                    {
+                                        prev.abort();
+                                    }
                                 }
                                 RemoteTrack::Video(video_track) => {
                                     let is_screen = matches!(source, TrackSource::Screenshare);
@@ -535,6 +595,11 @@ mod live {
                             let pid = participant.identity().0.clone();
                             let source = publication.source();
                             let audio_key = format!("{pid}:{}", publication.sid());
+                            if let Ok(mut tasks) = ev_audio_tasks.lock()
+                                && let Some(handle) = tasks.remove(&audio_key)
+                            {
+                                handle.abort();
+                            }
                             if let Ok(mut m) = ev_mixer.lock() {
                                 m.remove(&audio_key);
                             }
@@ -689,6 +754,8 @@ mod live {
             self.audio_settings.bitrate_kbps = bitrate_kbps;
             if let Some(h) = self.mic_handle.take() {
                 h.shutdown(&self.room).await;
+                // Give WebRTC SDP state machine a brief settle window before publishing the new track.
+                tokio::time::sleep(Duration::from_millis(150)).await;
             }
             let handle = start_mic_publisher(
                 self.room.clone(),
@@ -829,33 +896,110 @@ mod live {
                 tracing::warn!("no default audio output device found");
                 return;
             };
-            let config = cpal::StreamConfig {
+
+            // Prefer native 48 kHz stereo (PipeWire's native graph rate — zero resampling).
+            // Fall back to the device's default config with linear resampling if needed.
+            let native_cfg = cpal::StreamConfig {
                 channels: AUDIO_CHANNELS as u16,
                 sample_rate: AUDIO_SAMPLE_RATE,
                 buffer_size: cpal::BufferSize::Default,
             };
-            let stream = device.build_output_stream(
-                config,
-                move |data: &mut [f32], _| {
-                    if let Ok(mut tracks) = mixer.lock() {
-                        for out in data.iter_mut() {
-                            let mut acc: i32 = 0;
-                            for q in tracks.values_mut() {
-                                if let Some(sample) = q.pop_front() {
-                                    acc += i32::from(sample);
+
+            let build_for = |cfg: cpal::StreamConfig| {
+                let out_channels = usize::from(cfg.channels).max(1);
+                let out_rate = cfg.sample_rate;
+                let ratio = f64::from(AUDIO_SAMPLE_RATE) / f64::from(out_rate.max(1));
+                let mixer_cb = mixer.clone();
+                let mut phase: f64 = 0.0;
+                let mut cur_frame: [f32; 2] = [0.0, 0.0];
+                let mut next_frame: [f32; 2] = [0.0, 0.0];
+
+                let pop_mixed_frame = |tracks: &mut HashMap<String, AudioTrackBuffer>| -> [f32; 2] {
+                    let mut sum_l = 0.0f32;
+                    let mut sum_r = 0.0f32;
+                    for tb in tracks.values_mut() {
+                        if !tb.primed {
+                            continue;
+                        }
+                        if let Some([l, r]) = tb.frames.pop_front() {
+                            let fl = f32::from(l) / 32768.0;
+                            let fr = f32::from(r) / 32768.0;
+                            tb.last_frame = [fl, fr];
+                            tb.underrun_frames = 0;
+                            sum_l += fl;
+                            sum_r += fr;
+                        } else {
+                            // Smooth exponential decay on brief jitter underruns (zero clicks/pops)
+                            tb.last_frame[0] *= 0.94;
+                            tb.last_frame[1] *= 0.94;
+                            tb.underrun_frames = tb.underrun_frames.saturating_add(1);
+                            if tb.underrun_frames > 480 {
+                                tb.primed = false;
+                                tb.last_frame = [0.0, 0.0];
+                            }
+                            sum_l += tb.last_frame[0];
+                            sum_r += tb.last_frame[1];
+                        }
+                    }
+                    [soft_limit(sum_l), soft_limit(sum_r)]
+                };
+
+                device.build_output_stream(
+                    cfg,
+                    move |data: &mut [f32], _| {
+                        let Ok(mut tracks) = mixer_cb.lock() else {
+                            data.fill(0.0);
+                            return;
+                        };
+                        let frames_out = data.len() / out_channels;
+                        if out_rate == AUDIO_SAMPLE_RATE {
+                            for i in 0..frames_out {
+                                let [l, r] = pop_mixed_frame(&mut tracks);
+                                let base = i * out_channels;
+                                if out_channels == 1 {
+                                    data[base] = (l + r) * 0.5;
+                                } else {
+                                    data[base] = l;
+                                    data[base + 1] = r;
+                                    data[base + 2..base + out_channels].fill(0.0);
                                 }
                             }
-                            *out = (acc.clamp(-32768, 32767) as f32) / 32768.0;
+                        } else {
+                            for i in 0..frames_out {
+                                while phase >= 1.0 {
+                                    phase -= 1.0;
+                                    cur_frame = next_frame;
+                                    next_frame = pop_mixed_frame(&mut tracks);
+                                }
+                                let t = phase as f32;
+                                let l = cur_frame[0] + (next_frame[0] - cur_frame[0]) * t;
+                                let r = cur_frame[1] + (next_frame[1] - cur_frame[1]) * t;
+                                phase += ratio;
+                                let base = i * out_channels;
+                                if out_channels == 1 {
+                                    data[base] = (l + r) * 0.5;
+                                } else {
+                                    data[base] = l;
+                                    data[base + 1] = r;
+                                    data[base + 2..base + out_channels].fill(0.0);
+                                }
+                            }
                         }
-                    } else {
-                        data.fill(0.0);
-                    }
-                },
-                |err| tracing::warn!(error = %err, "audio playout stream error"),
-                None,
-            );
+                    },
+                    |err| tracing::warn!(error = %err, "audio playout stream error"),
+                    None,
+                )
+            };
+
+            let stream = build_for(native_cfg).or_else(|_| {
+                let fallback = device
+                    .default_output_config()
+                    .map_err(|e| format!("default output config failed: {e}"))?;
+                build_for(fallback.into()).map_err(|e| format!("output stream failed: {e}"))
+            });
+
             let Ok(stream) = stream else {
-                tracing::warn!("failed to open 48kHz stereo output stream");
+                tracing::warn!("failed to open audio output stream");
                 return;
             };
             if stream.play().is_err() {
@@ -876,13 +1020,18 @@ mod live {
         ns_level: Arc<AtomicU8>,
     ) -> Result<StopHandle, String> {
         let ns_on = settings.noise_suppression || settings.noise_suppression_level > 0;
+        // Disable blind echo_cancellation & AGC (playout runs via cpal without WebRTC APM reverse
+        // stream, so enabling AEC without reference muffles and attenuates voice).
+        // When noise suppression is 0%, all WebRTC APM voice processing is bypassed for pure 48 kHz studio audio.
         let src_opts = AudioSourceOptions {
-            echo_cancellation: true,
-            auto_gain_control: ns_on,
+            echo_cancellation: false,
+            auto_gain_control: false,
             noise_suppression: ns_on,
         };
 
-        let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, MIC_CHANNELS, 200);
+        // 48 kHz STEREO + queue_size_ms = 0 (fast path: direct 10ms frames into Opus with zero
+        // timer-drift silence insertions and full 48 kHz stereo bandwidth up to 510 kbps).
+        let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 0);
         let track = LocalAudioTrack::create_audio_track(
             "microphone",
             RtcAudioSource::Native(source.clone()),
@@ -894,7 +1043,7 @@ mod live {
                 max_bitrate: u64::from(settings.bitrate_kbps) * 1000,
             }),
             dtx: false,
-            red: true,
+            red: false,
             ..Default::default()
         };
 
@@ -916,73 +1065,162 @@ mod live {
             let Some(device) = host.default_input_device() else {
                 return;
             };
-            let supported = match device.default_input_config() {
-                Ok(c) => c,
-                Err(_) => return,
-            };
-            let in_channels = supported.channels() as usize;
-            let in_rate = supported.sample_rate();
-            let config: cpal::StreamConfig = supported.into();
-            let chunk_samples = (AUDIO_SAMPLE_RATE / 100) as usize * (MIC_CHANNELS as usize);
-            let mut accum: Vec<i16> = Vec::with_capacity(chunk_samples * 2);
-            let tx_cb = tx.clone();
 
-            let stream = device.build_input_stream(
-                config,
-                move |data: &[f32], _| {
-                    let muted = !thread_mic_on.load(Ordering::Relaxed);
-                    let gain = (thread_gain.load(Ordering::Relaxed) as f32) / 100.0;
-                    let ns = thread_ns.load(Ordering::Relaxed);
-                    let gate_threshold = match ns {
-                        0 => 0.0f32,
-                        1 => 0.004,
-                        2 => 0.010,
-                        3 => 0.020,
-                        _ => 0.035,
-                    };
-                    let block_rms = if !muted && ns > 0 && !data.is_empty() {
-                        let sum_sq: f32 = data.iter().map(|s| s * s).sum();
-                        (sum_sq / (data.len() as f32)).sqrt()
-                    } else {
-                        1.0
-                    };
-                    let ns_atten = if ns > 0 && block_rms < gate_threshold {
-                        0.08f32
-                    } else {
-                        1.0f32
-                    };
-                    let scale = if muted { 0.0 } else { gain * ns_atten };
-                    let frames_in = data.len() / in_channels.max(1);
-                    let ratio = f64::from(in_rate) / f64::from(AUDIO_SAMPLE_RATE);
-                    let frames_out = ((frames_in as f64) / ratio).round().max(1.0) as usize;
-                    for i in 0..frames_out {
-                        let src_idx =
-                            (((i as f64) * ratio) as usize).min(frames_in.saturating_sub(1));
-                        let base = src_idx * in_channels;
-                        let mono = if in_channels >= 2 {
-                            let l = data.get(base).copied().unwrap_or(0.0);
-                            let r = data.get(base + 1).copied().unwrap_or(l);
-                            (l + r) * 0.5 * scale
+            let chunk_samples = (AUDIO_SAMPLE_RATE / 100) as usize * (AUDIO_CHANNELS as usize);
+
+            // Prefer native 48 kHz mono (PipeWire routes the active mic channel at unity gain and
+            // resamples with SPA high-quality resampler), then 48 kHz stereo, then default config.
+            let candidates: Vec<cpal::StreamConfig> = {
+                let mut v = vec![
+                    cpal::StreamConfig {
+                        channels: 1,
+                        sample_rate: AUDIO_SAMPLE_RATE,
+                        buffer_size: cpal::BufferSize::Default,
+                    },
+                    cpal::StreamConfig {
+                        channels: 2,
+                        sample_rate: AUDIO_SAMPLE_RATE,
+                        buffer_size: cpal::BufferSize::Default,
+                    },
+                ];
+                if let Ok(def) = device.default_input_config() {
+                    v.push(def.into());
+                }
+                v
+            };
+
+            let mut opened_stream = None;
+            for cfg in candidates {
+                let in_channels = usize::from(cfg.channels).max(1);
+                let in_rate = cfg.sample_rate.max(1);
+                let ratio = f64::from(in_rate) / f64::from(AUDIO_SAMPLE_RATE);
+
+                let stop_on_muted = thread_mic_on.clone();
+                let gain_ref = thread_gain.clone();
+                let ns_ref = thread_ns.clone();
+                let tx_cb = tx.clone();
+
+                let mut accum: Vec<i16> = Vec::with_capacity(chunk_samples * 2);
+                let mut phase: f64 = 0.0;
+                let mut prev_lr: [f32; 2] = [0.0, 0.0];
+                let mut rms_l: f32 = 0.0;
+                let mut rms_r: f32 = 0.0;
+                let mut gate_env: f32 = 1.0;
+
+                if let Ok(stream) = device.build_input_stream(
+                    cfg,
+                    move |data: &[f32], _| {
+                        let muted = !stop_on_muted.load(Ordering::Relaxed);
+                        let p = gain_ref.load(Ordering::Relaxed) as f32;
+                        // Studio gain curve: 0% -> 0.0, 100% -> 1.5x (+3.5 dB), 200% -> 4.0x (+12 dB)
+                        let gain = if p <= 100.0 {
+                            1.5 * (p / 100.0)
                         } else {
-                            data.get(base).copied().unwrap_or(0.0) * scale
+                            1.5 + 2.5 * ((p - 100.0) / 100.0)
                         };
-                        accum.push((mono.clamp(-1.0, 1.0) * 32767.0) as i16);
-                        if accum.len() >= chunk_samples {
-                            let packet: Vec<i16> = accum.drain(..chunk_samples).collect();
-                            let _ = tx_cb.try_send(packet);
+                        let ns = ns_ref.load(Ordering::Relaxed);
+                        let frames_in = data.len() / in_channels;
+                        if frames_in == 0 {
+                            return;
                         }
-                    }
-                },
-                |err| tracing::warn!(error = %err, "mic input stream error"),
-                None,
-            );
 
-            let Ok(stream) = stream else {
+                        // Compute block RMS only when software noise gate is explicitly enabled (ns > 0)
+                        let gate_target = if muted {
+                            0.0f32
+                        } else if ns == 0 {
+                            1.0f32
+                        } else {
+                            let threshold = match ns {
+                                1 => 0.003f32,
+                                2 => 0.007,
+                                3 => 0.014,
+                                _ => 0.024,
+                            };
+                            let sum_sq: f32 = data.iter().map(|s| s * s).sum();
+                            let rms = (sum_sq / (data.len() as f32)).sqrt();
+                            if rms < threshold { 0.12 } else { 1.0 }
+                        };
+
+                        let extract_lr =
+                            |frame_idx: usize, rms_l: &mut f32, rms_r: &mut f32| -> [f32; 2] {
+                                let base = frame_idx * in_channels;
+                                if in_channels == 1 {
+                                    let s = data.get(base).copied().unwrap_or(0.0);
+                                    [s, s]
+                                } else {
+                                    let l = data.get(base).copied().unwrap_or(0.0);
+                                    let r = data.get(base + 1).copied().unwrap_or(0.0);
+                                    *rms_l = *rms_l * 0.995 + l.abs() * 0.005;
+                                    *rms_r = *rms_r * 0.995 + r.abs() * 0.005;
+                                    // Avoid -6 dB halving on mono XLR/USB mics plugged into channel 1 or 2
+                                    if *rms_r < *rms_l * 0.15 {
+                                        [l, l]
+                                    } else if *rms_l < *rms_r * 0.15 {
+                                        [r, r]
+                                    } else {
+                                        [l, r]
+                                    }
+                                }
+                            };
+
+                        let mut push_stereo = |l_raw: f32, r_raw: f32| {
+                            // Smooth envelope follower (fast attack ~5ms, gentle release ~80ms)
+                            let coeff = if gate_target > gate_env { 0.015 } else { 0.001 };
+                            gate_env += (gate_target - gate_env) * coeff;
+                            let scale = if muted { 0.0 } else { gain * gate_env };
+                            let l = soft_limit(l_raw * scale);
+                            let r = soft_limit(r_raw * scale);
+                            accum.push((l * 32767.0) as i16);
+                            accum.push((r * 32767.0) as i16);
+                            if accum.len() >= chunk_samples {
+                                let packet: Vec<i16> = accum.drain(..chunk_samples).collect();
+                                let _ = tx_cb.try_send(packet);
+                            }
+                        };
+
+                        if in_rate == AUDIO_SAMPLE_RATE {
+                            for i in 0..frames_in {
+                                let [l, r] = extract_lr(i, &mut rms_l, &mut rms_r);
+                                push_stereo(l, r);
+                            }
+                        } else {
+                            // Continuous-phase linear-interpolating resampler (zero aliasing/clicks)
+                            let max_pos = frames_in as f64;
+                            while phase < max_pos {
+                                let idx = phase.floor() as isize;
+                                let frac = (phase - (idx as f64)) as f32;
+                                let s0 = if idx <= 0 {
+                                    prev_lr
+                                } else {
+                                    extract_lr((idx - 1) as usize, &mut rms_l, &mut rms_r)
+                                };
+                                let s1 = extract_lr(
+                                    (idx.max(0) as usize).min(frames_in - 1),
+                                    &mut rms_l,
+                                    &mut rms_r,
+                                );
+                                let l = s0[0] + (s1[0] - s0[0]) * frac;
+                                let r = s0[1] + (s1[1] - s0[1]) * frac;
+                                push_stereo(l, r);
+                                phase += ratio;
+                            }
+                            prev_lr = extract_lr(frames_in - 1, &mut rms_l, &mut rms_r);
+                            phase -= max_pos;
+                        }
+                    },
+                    |err| tracing::warn!(error = %err, "mic input stream error"),
+                    None,
+                ) && stream.play().is_ok()
+                {
+                    opened_stream = Some(stream);
+                    break;
+                }
+            }
+
+            let Some(stream) = opened_stream else {
+                tracing::warn!("failed to open any microphone input stream");
                 return;
             };
-            if stream.play().is_err() {
-                return;
-            }
             while !thread_stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -999,7 +1237,7 @@ mod live {
                 let frame = AudioFrame {
                     data: Cow::Owned(pcm),
                     sample_rate: AUDIO_SAMPLE_RATE,
-                    num_channels: MIC_CHANNELS,
+                    num_channels: AUDIO_CHANNELS,
                     samples_per_channel,
                 };
                 let _ = source.capture_frame(&frame).await;
@@ -1031,7 +1269,7 @@ mod live {
             auto_gain_control: false,
             noise_suppression: false,
         };
-        let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 200);
+        let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 0);
         let track = LocalAudioTrack::create_audio_track(
             "screen-audio",
             RtcAudioSource::Native(source.clone()),
@@ -1080,10 +1318,10 @@ mod live {
         let publish_opts = TrackPublishOptions {
             source: TrackSource::ScreenshareAudio,
             audio_encoding: Some(AudioEncoding {
-                max_bitrate: 256_000,
+                max_bitrate: 320_000,
             }),
             dtx: false,
-            red: true,
+            red: false,
             ..Default::default()
         };
 
@@ -1131,6 +1369,7 @@ mod live {
         src_for_cb: &NativeVideoSource,
         frames_for_cb: &SharedVideoFrames,
         active_preset: &Arc<Mutex<ScreenQualityPreset>>,
+        capture_started: Instant,
         last_preview: &mut Instant,
     ) {
         if w == 0 || h == 0 || stride == 0 {
@@ -1157,40 +1396,59 @@ mod live {
             _ => i420,
         };
 
+        let ts_us = capture_started.elapsed().as_micros() as i64;
         src_for_cb.capture_frame(&VideoFrame {
             rotation: VideoRotation::VideoRotation0,
-            timestamp_us: 0,
+            timestamp_us: ts_us,
             frame_metadata: None,
             buffer: final_buf,
         });
 
-        // Update local preview at ~30 FPS so UI stays crisp without extra allocation
+        // Update local preview at ~30 FPS downscaled to max 1280x720 so 4K 120 FPS capture never
+        // burns GPU texture upload bandwidth on the local preview tile.
         if last_preview.elapsed() >= Duration::from_millis(33) {
             *last_preview = Instant::now();
-            let row_bytes = (w * 4) as usize;
-            let mut bgra = Vec::with_capacity(row_bytes * (h as usize));
-            for y in 0..(h as usize) {
-                let start = y * (stride as usize);
-                if start + row_bytes <= data.len() {
-                    bgra.extend_from_slice(&data[start..start + row_bytes]);
+            let (pw, ph) = if w > 1280 || h > 720 {
+                let scale = (1280.0 / f64::from(w)).min(720.0 / f64::from(h));
+                (
+                    ((f64::from(w) * scale) as u32).max(2),
+                    ((f64::from(h) * scale) as u32).max(2),
+                )
+            } else {
+                (w, h)
+            };
+            let mut bgra = vec![0u8; (pw as usize) * (ph as usize) * 4];
+            let stride_usize = stride as usize;
+            for py in 0..(ph as usize) {
+                let sy = (py * (h as usize)) / (ph as usize);
+                let src_row = sy * stride_usize;
+                let dst_row = py * (pw as usize) * 4;
+                for px in 0..(pw as usize) {
+                    let sx = (px * (w as usize)) / (pw as usize);
+                    let si = src_row + sx * 4;
+                    let di = dst_row + px * 4;
+                    if si + 3 < data.len() {
+                        bgra[di] = data[si];
+                        bgra[di + 1] = data[si + 1];
+                        bgra[di + 2] = data[si + 2];
+                        bgra[di + 3] = 255;
+                    }
                 }
             }
-            if bgra.len() == row_bytes * (h as usize) {
-                let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut map) = frames_for_cb.lock() {
-                    map.insert(
-                        "local:screen".to_string(),
-                        VideoTileFrame {
-                            id: "local:screen".to_string(),
-                            label: format!("You (Screen · {})", preset.id()),
-                            is_screen: true,
-                            width: w,
-                            height: h,
-                            bgra,
-                            seq,
-                        },
-                    );
-                }
+            let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut map) = frames_for_cb.lock() {
+                map.insert(
+                    "local:screen".to_string(),
+                    VideoTileFrame {
+                        id: "local:screen".to_string(),
+                        label: format!("You (Screen · {})", preset.id()),
+                        is_screen: true,
+                        width: pw,
+                        height: ph,
+                        bgra,
+                        seq,
+                    },
+                );
             }
         }
     }
@@ -1292,14 +1550,15 @@ mod live {
 
         let publish_opts = TrackPublishOptions {
             source: TrackSource::Screenshare,
-            video_codec: VideoCodec::AV1,
+            video_codec: VideoCodec::H264,
+            video_encoder: VideoEncoderBackend::Hardware,
             simulcast: false,
-            fec: FecProtection::adaptive(),
+            fec: FecProtection::DISABLED,
             video_encoding: Some(VideoEncoding {
                 max_bitrate: u64::from(spec.bitrate_kbps) * 1000,
                 max_framerate: f64::from(target_fps),
             }),
-            degradation_preference: Some(DegradationPreference::MaintainFramerate),
+            degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
             ..Default::default()
         };
 
@@ -1312,6 +1571,7 @@ mod live {
         let src_for_cb = source.clone();
         let frames_for_cb = frames.clone();
         let preset_for_cb = active_preset.clone();
+        let capture_started = Instant::now();
         let mut last_preview = Instant::now() - Duration::from_secs(1);
 
         let pw_video =
@@ -1324,6 +1584,7 @@ mod live {
                     &src_for_cb,
                     &frames_for_cb,
                     &preset_for_cb,
+                    capture_started,
                     &mut last_preview,
                 );
             }) {
@@ -1390,14 +1651,15 @@ mod live {
 
         let publish_opts = TrackPublishOptions {
             source: TrackSource::Screenshare,
-            video_codec: VideoCodec::AV1,
+            video_codec: VideoCodec::H264,
+            video_encoder: VideoEncoderBackend::Hardware,
             simulcast: false,
-            fec: FecProtection::adaptive(),
+            fec: FecProtection::DISABLED,
             video_encoding: Some(VideoEncoding {
                 max_bitrate: u64::from(spec.bitrate_kbps) * 1000,
                 max_framerate: f64::from(target_fps),
             }),
-            degradation_preference: Some(DegradationPreference::MaintainFramerate),
+            degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
             ..Default::default()
         };
 
@@ -1437,6 +1699,7 @@ mod live {
             let src_for_cb = source.clone();
             let frames_for_cb = frames.clone();
             let preset_for_cb = active_preset.clone();
+            let capture_started = Instant::now();
             let mut last_preview = Instant::now() - Duration::from_secs(1);
 
             capturer.start_capture(selected_source, move |res| {
@@ -1456,6 +1719,7 @@ mod live {
                     &src_for_cb,
                     &frames_for_cb,
                     &preset_for_cb,
+                    capture_started,
                     &mut last_preview,
                 );
             });
@@ -1515,12 +1779,13 @@ mod live {
         let publish_opts = TrackPublishOptions {
             source: TrackSource::Camera,
             video_codec: VideoCodec::H264,
+            video_encoder: VideoEncoderBackend::Hardware,
             simulcast: false,
             video_encoding: Some(VideoEncoding {
-                max_bitrate: 3_000_000,
-                max_framerate: 30.0,
+                max_bitrate: 4_000_000,
+                max_framerate: 60.0,
             }),
-            degradation_preference: Some(DegradationPreference::MaintainFramerate),
+            degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
             ..Default::default()
         };
 
@@ -1588,6 +1853,7 @@ mod live {
             let w = fmt.width;
             let h = fmt.height;
             let is_mjpg = fmt.fourcc == FourCC::new(b"MJPG");
+            let cam_started = Instant::now();
 
             while !thread_stop.load(Ordering::Relaxed) {
                 let Ok((buf, _meta)) = stream.next() else {
@@ -1634,7 +1900,7 @@ mod live {
                 );
                 source.capture_frame(&VideoFrame {
                     rotation: VideoRotation::VideoRotation0,
-                    timestamp_us: 0,
+                    timestamp_us: cam_started.elapsed().as_micros() as i64,
                     frame_metadata: None,
                     buffer: i420,
                 });

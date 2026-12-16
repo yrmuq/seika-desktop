@@ -302,40 +302,33 @@ static void on_video_process(void *data) {
         uint32_t h = v->height;
         uint32_t src_stride = d->chunk->stride > 0 ? (uint32_t)d->chunk->stride : (w * 4);
         uint32_t dst_stride = w * 4;
-        size_t need = (size_t)dst_stride * (size_t)h;
+        size_t avail = d->chunk->size;
+        bool enough_rows = (src_stride > 0 && avail >= (size_t)src_stride * (size_t)h);
 
-        if (need > v->bgra_cap) {
-            uint8_t *grown = (uint8_t *)realloc(v->bgra_buf, need);
-            if (grown) {
-                v->bgra_buf = grown;
-                v->bgra_cap = need;
-            }
-        }
+        if (enough_rows) {
+            bool is_bgra_or_bgrx = (v->video_format == SPA_VIDEO_FORMAT_BGRA ||
+                                    v->video_format == SPA_VIDEO_FORMAT_BGRx);
 
-        if (v->bgra_buf && need <= v->bgra_cap) {
-            size_t avail = d->chunk->size;
-            uint32_t rows = h;
-            if (src_stride > 0 && avail < (size_t)src_stride * (size_t)h) {
-                rows = (uint32_t)(avail / src_stride);
-            }
-
-            if (rows == h) {
-                bool swap_rb = (v->video_format == SPA_VIDEO_FORMAT_RGBA ||
-                                v->video_format == SPA_VIDEO_FORMAT_RGBx);
-                bool force_opaque = (v->video_format == SPA_VIDEO_FORMAT_BGRx ||
-                                     v->video_format == SPA_VIDEO_FORMAT_RGBx);
-
-                for (uint32_t y = 0; y < h; y++) {
-                    const uint8_t *srow = src + (size_t)y * src_stride;
-                    uint8_t *drow = v->bgra_buf + (size_t)y * dst_stride;
-                    if (!swap_rb && !force_opaque) {
-                        memcpy(drow, srow, dst_stride);
-                    } else if (!swap_rb && force_opaque) {
-                        memcpy(drow, srow, dst_stride);
-                        for (uint32_t x = 0; x < w; x++) {
-                            drow[x * 4 + 3] = 255;
-                        }
-                    } else {
+            if (is_bgra_or_bgrx) {
+                /* Zero-copy fast path: libyuv ARGBToI420 ignores the alpha byte of BGRx,
+                 * avoiding a 3+ GB/s memcpy & alpha-fill loop on 4K 120-144 FPS streams. */
+                if (v->cb) {
+                    v->cb(w, h, src_stride, src, v->userdata);
+                }
+            } else {
+                size_t need = (size_t)dst_stride * (size_t)h;
+                if (need > v->bgra_cap) {
+                    uint8_t *grown = (uint8_t *)realloc(v->bgra_buf, need);
+                    if (grown) {
+                        v->bgra_buf = grown;
+                        v->bgra_cap = need;
+                    }
+                }
+                if (v->bgra_buf && need <= v->bgra_cap) {
+                    bool force_opaque = (v->video_format == SPA_VIDEO_FORMAT_RGBx);
+                    for (uint32_t y = 0; y < h; y++) {
+                        const uint8_t *srow = src + (size_t)y * src_stride;
+                        uint8_t *drow = v->bgra_buf + (size_t)y * dst_stride;
                         for (uint32_t x = 0; x < w; x++) {
                             drow[x * 4 + 0] = srow[x * 4 + 2];
                             drow[x * 4 + 1] = srow[x * 4 + 1];
@@ -343,10 +336,9 @@ static void on_video_process(void *data) {
                             drow[x * 4 + 3] = force_opaque ? 255 : srow[x * 4 + 3];
                         }
                     }
-                }
-
-                if (v->cb) {
-                    v->cb(w, h, dst_stride, v->bgra_buf, v->userdata);
+                    if (v->cb) {
+                        v->cb(w, h, dst_stride, v->bgra_buf, v->userdata);
+                    }
                 }
             }
         }
