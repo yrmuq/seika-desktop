@@ -1,13 +1,16 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, Pixels,
-    Point, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    UTF16Selection, Window, canvas, div, img, px,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ShapedLine, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, TextAlign, TextRun, UTF16Selection, Window,
+    canvas, div, fill, img, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use seika_core::client::SeikaClient;
@@ -24,9 +27,10 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
 use uuid::Uuid;
 
+use crate::APP_ICON_PNG;
 use crate::theme::Palette;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ActiveField {
     None,
     ServerUrl,
@@ -49,9 +53,17 @@ enum ScreenTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AuthMode {
+enum AuthStep {
+    Choose,
     Login,
     Register,
+}
+
+struct InputGeometry {
+    text_origin_x: Pixels,
+    scroll_x: Pixels,
+    line: ShapedLine,
+    masked: bool,
 }
 
 struct RenderedVideoTile {
@@ -76,9 +88,12 @@ pub struct SeikaApp {
     audio: AudioSettings,
     screen_preset: ScreenQualityPreset,
     active_field: ActiveField,
+    input_cursors: HashMap<ActiveField, usize>,
+    input_geometries: Rc<RefCell<HashMap<ActiveField, InputGeometry>>>,
+    app_icon_image: Option<Arc<RenderImage>>,
 
     // Auth & connection state
-    auth_mode: AuthMode,
+    auth_step: AuthStep,
     server_url_input: String,
     username_input: String,
     password_input: String,
@@ -137,6 +152,7 @@ impl SeikaApp {
         };
         let server_url_input = config.server_url.clone();
         let username_input = config.saved_username.clone();
+        let app_icon_image = build_png_render_image(APP_ICON_PNG);
 
         // Periodic foreground tick for live WebSocket events and 30+ FPS video tile updates
         cx.spawn(async move |this, cx| {
@@ -170,8 +186,11 @@ impl SeikaApp {
             media,
             audio,
             screen_preset,
-            active_field: ActiveField::ServerUrl,
-            auth_mode: AuthMode::Login,
+            active_field: ActiveField::None,
+            input_cursors: HashMap::new(),
+            input_geometries: Rc::new(RefCell::new(HashMap::new())),
+            app_icon_image,
+            auth_step: AuthStep::Choose,
             server_url_input,
             username_input,
             password_input: String::new(),
@@ -375,9 +394,8 @@ impl SeikaApp {
         if ctrl && (key == "v" || key == "м") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
-                && let Some(target) = self.active_input_mut()
             {
-                target.push_str(text.trim_end_matches(['\r', '\n']));
+                self.insert_text_at_cursor(text.trim_end_matches(['\r', '\n']));
                 cx.notify();
             }
             cx.stop_propagation();
@@ -392,68 +410,255 @@ impl SeikaApp {
             cx.stop_propagation();
             return;
         }
-        if ctrl && (key == "u" || key == "г" || key == "backspace") {
+        if ctrl && (key == "u" || key == "г") {
+            let field = self.active_field;
             if let Some(target) = self.active_input_mut() {
                 target.clear();
+                self.input_cursors.insert(field, 0);
                 cx.notify();
             }
             cx.stop_propagation();
             return;
         }
 
-        if key == "tab" {
-            self.active_field = match self.active_field {
-                ActiveField::ServerUrl => ActiveField::Username,
-                ActiveField::Username => ActiveField::Password,
-                ActiveField::Password => {
-                    if self.auth_mode == AuthMode::Register {
-                        ActiveField::InviteCode
-                    } else {
-                        ActiveField::ServerUrl
+        match key {
+            "left" => {
+                self.move_cursor_left(ctrl);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "right" => {
+                self.move_cursor_right(ctrl);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "home" => {
+                self.move_cursor_home();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "end" => {
+                self.move_cursor_end();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "backspace" => {
+                self.backspace_at_cursor(ctrl);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "delete" => {
+                self.delete_at_cursor();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "tab" => {
+                let next = match self.active_field {
+                    ActiveField::ServerUrl => ActiveField::Username,
+                    ActiveField::Username => ActiveField::Password,
+                    ActiveField::Password => {
+                        if self.auth_step == AuthStep::Register {
+                            ActiveField::InviteCode
+                        } else {
+                            ActiveField::ServerUrl
+                        }
                     }
-                }
-                ActiveField::InviteCode => ActiveField::ServerUrl,
-                ActiveField::BotName => ActiveField::BotWebhookUrl,
-                ActiveField::BotWebhookUrl => ActiveField::BotName,
-                other => other,
-            };
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-
-        if key == "escape" {
-            self.active_field = ActiveField::None;
-            self.show_owner_leave_prompt = false;
-            self.show_dm_picker = false;
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-        if key == "enter" {
-            match self.active_field {
-                ActiveField::ServerUrl => self.connect_server(),
-                ActiveField::Username => self.active_field = ActiveField::Password,
-                ActiveField::Password | ActiveField::InviteCode => self.submit_auth(),
-                ActiveField::TotpCode => self.submit_totp(),
-                ActiveField::MessageDraft => self.send_current_message(),
-                ActiveField::GroupName => self.create_new_group(),
-                ActiveField::VoteNameDraft => self.propose_group_name_vote(),
-                ActiveField::BotName | ActiveField::BotWebhookUrl => self.create_new_bot(),
-                _ => {}
-            }
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-
-        if key == "backspace" {
-            if let Some(target) = self.active_input_mut() {
-                target.pop();
+                    ActiveField::InviteCode => ActiveField::ServerUrl,
+                    ActiveField::BotName => ActiveField::BotWebhookUrl,
+                    ActiveField::BotWebhookUrl => ActiveField::BotName,
+                    other => other,
+                };
+                self.select_field_end(next);
                 cx.notify();
+                cx.stop_propagation();
             }
-            cx.stop_propagation();
+            "escape" => {
+                self.active_field = ActiveField::None;
+                self.show_owner_leave_prompt = false;
+                self.show_dm_picker = false;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "enter" => {
+                match self.active_field {
+                    ActiveField::ServerUrl => self.select_field_end(ActiveField::Username),
+                    ActiveField::Username => self.select_field_end(ActiveField::Password),
+                    ActiveField::Password | ActiveField::InviteCode => self.submit_auth(),
+                    ActiveField::TotpCode => self.submit_totp(),
+                    ActiveField::MessageDraft => self.send_current_message(),
+                    ActiveField::GroupName => self.create_new_group(),
+                    ActiveField::VoteNameDraft => self.propose_group_name_vote(),
+                    ActiveField::BotName | ActiveField::BotWebhookUrl => self.create_new_bot(),
+                    _ => {}
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {}
         }
+    }
+
+    fn field_value(&self, field: ActiveField) -> Option<&str> {
+        match field {
+            ActiveField::ServerUrl => Some(&self.server_url_input),
+            ActiveField::Username => Some(&self.username_input),
+            ActiveField::Password => Some(&self.password_input),
+            ActiveField::InviteCode => Some(&self.invite_input),
+            ActiveField::TotpCode => Some(&self.totp_input),
+            ActiveField::MessageDraft => Some(&self.message_draft),
+            ActiveField::GroupName => Some(&self.new_group_name),
+            ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
+            ActiveField::BotName => Some(&self.new_bot_name),
+            ActiveField::BotWebhookUrl => Some(&self.new_bot_webhook),
+            ActiveField::None => None,
+        }
+    }
+
+    fn field_cursor(&self, field: ActiveField) -> usize {
+        let len = self
+            .field_value(field)
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        self.input_cursors
+            .get(&field)
+            .copied()
+            .unwrap_or(len)
+            .min(len)
+    }
+
+    fn select_field_end(&mut self, field: ActiveField) {
+        self.active_field = field;
+        let len = self
+            .field_value(field)
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        self.input_cursors.insert(field, len);
+    }
+
+    fn insert_text_at_cursor(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let field = self.active_field;
+        let cur = self.field_cursor(field);
+        let added = text.chars().count();
+        if let Some(target) = self.active_input_mut() {
+            let byte_idx = char_to_byte_idx(target, cur);
+            target.insert_str(byte_idx, text);
+            self.input_cursors.insert(field, cur + added);
+        }
+    }
+
+    fn backspace_at_cursor(&mut self, by_word: bool) {
+        let field = self.active_field;
+        let cur = self.field_cursor(field);
+        if cur == 0 {
+            return;
+        }
+        if let Some(target) = self.active_input_mut() {
+            let new_cur = if by_word {
+                prev_word_boundary(target, cur)
+            } else {
+                cur - 1
+            };
+            let start = char_to_byte_idx(target, new_cur);
+            let end = char_to_byte_idx(target, cur);
+            target.drain(start..end);
+            self.input_cursors.insert(field, new_cur);
+        }
+    }
+
+    fn delete_at_cursor(&mut self) {
+        let field = self.active_field;
+        let cur = self.field_cursor(field);
+        if let Some(target) = self.active_input_mut() {
+            let len = target.chars().count();
+            if cur >= len {
+                return;
+            }
+            let start = char_to_byte_idx(target, cur);
+            let end = char_to_byte_idx(target, cur + 1);
+            target.drain(start..end);
+            self.input_cursors.insert(field, cur);
+        }
+    }
+
+    fn move_cursor_left(&mut self, by_word: bool) {
+        let field = self.active_field;
+        let Some(text) = self.field_value(field) else {
+            return;
+        };
+        let cur = self.field_cursor(field);
+        let next = if by_word {
+            prev_word_boundary(text, cur)
+        } else {
+            cur.saturating_sub(1)
+        };
+        self.input_cursors.insert(field, next);
+    }
+
+    fn move_cursor_right(&mut self, by_word: bool) {
+        let field = self.active_field;
+        let Some(text) = self.field_value(field) else {
+            return;
+        };
+        let len = text.chars().count();
+        let cur = self.field_cursor(field);
+        let next = if by_word {
+            next_word_boundary(text, cur)
+        } else {
+            (cur + 1).min(len)
+        };
+        self.input_cursors.insert(field, next);
+    }
+
+    fn move_cursor_home(&mut self) {
+        if self.active_field != ActiveField::None {
+            self.input_cursors.insert(self.active_field, 0);
+        }
+    }
+
+    fn move_cursor_end(&mut self) {
+        let field = self.active_field;
+        if let Some(text) = self.field_value(field) {
+            self.input_cursors.insert(field, text.chars().count());
+        }
+    }
+
+    fn focus_field_at_x(
+        &mut self,
+        field: ActiveField,
+        click_x: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_field = field;
+        window.focus(&self.focus_handle, cx);
+        let char_pos = if let Some(geom) = self.input_geometries.borrow().get(&field) {
+            let local_x = (click_x - geom.text_origin_x + geom.scroll_x).max(px(0.0));
+            let byte_idx = geom.line.closest_index_for_x(local_x);
+            if geom.masked {
+                let len = self
+                    .field_value(field)
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0);
+                (byte_idx / "•".len()).min(len)
+            } else if let Some(text) = self.field_value(field) {
+                let mut clamped = byte_idx.min(text.len());
+                while clamped > 0 && !text.is_char_boundary(clamped) {
+                    clamped -= 1;
+                }
+                text[..clamped].chars().count()
+            } else {
+                0
+            }
+        } else {
+            self.field_value(field)
+                .map(|s| s.chars().count())
+                .unwrap_or(0)
+        };
+        self.input_cursors.insert(field, char_pos);
+        cx.notify();
     }
 
     fn active_input_ref(&self) -> Option<&str> {
@@ -524,20 +729,32 @@ impl SeikaApp {
     }
 
     fn submit_auth(&mut self) {
-        if self.client.is_none() {
+        self.error_banner = None;
+        self.status_banner = None;
+        let url_trimmed = self.server_url_input.trim().to_string();
+        if url_trimmed.is_empty() {
+            self.error_banner = Some(self.i18n.t_fmt(
+                58,
+                &[
+                    ("code", "SEIKA-DESK-1001"),
+                    ("message", "Server URL required"),
+                ],
+            ));
+            return;
+        }
+        let needs_reconnect = self.client.is_none() || self.config.server_url != url_trimmed;
+        if needs_reconnect {
             self.connect_server();
         }
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.error_banner = None;
         let username = self.username_input.trim().to_string();
         let password = self.password_input.clone();
         let invite = self.invite_input.trim().to_string();
 
-        let res = match self.auth_mode {
-            AuthMode::Login => self.rt.block_on(client.login(&username, &password)),
-            AuthMode::Register => self.rt.block_on(client.register(
+        let res = match self.auth_step {
+            AuthStep::Register => self.rt.block_on(client.register(
                 &username,
                 Some(&username),
                 &password,
@@ -547,6 +764,9 @@ impl SeikaApp {
                     Some(invite.as_str())
                 },
             )),
+            AuthStep::Login | AuthStep::Choose => {
+                self.rt.block_on(client.login(&username, &password))
+            }
         };
 
         match res {
@@ -560,8 +780,9 @@ impl SeikaApp {
                     self.totp_qr_image = build_qr_render_image(uri);
                 }
                 self.challenge = Some(challenge);
-                self.active_field = ActiveField::TotpCode;
+                self.select_field_end(ActiveField::TotpCode);
                 self.password_input.clear();
+                self.input_cursors.insert(ActiveField::Password, 0);
             }
             Err(e) => {
                 self.error_banner = Some(
@@ -1033,6 +1254,8 @@ impl SeikaApp {
         self.leave_active_call();
         self.session = None;
         self.challenge = None;
+        self.auth_step = AuthStep::Choose;
+        self.active_field = ActiveField::None;
         if let Some(old) = self.totp_qr_image.take() {
             self.retired_images.push(old);
         }
@@ -1058,96 +1281,184 @@ impl SeikaApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.active_field == field;
-        let shown = if masked {
-            "•".repeat(value.chars().count())
+        let shown: SharedString = if masked {
+            "•".repeat(value.chars().count()).into()
         } else {
-            value.to_string()
+            value.to_string().into()
         };
+        let cursor_chars = self.field_cursor(field);
+        let cursor_byte = if masked {
+            cursor_chars * "•".len()
+        } else {
+            char_to_byte_idx(value, cursor_chars)
+        };
+        let geometries = self.input_geometries.clone();
+        let text_color = pal.text;
+        let accent_color = pal.accent;
+
         div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .child(div().text_xs().text_color(pal.muted).child(label))
+            .gap(px(6.0))
+            .child(div().text_sm().text_color(pal.muted).child(label))
             .child(
                 div()
                     .id(id)
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
+                    .w_full()
+                    .min_h(px(44.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
                     .bg(pal.bg)
-                    .border_1()
+                    .border_2()
                     .border_color(if active { pal.accent } else { pal.border })
-                    .text_color(pal.text)
-                    .min_h(px(34.0))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.active_field = field;
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }))
-                    .child(if active {
-                        SharedString::from(format!("{shown}|"))
-                    } else if shown.is_empty() {
-                        SharedString::from(" ")
-                    } else {
-                        SharedString::from(shown)
-                    }),
+                    .cursor_text()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.focus_field_at_x(field, ev.position.x, window, cx);
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                let style = window.text_style();
+                                let font_size = px(15.0);
+                                let line_height = px(22.0);
+                                let run = TextRun {
+                                    len: shown.len(),
+                                    font: style.font(),
+                                    color: text_color.into(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                };
+                                let line = window.text_system().shape_line(
+                                    shown.clone(),
+                                    font_size,
+                                    &[run],
+                                    None,
+                                );
+                                let cursor_x = line.x_for_index(cursor_byte);
+                                let visible_w = (bounds.size.width - px(4.0)).max(px(1.0));
+                                let scroll_x = if cursor_x > visible_w {
+                                    cursor_x - visible_w
+                                } else {
+                                    px(0.0)
+                                };
+                                geometries.borrow_mut().insert(
+                                    field,
+                                    InputGeometry {
+                                        text_origin_x: bounds.origin.x,
+                                        scroll_x,
+                                        line: line.clone(),
+                                        masked,
+                                    },
+                                );
+                                let origin = point(
+                                    bounds.origin.x - scroll_x,
+                                    bounds.origin.y + (bounds.size.height - line_height) * 0.5,
+                                );
+                                let _ = line.paint(
+                                    origin,
+                                    line_height,
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                                if active {
+                                    let caret_x = bounds.origin.x - scroll_x + cursor_x;
+                                    let caret_bounds = Bounds::new(
+                                        point(caret_x, bounds.origin.y + px(1.0)),
+                                        size(px(2.0), (bounds.size.height - px(2.0)).max(px(16.0))),
+                                    );
+                                    window.paint_quad(fill(caret_bounds, accent_color));
+                                }
+                            },
+                        )
+                        .w_full()
+                        .h(px(22.0)),
+                    ),
             )
     }
 
     fn render_auth_view(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut card = div()
-            .w(px(460.0))
-            .p(px(24.0))
-            .rounded(px(12.0))
+            .w(px(500.0))
+            .p(px(28.0))
+            .rounded(px(14.0))
             .bg(pal.surface)
             .border_1()
             .border_color(pal.border)
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .text_xl()
-                    .text_color(pal.text)
-                    .child(self.i18n.t(1).to_string()),
-            )
-            .child(div().text_xs().text_color(pal.muted).child(format!(
-                "{}: {:?} | {:?} | {}",
-                self.i18n.t(52),
-                self.media.display,
-                self.media.gpu_vendor,
-                self.media.preferred_encoder.label()
-            )));
-
-        if let Some(err) = &self.error_banner {
-            card = card.child(
-                div()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(pal.danger)
-                    .text_color(pal.danger)
-                    .text_sm()
-                    .child(err.clone()),
-            );
-        }
-        if let Some(st) = &self.status_banner {
-            card = card.child(
-                div()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(pal.badge_bg)
-                    .text_color(pal.text)
-                    .text_sm()
-                    .child(st.clone()),
-            );
-        }
+            .gap(px(14.0));
 
         if let Some(ch) = &self.challenge {
-            if let Some(qr_img) = &self.totp_qr_image {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .id("btn-back-totp")
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface_alt)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_color(pal.text)
+                            .text_lg()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.challenge = None;
+                                this.totp_input.clear();
+                                this.error_banner = None;
+                                this.status_banner = None;
+                                if let Some(old) = this.totp_qr_image.take() {
+                                    this.retired_images.push(old);
+                                }
+                                this.select_field_end(ActiveField::Password);
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child("←"),
+                    )
+                    .child(
+                        div()
+                            .text_xl()
+                            .text_color(pal.text)
+                            .child(self.i18n.t(9).to_string()),
+                    ),
+            );
+
+            if let Some(err) = &self.error_banner {
                 card = card.child(
                     div()
                         .p(px(10.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(pal.danger)
+                        .text_color(pal.danger)
+                        .text_sm()
+                        .child(err.clone()),
+                );
+            }
+
+            if let Some(qr_img) = &self.totp_qr_image {
+                card = card.child(
+                    div()
+                        .p(px(12.0))
                         .rounded(px(10.0))
                         .bg(gpui::rgb(0xffffff))
                         .flex()
@@ -1168,6 +1479,7 @@ impl SeikaApp {
                         .p(px(10.0))
                         .rounded(px(8.0))
                         .bg(pal.surface_alt)
+                        .cursor_pointer()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
@@ -1196,18 +1508,162 @@ impl SeikaApp {
                 .child(
                     div()
                         .id("btn-verify-totp")
-                        .px(px(14.0))
-                        .py(px(9.0))
-                        .rounded(px(6.0))
+                        .w_full()
+                        .h(px(46.0))
+                        .rounded(px(8.0))
                         .bg(pal.accent)
                         .text_color(pal.accent_text)
+                        .text_base()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.submit_totp();
                             cx.notify();
                         }))
                         .child(self.i18n.t(10).to_string()),
                 );
+        } else if self.auth_step == AuthStep::Choose {
+            let mut header = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.0))
+                .py(px(8.0));
+            if let Some(icon_img) = &self.app_icon_image {
+                header = header.child(
+                    img(icon_img.clone())
+                        .w(px(64.0))
+                        .h(px(64.0))
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
+            header = header
+                .child(
+                    div()
+                        .text_2xl()
+                        .text_color(pal.text)
+                        .child(self.i18n.t(1).to_string()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(pal.muted)
+                        .child(self.i18n.t(59).to_string()),
+                );
+
+            card = card
+                .child(header)
+                .child(
+                    div()
+                        .id("btn-choose-login")
+                        .w_full()
+                        .h(px(48.0))
+                        .rounded(px(8.0))
+                        .bg(pal.accent)
+                        .text_color(pal.accent_text)
+                        .text_base()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.auth_step = AuthStep::Login;
+                            this.error_banner = None;
+                            this.status_banner = None;
+                            let first = if this.server_url_input.trim().is_empty() {
+                                ActiveField::ServerUrl
+                            } else {
+                                ActiveField::Username
+                            };
+                            this.select_field_end(first);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(3).to_string()),
+                )
+                .child(
+                    div()
+                        .id("btn-choose-register")
+                        .w_full()
+                        .h(px(48.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface_alt)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_color(pal.text)
+                        .text_base()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.auth_step = AuthStep::Register;
+                            this.error_banner = None;
+                            this.status_banner = None;
+                            let first = if this.server_url_input.trim().is_empty() {
+                                ActiveField::ServerUrl
+                            } else {
+                                ActiveField::Username
+                            };
+                            this.select_field_end(first);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(4).to_string()),
+                );
         } else {
+            let step_title = if self.auth_step == AuthStep::Login {
+                self.i18n.t(3).to_string()
+            } else {
+                self.i18n.t(4).to_string()
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .id("btn-back-auth")
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface_alt)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_color(pal.text)
+                            .text_lg()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.auth_step = AuthStep::Choose;
+                                this.active_field = ActiveField::None;
+                                this.error_banner = None;
+                                this.status_banner = None;
+                                cx.notify();
+                            }))
+                            .child("←"),
+                    )
+                    .child(div().text_xl().text_color(pal.text).child(step_title)),
+            );
+
+            if let Some(err) = &self.error_banner {
+                card = card.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(pal.danger)
+                        .text_color(pal.danger)
+                        .text_sm()
+                        .child(err.clone()),
+                );
+            }
+
             card = card
                 .child(self.render_input_box(
                     "input-server-url",
@@ -1218,71 +1674,6 @@ impl SeikaApp {
                     pal,
                     cx,
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .id("btn-connect")
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(6.0))
-                                .bg(pal.surface_alt)
-                                .border_1()
-                                .border_color(pal.border)
-                                .text_color(pal.text)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.connect_server();
-                                    cx.notify();
-                                }))
-                                .child(self.i18n.t(53).to_string()),
-                        )
-                        .child(
-                            div()
-                                .id("btn-mode-login")
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(6.0))
-                                .bg(if self.auth_mode == AuthMode::Login {
-                                    pal.accent
-                                } else {
-                                    pal.surface_alt
-                                })
-                                .text_color(if self.auth_mode == AuthMode::Login {
-                                    pal.accent_text
-                                } else {
-                                    pal.text
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.auth_mode = AuthMode::Login;
-                                    cx.notify();
-                                }))
-                                .child(self.i18n.t(3).to_string()),
-                        )
-                        .child(
-                            div()
-                                .id("btn-mode-register")
-                                .px(px(12.0))
-                                .py(px(7.0))
-                                .rounded(px(6.0))
-                                .bg(if self.auth_mode == AuthMode::Register {
-                                    pal.accent
-                                } else {
-                                    pal.surface_alt
-                                })
-                                .text_color(if self.auth_mode == AuthMode::Register {
-                                    pal.accent_text
-                                } else {
-                                    pal.text
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.auth_mode = AuthMode::Register;
-                                    cx.notify();
-                                }))
-                                .child(self.i18n.t(4).to_string()),
-                        ),
-                )
                 .child(self.render_input_box(
                     "input-username",
                     self.i18n.t(5).to_string(),
@@ -1302,7 +1693,7 @@ impl SeikaApp {
                     cx,
                 ));
 
-            if self.auth_mode == AuthMode::Register {
+            if self.auth_step == AuthStep::Register {
                 card = card.child(self.render_input_box(
                     "input-invite",
                     self.i18n.t(8).to_string(),
@@ -1317,16 +1708,21 @@ impl SeikaApp {
             card = card.child(
                 div()
                     .id("btn-submit-auth")
-                    .px(px(14.0))
-                    .py(px(9.0))
-                    .rounded(px(6.0))
+                    .w_full()
+                    .h(px(46.0))
+                    .rounded(px(8.0))
                     .bg(pal.accent)
                     .text_color(pal.accent_text)
+                    .text_base()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.submit_auth();
                         cx.notify();
                     }))
-                    .child(if self.auth_mode == AuthMode::Login {
+                    .child(if self.auth_step == AuthStep::Login {
                         self.i18n.t(3).to_string()
                     } else {
                         self.i18n.t(4).to_string()
@@ -1347,6 +1743,22 @@ impl SeikaApp {
             .selected_chat_id
             .and_then(|id| self.chats.iter().find(|c| c.id == id));
 
+        let mut brand_row = div().flex().items_center().gap(px(8.0)).pb(px(4.0));
+        if let Some(icon_img) = &self.app_icon_image {
+            brand_row = brand_row.child(
+                img(icon_img.clone())
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        brand_row = brand_row.child(
+            div()
+                .text_base()
+                .text_color(pal.text)
+                .child(self.i18n.t(1).to_string()),
+        );
+
         let mut sidebar = div()
             .w(px(270.0))
             .h_full()
@@ -1357,6 +1769,7 @@ impl SeikaApp {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .child(brand_row)
             .child(
                 div()
                     .flex()
@@ -2714,12 +3127,10 @@ impl EntityInputHandler for SeikaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(target) = self.active_input_mut() {
-            let cleaned = text.trim_end_matches(['\r', '\n']);
-            if !cleaned.is_empty() {
-                target.push_str(cleaned);
-                cx.notify();
-            }
+        let cleaned = text.trim_end_matches(['\r', '\n']);
+        if !cleaned.is_empty() {
+            self.insert_text_at_cursor(cleaned);
+            cx.notify();
         }
     }
 
@@ -2731,12 +3142,10 @@ impl EntityInputHandler for SeikaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(target) = self.active_input_mut() {
-            let cleaned = new_text.trim_end_matches(['\r', '\n']);
-            if !cleaned.is_empty() {
-                target.push_str(cleaned);
-                cx.notify();
-            }
+        let cleaned = new_text.trim_end_matches(['\r', '\n']);
+        if !cleaned.is_empty() {
+            self.insert_text_at_cursor(cleaned);
+            cx.notify();
         }
     }
 
@@ -2843,4 +3252,47 @@ fn build_qr_render_image(uri: &str) -> Option<Arc<RenderImage>> {
 
     let rgba = RgbaImage::from_raw(img_side, img_side, bgra)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(rgba)])))
+}
+
+fn build_png_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut bgra = rgba.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let frame_img = RgbaImage::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(frame_img)])))
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
+}
+
+fn prev_word_boundary(s: &str, cur: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = cur.min(chars.len());
+    while i > 0 && !chars[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    while i > 0 && chars[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    i
+}
+
+fn next_word_boundary(s: &str, cur: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = cur.min(chars.len());
+    while i < chars.len() && chars[i].is_alphanumeric() {
+        i += 1;
+    }
+    while i < chars.len() && !chars[i].is_alphanumeric() {
+        i += 1;
+    }
+    i
 }
