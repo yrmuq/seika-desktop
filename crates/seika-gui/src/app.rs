@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ShapedLine, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, TextAlign, TextRun, UTF16Selection, Window,
-    canvas, div, fill, img, point, px, size,
+    Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
+    ShapedLine, SharedString, StatefulInteractiveElement, Styled, StyledImage, TextAlign, TextRun,
+    UTF16Selection, Window, canvas, div, fill, img, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use seika_core::client::SeikaClient;
@@ -59,6 +59,33 @@ enum AuthStep {
     Register,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FieldSelection {
+    anchor: usize,
+    cursor: usize,
+}
+
+impl FieldSelection {
+    fn caret(pos: usize) -> Self {
+        Self {
+            anchor: pos,
+            cursor: pos,
+        }
+    }
+
+    fn range(self) -> (usize, usize) {
+        if self.anchor <= self.cursor {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+
+    fn has_selection(self) -> bool {
+        self.anchor != self.cursor
+    }
+}
+
 struct InputGeometry {
     text_origin_x: Pixels,
     scroll_x: Pixels,
@@ -88,7 +115,8 @@ pub struct SeikaApp {
     audio: AudioSettings,
     screen_preset: ScreenQualityPreset,
     active_field: ActiveField,
-    input_cursors: HashMap<ActiveField, usize>,
+    input_selections: HashMap<ActiveField, FieldSelection>,
+    dragging_field: Option<ActiveField>,
     input_geometries: Rc<RefCell<HashMap<ActiveField, InputGeometry>>>,
     app_icon_image: Option<Arc<RenderImage>>,
 
@@ -187,7 +215,8 @@ impl SeikaApp {
             audio,
             screen_preset,
             active_field: ActiveField::None,
-            input_cursors: HashMap::new(),
+            input_selections: HashMap::new(),
+            dragging_field: None,
             input_geometries: Rc::new(RefCell::new(HashMap::new())),
             app_icon_image,
             auth_step: AuthStep::Choose,
@@ -390,7 +419,24 @@ impl SeikaApp {
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
 
+        if ctrl && (key == "a" || key == "ф") {
+            let field = self.active_field;
+            if field != ActiveField::None {
+                let len = self.field_char_len(field);
+                self.input_selections.insert(
+                    field,
+                    FieldSelection {
+                        anchor: 0,
+                        cursor: len,
+                    },
+                );
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if ctrl && (key == "v" || key == "м") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
@@ -402,11 +448,29 @@ impl SeikaApp {
             return;
         }
         if ctrl && (key == "c" || key == "с") {
-            if let Some(target) = self.active_input_ref()
-                && !target.is_empty()
+            if let Some(copied) = self.selected_or_all_copyable()
+                && !copied.is_empty()
             {
-                cx.write_to_clipboard(ClipboardItem::new_string(target.to_string()));
+                cx.write_to_clipboard(ClipboardItem::new_string(copied));
             }
+            cx.stop_propagation();
+            return;
+        }
+        if ctrl && (key == "x" || key == "ч") {
+            if let Some(copied) = self.selected_or_all_copyable()
+                && !copied.is_empty()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied));
+            }
+            let field = self.active_field;
+            if self.field_selection(field).has_selection() {
+                self.delete_selected_range();
+            } else if let Some(target) = self.active_input_mut() {
+                target.clear();
+                self.input_selections
+                    .insert(field, FieldSelection::caret(0));
+            }
+            cx.notify();
             cx.stop_propagation();
             return;
         }
@@ -414,7 +478,8 @@ impl SeikaApp {
             let field = self.active_field;
             if let Some(target) = self.active_input_mut() {
                 target.clear();
-                self.input_cursors.insert(field, 0);
+                self.input_selections
+                    .insert(field, FieldSelection::caret(0));
                 cx.notify();
             }
             cx.stop_propagation();
@@ -423,22 +488,22 @@ impl SeikaApp {
 
         match key {
             "left" => {
-                self.move_cursor_left(ctrl);
+                self.move_cursor_left(ctrl, shift);
                 cx.notify();
                 cx.stop_propagation();
             }
             "right" => {
-                self.move_cursor_right(ctrl);
+                self.move_cursor_right(ctrl, shift);
                 cx.notify();
                 cx.stop_propagation();
             }
             "home" => {
-                self.move_cursor_home();
+                self.move_cursor_home(shift);
                 cx.notify();
                 cx.stop_propagation();
             }
             "end" => {
-                self.move_cursor_end();
+                self.move_cursor_end(shift);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -474,6 +539,7 @@ impl SeikaApp {
             }
             "escape" => {
                 self.active_field = ActiveField::None;
+                self.dragging_field = None;
                 self.show_owner_leave_prompt = false;
                 self.show_dm_picker = false;
                 cx.notify();
@@ -514,25 +580,61 @@ impl SeikaApp {
         }
     }
 
-    fn field_cursor(&self, field: ActiveField) -> usize {
-        let len = self
-            .field_value(field)
+    fn field_char_len(&self, field: ActiveField) -> usize {
+        self.field_value(field)
             .map(|s| s.chars().count())
-            .unwrap_or(0);
-        self.input_cursors
+            .unwrap_or(0)
+    }
+
+    fn field_selection(&self, field: ActiveField) -> FieldSelection {
+        let len = self.field_char_len(field);
+        let sel = self
+            .input_selections
             .get(&field)
             .copied()
-            .unwrap_or(len)
-            .min(len)
+            .unwrap_or_else(|| FieldSelection::caret(len));
+        FieldSelection {
+            anchor: sel.anchor.min(len),
+            cursor: sel.cursor.min(len),
+        }
+    }
+
+    fn selected_or_all_copyable(&self) -> Option<String> {
+        let target = self.active_input_ref()?;
+        let sel = self.field_selection(self.active_field);
+        if sel.has_selection() {
+            let (s, e) = sel.range();
+            let sb = char_to_byte_idx(target, s);
+            let eb = char_to_byte_idx(target, e);
+            Some(target[sb..eb].to_string())
+        } else {
+            Some(target.to_string())
+        }
     }
 
     fn select_field_end(&mut self, field: ActiveField) {
         self.active_field = field;
-        let len = self
-            .field_value(field)
-            .map(|s| s.chars().count())
-            .unwrap_or(0);
-        self.input_cursors.insert(field, len);
+        let len = self.field_char_len(field);
+        self.input_selections
+            .insert(field, FieldSelection::caret(len));
+    }
+
+    fn delete_selected_range(&mut self) -> bool {
+        let field = self.active_field;
+        let sel = self.field_selection(field);
+        if !sel.has_selection() {
+            return false;
+        }
+        let (start_c, end_c) = sel.range();
+        if let Some(target) = self.active_input_mut() {
+            let start = char_to_byte_idx(target, start_c);
+            let end = char_to_byte_idx(target, end_c);
+            target.drain(start..end);
+            self.input_selections
+                .insert(field, FieldSelection::caret(start_c));
+            return true;
+        }
+        false
     }
 
     fn insert_text_at_cursor(&mut self, text: &str) {
@@ -540,18 +642,23 @@ impl SeikaApp {
             return;
         }
         let field = self.active_field;
-        let cur = self.field_cursor(field);
+        self.delete_selected_range();
+        let cur = self.field_selection(field).cursor;
         let added = text.chars().count();
         if let Some(target) = self.active_input_mut() {
             let byte_idx = char_to_byte_idx(target, cur);
             target.insert_str(byte_idx, text);
-            self.input_cursors.insert(field, cur + added);
+            self.input_selections
+                .insert(field, FieldSelection::caret(cur + added));
         }
     }
 
     fn backspace_at_cursor(&mut self, by_word: bool) {
+        if self.delete_selected_range() {
+            return;
+        }
         let field = self.active_field;
-        let cur = self.field_cursor(field);
+        let cur = self.field_selection(field).cursor;
         if cur == 0 {
             return;
         }
@@ -564,13 +671,17 @@ impl SeikaApp {
             let start = char_to_byte_idx(target, new_cur);
             let end = char_to_byte_idx(target, cur);
             target.drain(start..end);
-            self.input_cursors.insert(field, new_cur);
+            self.input_selections
+                .insert(field, FieldSelection::caret(new_cur));
         }
     }
 
     fn delete_at_cursor(&mut self) {
+        if self.delete_selected_range() {
+            return;
+        }
         let field = self.active_field;
-        let cur = self.field_cursor(field);
+        let cur = self.field_selection(field).cursor;
         if let Some(target) = self.active_input_mut() {
             let len = target.chars().count();
             if cur >= len {
@@ -579,69 +690,109 @@ impl SeikaApp {
             let start = char_to_byte_idx(target, cur);
             let end = char_to_byte_idx(target, cur + 1);
             target.drain(start..end);
-            self.input_cursors.insert(field, cur);
+            self.input_selections
+                .insert(field, FieldSelection::caret(cur));
         }
     }
 
-    fn move_cursor_left(&mut self, by_word: bool) {
+    fn move_cursor_left(&mut self, by_word: bool, extend: bool) {
         let field = self.active_field;
         let Some(text) = self.field_value(field) else {
             return;
         };
-        let cur = self.field_cursor(field);
+        let sel = self.field_selection(field);
+        if !extend && sel.has_selection() {
+            let (start, _) = sel.range();
+            self.input_selections
+                .insert(field, FieldSelection::caret(start));
+            return;
+        }
         let next = if by_word {
-            prev_word_boundary(text, cur)
+            prev_word_boundary(text, sel.cursor)
         } else {
-            cur.saturating_sub(1)
+            sel.cursor.saturating_sub(1)
         };
-        self.input_cursors.insert(field, next);
+        let updated = if extend {
+            FieldSelection {
+                anchor: sel.anchor,
+                cursor: next,
+            }
+        } else {
+            FieldSelection::caret(next)
+        };
+        self.input_selections.insert(field, updated);
     }
 
-    fn move_cursor_right(&mut self, by_word: bool) {
+    fn move_cursor_right(&mut self, by_word: bool, extend: bool) {
         let field = self.active_field;
         let Some(text) = self.field_value(field) else {
             return;
         };
         let len = text.chars().count();
-        let cur = self.field_cursor(field);
+        let sel = self.field_selection(field);
+        if !extend && sel.has_selection() {
+            let (_, end) = sel.range();
+            self.input_selections
+                .insert(field, FieldSelection::caret(end));
+            return;
+        }
         let next = if by_word {
-            next_word_boundary(text, cur)
+            next_word_boundary(text, sel.cursor)
         } else {
-            (cur + 1).min(len)
+            (sel.cursor + 1).min(len)
         };
-        self.input_cursors.insert(field, next);
+        let updated = if extend {
+            FieldSelection {
+                anchor: sel.anchor,
+                cursor: next,
+            }
+        } else {
+            FieldSelection::caret(next)
+        };
+        self.input_selections.insert(field, updated);
     }
 
-    fn move_cursor_home(&mut self) {
-        if self.active_field != ActiveField::None {
-            self.input_cursors.insert(self.active_field, 0);
-        }
-    }
-
-    fn move_cursor_end(&mut self) {
+    fn move_cursor_home(&mut self, extend: bool) {
         let field = self.active_field;
-        if let Some(text) = self.field_value(field) {
-            self.input_cursors.insert(field, text.chars().count());
+        if field == ActiveField::None {
+            return;
         }
+        let sel = self.field_selection(field);
+        let updated = if extend {
+            FieldSelection {
+                anchor: sel.anchor,
+                cursor: 0,
+            }
+        } else {
+            FieldSelection::caret(0)
+        };
+        self.input_selections.insert(field, updated);
     }
 
-    fn focus_field_at_x(
-        &mut self,
-        field: ActiveField,
-        click_x: Pixels,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_field = field;
-        window.focus(&self.focus_handle, cx);
-        let char_pos = if let Some(geom) = self.input_geometries.borrow().get(&field) {
+    fn move_cursor_end(&mut self, extend: bool) {
+        let field = self.active_field;
+        let len = self.field_char_len(field);
+        if field == ActiveField::None {
+            return;
+        }
+        let sel = self.field_selection(field);
+        let updated = if extend {
+            FieldSelection {
+                anchor: sel.anchor,
+                cursor: len,
+            }
+        } else {
+            FieldSelection::caret(len)
+        };
+        self.input_selections.insert(field, updated);
+    }
+
+    fn char_index_at_x(&self, field: ActiveField, click_x: Pixels) -> usize {
+        if let Some(geom) = self.input_geometries.borrow().get(&field) {
             let local_x = (click_x - geom.text_origin_x + geom.scroll_x).max(px(0.0));
             let byte_idx = geom.line.closest_index_for_x(local_x);
             if geom.masked {
-                let len = self
-                    .field_value(field)
-                    .map(|s| s.chars().count())
-                    .unwrap_or(0);
+                let len = self.field_char_len(field);
                 (byte_idx / "•".len()).min(len)
             } else if let Some(text) = self.field_value(field) {
                 let mut clamped = byte_idx.min(text.len());
@@ -653,12 +804,72 @@ impl SeikaApp {
                 0
             }
         } else {
-            self.field_value(field)
-                .map(|s| s.chars().count())
-                .unwrap_or(0)
-        };
-        self.input_cursors.insert(field, char_pos);
+            self.field_char_len(field)
+        }
+    }
+
+    fn handle_input_mouse_down(
+        &mut self,
+        field: ActiveField,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_field = self.active_field == field;
+        self.active_field = field;
+        window.focus(&self.focus_handle, cx);
+
+        if ev.click_count >= 2 {
+            let len = self.field_char_len(field);
+            self.input_selections.insert(
+                field,
+                FieldSelection {
+                    anchor: 0,
+                    cursor: len,
+                },
+            );
+            self.dragging_field = None;
+        } else {
+            let pos = self.char_index_at_x(field, ev.position.x);
+            let sel = if ev.modifiers.shift && same_field {
+                let prev = self.field_selection(field);
+                FieldSelection {
+                    anchor: prev.anchor,
+                    cursor: pos,
+                }
+            } else {
+                FieldSelection::caret(pos)
+            };
+            self.input_selections.insert(field, sel);
+            self.dragging_field = Some(field);
+        }
         cx.notify();
+    }
+
+    fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(field) = self.dragging_field else {
+            return;
+        };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.dragging_field = None;
+            return;
+        }
+        let pos = self.char_index_at_x(field, ev.position.x);
+        let prev = self.field_selection(field);
+        if prev.cursor != pos {
+            self.input_selections.insert(
+                field,
+                FieldSelection {
+                    anchor: prev.anchor,
+                    cursor: pos,
+                },
+            );
+            cx.notify();
+        }
+    }
+
+    fn handle_mouse_up(&mut self, _ev: &MouseUpEvent) {
+        self.dragging_field = None;
     }
 
     fn active_input_ref(&self) -> Option<&str> {
@@ -782,7 +993,8 @@ impl SeikaApp {
                 self.challenge = Some(challenge);
                 self.select_field_end(ActiveField::TotpCode);
                 self.password_input.clear();
-                self.input_cursors.insert(ActiveField::Password, 0);
+                self.input_selections
+                    .insert(ActiveField::Password, FieldSelection::caret(0));
             }
             Err(e) => {
                 self.error_banner = Some(
@@ -809,7 +1021,7 @@ impl SeikaApp {
                 client.set_access_token(Some(session.access_token.clone()));
                 self.config.refresh_token = Some(session.refresh_token.clone());
                 let _ = self.config.save();
-                self.ws_rx = client.spawn_websocket().ok();
+                self.ws_rx = client.spawn_websocket(self.rt.handle()).ok();
                 self.session = Some(session);
                 self.challenge = None;
                 if let Some(old) = self.totp_qr_image.take() {
@@ -1286,12 +1498,18 @@ impl SeikaApp {
         } else {
             value.to_string().into()
         };
-        let cursor_chars = self.field_cursor(field);
-        let cursor_byte = if masked {
-            cursor_chars * "•".len()
-        } else {
-            char_to_byte_idx(value, cursor_chars)
+        let sel = self.field_selection(field);
+        let (sel_start_chars, sel_end_chars) = sel.range();
+        let to_byte = |c: usize| {
+            if masked {
+                c * "•".len()
+            } else {
+                char_to_byte_idx(value, c)
+            }
         };
+        let cursor_byte = to_byte(sel.cursor);
+        let sel_start_byte = to_byte(sel_start_chars);
+        let sel_end_byte = to_byte(sel_end_chars);
         let geometries = self.input_geometries.clone();
         let text_color = pal.text;
         let accent_color = pal.accent;
@@ -1319,7 +1537,7 @@ impl SeikaApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            this.focus_field_at_x(field, ev.position.x, window, cx);
+                            this.handle_input_mouse_down(field, ev, window, cx);
                         }),
                     )
                     .child(
@@ -1359,6 +1577,26 @@ impl SeikaApp {
                                         masked,
                                     },
                                 );
+                                if active && sel_start_byte < sel_end_byte {
+                                    let x0 = (bounds.origin.x - scroll_x
+                                        + line.x_for_index(sel_start_byte))
+                                    .max(bounds.origin.x);
+                                    let x1 = (bounds.origin.x - scroll_x
+                                        + line.x_for_index(sel_end_byte))
+                                    .min(bounds.origin.x + bounds.size.width);
+                                    if x1 > x0 {
+                                        let mut sel_bg: Hsla = accent_color.into();
+                                        sel_bg.a = 0.35;
+                                        let sel_bounds = Bounds::new(
+                                            point(x0, bounds.origin.y + px(1.0)),
+                                            size(
+                                                x1 - x0,
+                                                (bounds.size.height - px(2.0)).max(px(16.0)),
+                                            ),
+                                        );
+                                        window.paint_quad(fill(sel_bounds, sel_bg));
+                                    }
+                                }
                                 let origin = point(
                                     bounds.origin.x - scroll_x,
                                     bounds.origin.y + (bounds.size.height - line_height) * 0.5,
@@ -1539,19 +1777,12 @@ impl SeikaApp {
                         .object_fit(ObjectFit::Contain),
                 );
             }
-            header = header
-                .child(
-                    div()
-                        .text_2xl()
-                        .text_color(pal.text)
-                        .child(self.i18n.t(1).to_string()),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(pal.muted)
-                        .child(self.i18n.t(59).to_string()),
-                );
+            header = header.child(
+                div()
+                    .text_2xl()
+                    .text_color(pal.text)
+                    .child(self.i18n.t(1).to_string()),
+            );
 
             card = card
                 .child(header)
@@ -3200,6 +3431,15 @@ impl Render for SeikaApp {
             .bg(pal.bg)
             .text_color(pal.text)
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.handle_mouse_move(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    this.handle_mouse_up(event);
+                }),
+            )
             .on_key_down(cx.listener(|this, event, _, cx| {
                 this.handle_key_down(event, cx);
             }))

@@ -500,7 +500,10 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-4001").await
     }
 
-    pub fn spawn_websocket(&self) -> ClientResult<mpsc::UnboundedReceiver<WsEvent>> {
+    pub fn spawn_websocket(
+        &self,
+        rt: &tokio::runtime::Handle,
+    ) -> ClientResult<mpsc::UnboundedReceiver<WsEvent>> {
         let token = self
             .access_token
             .clone()
@@ -518,7 +521,7 @@ impl SeikaClient {
         let ws_url = format!("{ws_base}/api/v1/ws?token={token}");
         let (tx, rx) = mpsc::unbounded_channel();
 
-        tokio::spawn(async move {
+        rt.spawn(async move {
             loop {
                 if tx.is_closed() {
                     break;

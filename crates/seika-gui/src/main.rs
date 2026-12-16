@@ -37,12 +37,13 @@ fn ensure_linux_desktop_icon() {
 
     let icon_dir = data_home.join("icons/hicolor/256x256/apps");
     let icon_path = icon_dir.join("io.github.yrmuq.Seika.png");
+    let mut updated = false;
     if std::fs::create_dir_all(&icon_dir).is_ok() {
         let needs_write = std::fs::metadata(&icon_path)
             .map(|m| m.len() != APP_ICON_PNG.len() as u64)
             .unwrap_or(true);
-        if needs_write {
-            let _ = std::fs::write(&icon_path, APP_ICON_PNG);
+        if needs_write && std::fs::write(&icon_path, APP_ICON_PNG).is_ok() {
+            updated = true;
         }
     }
 
@@ -55,28 +56,50 @@ fn ensure_linux_desktop_icon() {
                 .and_then(|p| p.to_str().map(String::from))
         });
 
+    let icon_value = icon_path
+        .to_str()
+        .unwrap_or("io.github.yrmuq.Seika")
+        .to_string();
+
     if let Some(exec_path) = exec_path {
         let apps_dir = data_home.join("applications");
         let desktop_path = apps_dir.join("io.github.yrmuq.Seika.desktop");
         if std::fs::create_dir_all(&apps_dir).is_ok() {
-            let escaped_exec = exec_path.replace(' ', "\\ ");
+            let escaped_exec = if exec_path.contains(' ') {
+                format!("\"{exec_path}\"")
+            } else {
+                exec_path.clone()
+            };
             let content = format!(
                 "[Desktop Entry]\n\
                  Type=Application\n\
                  Name=Seika\n\
                  Comment=High-FPS voice, video, screen sharing and chat client\n\
                  Exec={escaped_exec} %u\n\
-                 Icon=io.github.yrmuq.Seika\n\
+                 Icon={icon_value}\n\
                  Terminal=false\n\
                  Categories=Network;Chat;AudioVideo;\n\
                  StartupNotify=true\n\
                  StartupWMClass=io.github.yrmuq.Seika\n"
             );
             let existing = std::fs::read_to_string(&desktop_path).unwrap_or_default();
-            if existing != content {
-                let _ = std::fs::write(&desktop_path, content);
+            if existing != content && std::fs::write(&desktop_path, content).is_ok() {
+                updated = true;
             }
         }
+    }
+
+    if updated {
+        let apps_dir = data_home.join("applications");
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::process::Command::new("kbuildsycoca6")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 }
 
@@ -117,6 +140,7 @@ fn main() {
             .build()
             .expect("tokio runtime"),
     );
+    let _tokio_guard = rt.enter();
 
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
