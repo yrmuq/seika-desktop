@@ -35,8 +35,14 @@ pub struct AppConfig {
     pub screen_preset: String,
     #[serde(default = "default_true")]
     pub studio_audio: bool,
+    #[serde(default = "default_audio_bitrate")]
+    pub audio_bitrate_kbps: u32,
     #[serde(default)]
     pub noise_suppression: bool,
+    #[serde(default)]
+    pub noise_suppression_level: u8,
+    #[serde(default = "default_mic_volume")]
+    pub mic_volume: u8,
     #[serde(default)]
     pub saved_username: String,
     #[serde(default)]
@@ -55,6 +61,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_audio_bitrate() -> u32 {
+    510
+}
+
+fn default_mic_volume() -> u8 {
+    100
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -63,7 +77,10 @@ impl Default for AppConfig {
             theme: ThemePref::System,
             screen_preset: default_preset(),
             studio_audio: true,
+            audio_bitrate_kbps: default_audio_bitrate(),
             noise_suppression: false,
+            noise_suppression_level: 0,
+            mic_volume: default_mic_volume(),
             saved_username: String::new(),
             refresh_token: None,
         }

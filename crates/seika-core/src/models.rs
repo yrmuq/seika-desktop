@@ -151,6 +151,8 @@ pub struct GroupVote {
 pub struct BotInfo {
     pub id: Uuid,
     pub owner_id: Uuid,
+    #[serde(default)]
+    pub username: String,
     pub name: String,
     pub description: String,
     pub webhook_path: String,

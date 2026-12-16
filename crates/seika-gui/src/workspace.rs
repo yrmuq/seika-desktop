@@ -1,14 +1,18 @@
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    ClipboardItem, Context, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgb,
+    BorderStyle, Bounds, ClipboardItem, Context, Edges, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathBuilder, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, canvas, div, fill, img, point, px, quad, rgb,
+    size,
 };
 use seika_core::config::{LanguagePref, ThemePref};
 use seika_core::models::{ChatSummary, GroupVote};
 use seika_media::ScreenQualityPreset;
 
-use crate::app::{ActiveField, ActiveModal, RenderedVideoTile, SeikaApp};
+use crate::app::{
+    ActiveField, ActiveModal, RenderedVideoTile, SeikaApp, SettingsDropdown, SliderKind,
+};
 use crate::theme::{Palette, avatar_color_for};
 
 impl SeikaApp {
@@ -92,18 +96,25 @@ impl SeikaApp {
                     .p(px(4.0))
                     .hover(|s| s.bg(pal.item_hover))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_modal = Some(ActiveModal::Settings);
+                        this.plus_menu_open = false;
+                        this.open_settings_dropdown = None;
+                        this.profile_name_draft = this
+                            .session
+                            .as_ref()
+                            .map(|s| s.user.display_name.clone())
+                            .unwrap_or_default();
+                        this.active_modal = Some(ActiveModal::Profile);
                         cx.notify();
                     }))
-                    .child(if let Some(icon) = &self.app_icon_image {
-                        img(icon.clone())
-                            .w(px(30.0))
-                            .h(px(30.0))
-                            .rounded(px(15.0))
-                            .object_fit(ObjectFit::Contain)
+                    .child(if let Some(avatar) = &self.my_avatar_image {
+                        img(avatar.clone())
+                            .w(px(32.0))
+                            .h(px(32.0))
+                            .rounded(px(16.0))
+                            .object_fit(ObjectFit::Cover)
                             .into_any_element()
                     } else {
-                        render_avatar_circle(&me_name, 30.0, false, false, pal).into_any_element()
+                        render_avatar_circle(&me_name, 32.0, false, false, pal).into_any_element()
                     })
                     .child(
                         div()
@@ -118,60 +129,115 @@ impl SeikaApp {
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .child(icon_action_btn(
-                        "btn-top-dm",
-                        "+",
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.active_modal = Some(ActiveModal::NewDm);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(icon_action_btn(
-                        "btn-top-group",
-                        "G",
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.active_modal = Some(ActiveModal::NewGroup);
-                            this.select_field_end(ActiveField::GroupName);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(icon_action_btn(
-                        "btn-top-bots",
-                        "B",
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.active_modal = Some(ActiveModal::Bots);
-                            this.select_field_end(ActiveField::BotName);
-                            cx.notify();
-                        }),
-                    ))
+                    .child(
+                        div()
+                            .id("btn-top-plus")
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(if self.plus_menu_open {
+                                pal.accent
+                            } else {
+                                pal.surface_alt
+                            })
+                            .hover(|s| {
+                                s.bg(if self.plus_menu_open {
+                                    pal.accent
+                                } else {
+                                    pal.item_hover
+                                })
+                            })
+                            .text_color(if self.plus_menu_open {
+                                pal.accent_text
+                            } else {
+                                pal.text
+                            })
+                            .text_base()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plus_menu_open = !this.plus_menu_open;
+                                cx.notify();
+                            }))
+                            .child("+"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-top-search")
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(if self.search_open {
+                                pal.accent
+                            } else {
+                                pal.surface_alt
+                            })
+                            .hover(|s| {
+                                s.bg(if self.search_open {
+                                    pal.accent
+                                } else {
+                                    pal.item_hover
+                                })
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.plus_menu_open = false;
+                                this.search_open = !this.search_open;
+                                if this.search_open {
+                                    this.select_field_end(ActiveField::ChatSearch);
+                                    window.focus(&this.focus_handle, cx);
+                                } else {
+                                    this.chat_search.clear();
+                                    if this.active_field == ActiveField::ChatSearch {
+                                        this.active_field = ActiveField::None;
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(render_search_icon(if self.search_open {
+                                pal.accent_text
+                            } else {
+                                pal.text
+                            })),
+                    )
                     .child(icon_action_btn(
                         "btn-top-settings",
                         "⚙",
                         pal,
                         cx.listener(|this, _, _, cx| {
+                            this.plus_menu_open = false;
+                            this.open_settings_dropdown = None;
                             this.active_modal = Some(ActiveModal::Settings);
                             cx.notify();
                         }),
                     )),
             );
 
-        let search_bar = div()
-            .px(px(10.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(pal.border)
-            .child(self.render_compact_input(
-                "input-chat-search",
-                self.i18n.t(61),
-                &self.chat_search,
-                false,
-                ActiveField::ChatSearch,
-                pal,
-                cx,
-            ));
+        let search_bar = if self.search_open {
+            Some(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .child(self.render_compact_input(
+                        "input-chat-search",
+                        self.i18n.t(61),
+                        &self.chat_search,
+                        false,
+                        ActiveField::ChatSearch,
+                        pal,
+                        cx,
+                    )),
+            )
+        } else {
+            None
+        };
 
         let query = self.chat_search.trim().to_ascii_lowercase();
         let matches_query = |c: &ChatSummary| -> bool {
@@ -351,7 +417,8 @@ impl SeikaApp {
             }
         }
 
-        div()
+        let mut sidebar = div()
+            .relative()
             .w(px(312.0))
             .h_full()
             .bg(pal.sidebar)
@@ -359,9 +426,88 @@ impl SeikaApp {
             .border_color(pal.border)
             .flex()
             .flex_col()
-            .child(top_bar)
-            .child(search_bar)
-            .child(list)
+            .child(top_bar);
+
+        if let Some(bar) = search_bar {
+            sidebar = sidebar.child(bar);
+        }
+        sidebar = sidebar.child(list);
+
+        if self.plus_menu_open {
+            sidebar = sidebar.child(
+                div()
+                    .id("plus-dropdown-menu")
+                    .absolute()
+                    .top(px(52.0))
+                    .right(px(44.0))
+                    .w(px(164.0))
+                    .p(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.divider)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("plus-menu-dm")
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(pal.item_hover))
+                            .text_sm()
+                            .text_color(pal.text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plus_menu_open = false;
+                                this.active_modal = Some(ActiveModal::NewDm);
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(79).to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("plus-menu-group")
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(pal.item_hover))
+                            .text_sm()
+                            .text_color(pal.text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.plus_menu_open = false;
+                                this.active_modal = Some(ActiveModal::NewGroup);
+                                this.select_field_end(ActiveField::GroupName);
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(80).to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("plus-menu-bot")
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(pal.item_hover))
+                            .text_sm()
+                            .text_color(pal.text)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.plus_menu_open = false;
+                                this.active_modal = Some(ActiveModal::Bots);
+                                this.select_field_end(ActiveField::BotName);
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(81).to_string()),
+                    ),
+            );
+        }
+
+        sidebar
     }
 
     fn render_chat_row(
@@ -974,12 +1120,18 @@ impl SeikaApp {
             }
         }
 
-        let mut presets_row = div().flex().items_center().gap(px(4.0));
+        let mut presets_row = div().flex().items_center().gap(px(4.0)).child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x9fb0c2))
+                .pr(px(2.0))
+                .child(self.i18n.t(22).to_string()),
+        );
         for (preset, label) in [
-            (ScreenQualityPreset::Low, "720p"),
-            (ScreenQualityPreset::Medium, "1080p"),
-            (ScreenQualityPreset::High, "1440p"),
-            (ScreenQualityPreset::Original, "Orig"),
+            (ScreenQualityPreset::Low, "720p".to_string()),
+            (ScreenQualityPreset::Medium, "1080p".to_string()),
+            (ScreenQualityPreset::High, "1440p".to_string()),
+            (ScreenQualityPreset::Original, self.i18n.t(86).to_string()),
         ] {
             let active = self.screen_preset == preset;
             presets_row = presets_row.child(
@@ -994,6 +1146,33 @@ impl SeikaApp {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_screen_preset(preset);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        let mut audio_quality_row = div().flex().items_center().gap(px(4.0)).child(
+            div()
+                .text_xs()
+                .text_color(rgb(0x9fb0c2))
+                .pr(px(2.0))
+                .child(self.i18n.t(85).to_string()),
+        );
+        for (kbps, label) in [(64u32, "64k"), (128, "128k"), (256, "256k"), (510, "510k")] {
+            let active = self.audio.bitrate_kbps == kbps;
+            audio_quality_row = audio_quality_row.child(
+                div()
+                    .id(SharedString::from(format!("stage-audio-{kbps}")))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if active { pal.accent } else { rgb(0x202c3a) })
+                    .text_color(rgb(0xffffff))
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_audio_bitrate(kbps);
                         cx.notify();
                     }))
                     .child(label),
@@ -1084,6 +1263,7 @@ impl SeikaApp {
                     }),
             )
             .child(presets_row)
+            .child(audio_quality_row)
             .child(
                 div()
                     .id("stage-btn-hangup")
@@ -1374,6 +1554,7 @@ impl SeikaApp {
             ActiveModal::GroupInfo => self.i18n.t(67).to_string(),
             ActiveModal::Bots => self.i18n.t(17).to_string(),
             ActiveModal::Settings => self.i18n.t(18).to_string(),
+            ActiveModal::Profile => self.i18n.t(82).to_string(),
         };
 
         let body = match modal {
@@ -1382,6 +1563,7 @@ impl SeikaApp {
             ActiveModal::GroupInfo => self.render_modal_group_info(pal, cx).into_any_element(),
             ActiveModal::Bots => self.render_modal_bots(pal, cx).into_any_element(),
             ActiveModal::Settings => self.render_modal_settings(pal, cx).into_any_element(),
+            ActiveModal::Profile => self.render_modal_profile(pal, cx).into_any_element(),
         };
 
         let card = div()
@@ -1419,6 +1601,7 @@ impl SeikaApp {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.active_modal = None;
+                                this.open_settings_dropdown = None;
                                 this.show_owner_leave_prompt = false;
                                 cx.notify();
                             }))
@@ -1450,7 +1633,7 @@ impl SeikaApp {
         let my_id = self.session.as_ref().map(|s| s.user.id);
         let mut col = div().flex().flex_col().gap(px(6.0));
         for u in &self.users {
-            if Some(u.id) == my_id {
+            if Some(u.id) == my_id || u.is_root {
                 continue;
             }
             let uid = u.id;
@@ -1641,7 +1824,7 @@ impl SeikaApp {
             let candidates: Vec<_> = self
                 .users
                 .iter()
-                .filter(|u| !chat.members.iter().any(|m| m.user_id == u.id))
+                .filter(|u| !u.is_root && !chat.members.iter().any(|m| m.user_id == u.id))
                 .collect();
             if !candidates.is_empty() {
                 let mut add_row = div().flex().flex_wrap().gap(px(6.0));
@@ -1927,6 +2110,28 @@ impl SeikaApp {
     }
 
     fn render_modal_bots(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let login_raw = self.new_bot_username.trim();
+        let login_err = if !login_raw.is_empty()
+            && (login_raw.len() > 32
+                || !login_raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        {
+            Some("a-z, 0-9, -, _")
+        } else {
+            None
+        };
+
+        let hook_raw = self.new_bot_webhook.trim();
+        let hook_err = if !hook_raw.is_empty()
+            && !hook_raw.starts_with("https://")
+            && !hook_raw.starts_with("http://")
+        {
+            Some("https://")
+        } else {
+            None
+        };
+
         let mut col = div()
             .flex()
             .flex_col()
@@ -1940,9 +2145,20 @@ impl SeikaApp {
                 pal,
                 cx,
             ))
-            .child(self.render_input_box(
+            .child(self.render_input_box_validated(
+                "modal-bot-username",
+                self.i18n.t(78).to_string(),
+                login_err,
+                &self.new_bot_username,
+                false,
+                ActiveField::BotUsername,
+                pal,
+                cx,
+            ))
+            .child(self.render_input_box_validated(
                 "modal-bot-webhook",
                 self.i18n.t(70).to_string(),
+                hook_err,
                 &self.new_bot_webhook,
                 false,
                 ActiveField::BotWebhookUrl,
@@ -2004,7 +2220,23 @@ impl SeikaApp {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_sm().text_color(pal.text).child(b.name.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div().text_sm().text_color(pal.text).child(b.name.clone()),
+                                    )
+                                    .when(!b.username.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(pal.muted)
+                                                .child(format!("@{}", b.username)),
+                                        )
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("modal-reroll-{bid}")))
@@ -2039,228 +2271,122 @@ impl SeikaApp {
         col
     }
 
-    fn render_modal_settings(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut lang_row = div().flex().gap(px(6.0));
-        for (pref, id, label) in [
-            (LanguagePref::Auto, "set-lang-auto", self.i18n.t(48)),
-            (LanguagePref::En, "set-lang-en", "English"),
-            (LanguagePref::Ru, "set-lang-ru", "Русский"),
-        ] {
-            let active = self.config.language == pref;
-            lang_row = lang_row.child(
-                div()
-                    .id(id)
-                    .flex_1()
-                    .h(px(36.0))
-                    .rounded(px(8.0))
-                    .bg(if active { pal.accent } else { pal.surface_alt })
-                    .text_color(if active { pal.accent_text } else { pal.text })
-                    .text_xs()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_language(pref);
-                        cx.notify();
-                    }))
-                    .child(label.to_string()),
-            );
-        }
-
-        let mut theme_row = div().flex().gap(px(6.0));
-        for (pref, id, label) in [
-            (ThemePref::System, "set-theme-sys", self.i18n.t(48)),
-            (ThemePref::Light, "set-theme-light", self.i18n.t(49)),
-            (ThemePref::Dark, "set-theme-dark", self.i18n.t(50)),
-        ] {
-            let active = self.config.theme == pref;
-            theme_row = theme_row.child(
-                div()
-                    .id(id)
-                    .flex_1()
-                    .h(px(36.0))
-                    .rounded(px(8.0))
-                    .bg(if active { pal.accent } else { pal.surface_alt })
-                    .text_color(if active { pal.accent_text } else { pal.text })
-                    .text_xs()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_theme(pref);
-                        cx.notify();
-                    }))
-                    .child(label.to_string()),
-            );
-        }
-
-        let mut preset_row = div().flex().flex_wrap().gap(px(6.0));
-        for (preset, key_id) in [
-            (ScreenQualityPreset::Low, 27u32),
-            (ScreenQualityPreset::Medium, 28),
-            (ScreenQualityPreset::High, 29),
-            (ScreenQualityPreset::Original, 30),
-        ] {
-            let active = self.screen_preset == preset;
-            preset_row = preset_row.child(
-                div()
-                    .id(SharedString::from(format!("set-preset-{}", preset.id())))
-                    .px(px(10.0))
-                    .h(px(34.0))
-                    .rounded(px(8.0))
-                    .bg(if active { pal.accent } else { pal.surface_alt })
-                    .text_color(if active { pal.accent_text } else { pal.text })
-                    .text_xs()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_screen_preset(preset);
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(key_id).to_string()),
-            );
-        }
+    fn render_modal_profile(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (me_name, me_login) = self
+            .session
+            .as_ref()
+            .map(|s| (s.user.display_name.clone(), s.user.username.clone()))
+            .unwrap_or_else(|| ("Seika".to_string(), String::new()));
+        let login_copy = me_login.clone();
 
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(16.0))
             .child(
                 div()
-                    .id("set-btn-avatar")
+                    .flex()
+                    .items_center()
+                    .gap(px(16.0))
+                    .child(if let Some(avatar) = &self.my_avatar_image {
+                        img(avatar.clone())
+                            .w(px(64.0))
+                            .h(px(64.0))
+                            .rounded(px(32.0))
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element()
+                    } else {
+                        render_avatar_circle(&me_name, 64.0, false, false, pal).into_any_element()
+                    })
+                    .child(
+                        div()
+                            .id("profile-btn-avatar")
+                            .px(px(14.0))
+                            .h(px(38.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface_alt)
+                            .hover(|s| s.bg(pal.item_hover))
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_color(pal.text)
+                            .text_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.upload_user_avatar();
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(77).to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(pal.muted)
+                            .child(self.i18n.t(78).to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("profile-login-copy")
+                            .w_full()
+                            .min_h(px(40.0))
+                            .px(px(14.0))
+                            .rounded(px(10.0))
+                            .bg(pal.surface_alt)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .text_color(pal.muted)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    login_copy.clone(),
+                                ));
+                            }))
+                            .child(format!("@{me_login}")),
+                    ),
+            )
+            .child(self.render_input_box(
+                "profile-input-name",
+                self.i18n.t(71).to_string(),
+                &self.profile_name_draft,
+                false,
+                ActiveField::ProfileDisplayName,
+                pal,
+                cx,
+            ))
+            .child(
+                div()
+                    .id("profile-btn-save")
                     .w_full()
-                    .h(px(40.0))
+                    .h(px(42.0))
                     .rounded(px(8.0))
-                    .bg(pal.surface_alt)
-                    .text_color(pal.text)
+                    .bg(pal.accent)
+                    .text_color(pal.accent_text)
                     .text_sm()
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.upload_user_avatar();
+                        this.save_profile_display_name();
                         cx.notify();
                     }))
-                    .child(self.i18n.t(77).to_string()),
+                    .child(self.i18n.t(83).to_string()),
             )
+            .child(div().h(px(1.0)).bg(pal.divider))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(self.i18n.t(46).to_string()),
-                    )
-                    .child(lang_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(self.i18n.t(47).to_string()),
-                    )
-                    .child(theme_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(self.i18n.t(26).to_string()),
-                    )
-                    .child(preset_row),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("set-toggle-opus")
-                            .flex_1()
-                            .h(px(36.0))
-                            .rounded(px(8.0))
-                            .bg(if self.config.studio_audio {
-                                pal.accent
-                            } else {
-                                pal.surface_alt
-                            })
-                            .text_color(if self.config.studio_audio {
-                                pal.accent_text
-                            } else {
-                                pal.text
-                            })
-                            .text_xs()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.config.studio_audio = !this.config.studio_audio;
-                                this.audio.bitrate_kbps =
-                                    if this.config.studio_audio { 510 } else { 128 };
-                                let _ = this.config.save();
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(57).to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("set-toggle-ns")
-                            .flex_1()
-                            .h(px(36.0))
-                            .rounded(px(8.0))
-                            .bg(if self.config.noise_suppression {
-                                pal.accent
-                            } else {
-                                pal.surface_alt
-                            })
-                            .text_color(if self.config.noise_suppression {
-                                pal.accent_text
-                            } else {
-                                pal.text
-                            })
-                            .text_xs()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.config.noise_suppression = !this.config.noise_suppression;
-                                this.audio.noise_suppression = this.config.noise_suppression;
-                                let _ = this.config.save();
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(56).to_string()),
-                    ),
-            )
-            .child(div().text_xs().text_color(pal.muted).child(format!(
-                "{}: {:?} | {:?} | {}",
-                self.i18n.t(52),
-                self.media.display,
-                self.media.gpu_vendor,
-                self.media.preferred_encoder.label()
-            )))
-            .child(
-                div()
-                    .id("set-btn-signout")
+                    .id("profile-btn-signout")
                     .w_full()
                     .h(px(42.0))
                     .rounded(px(8.0))
@@ -2278,6 +2404,398 @@ impl SeikaApp {
                     .child(self.i18n.t(51).to_string()),
             )
     }
+
+    fn render_modal_settings(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_lang_label = match self.config.language {
+            LanguagePref::Auto => self.i18n.t(48).to_string(),
+            LanguagePref::En => "English".to_string(),
+            LanguagePref::Ru => "Русский".to_string(),
+        };
+        let lang_open = self.open_settings_dropdown == Some(SettingsDropdown::Language);
+
+        let mut lang_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(pal.muted)
+                    .child(self.i18n.t(46).to_string()),
+            )
+            .child(
+                div()
+                    .id("set-dropdown-lang")
+                    .w_full()
+                    .h(px(40.0))
+                    .px(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface_alt)
+                    .border_1()
+                    .border_color(if lang_open { pal.accent } else { pal.border })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_sm()
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings_dropdown =
+                            if this.open_settings_dropdown == Some(SettingsDropdown::Language) {
+                                None
+                            } else {
+                                Some(SettingsDropdown::Language)
+                            };
+                        cx.notify();
+                    }))
+                    .child(current_lang_label)
+                    .child(div().text_xs().text_color(pal.muted).child(if lang_open {
+                        "▴"
+                    } else {
+                        "▾"
+                    })),
+            );
+
+        if lang_open {
+            let mut menu = div()
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(pal.divider)
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for (pref, id, label) in [
+                (LanguagePref::Auto, "set-lang-auto", self.i18n.t(48)),
+                (LanguagePref::En, "set-lang-en", "English"),
+                (LanguagePref::Ru, "set-lang-ru", "Русский"),
+            ] {
+                let active = self.config.language == pref;
+                menu = menu.child(
+                    div()
+                        .id(id)
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            pal.item_active
+                        } else {
+                            pal.surface_alt
+                        })
+                        .hover(|s| s.bg(pal.item_hover))
+                        .text_sm()
+                        .text_color(if active { pal.accent_text } else { pal.text })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_language(pref);
+                            this.open_settings_dropdown = None;
+                            cx.notify();
+                        }))
+                        .child(label.to_string()),
+                );
+            }
+            lang_section = lang_section.child(menu);
+        }
+
+        let current_theme_label = match self.config.theme {
+            ThemePref::System => self.i18n.t(48).to_string(),
+            ThemePref::Light => self.i18n.t(49).to_string(),
+            ThemePref::Dark => self.i18n.t(50).to_string(),
+        };
+        let theme_open = self.open_settings_dropdown == Some(SettingsDropdown::Theme);
+
+        let mut theme_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(pal.muted)
+                    .child(self.i18n.t(47).to_string()),
+            )
+            .child(
+                div()
+                    .id("set-dropdown-theme")
+                    .w_full()
+                    .h(px(40.0))
+                    .px(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface_alt)
+                    .border_1()
+                    .border_color(if theme_open { pal.accent } else { pal.border })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_sm()
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_settings_dropdown =
+                            if this.open_settings_dropdown == Some(SettingsDropdown::Theme) {
+                                None
+                            } else {
+                                Some(SettingsDropdown::Theme)
+                            };
+                        cx.notify();
+                    }))
+                    .child(current_theme_label)
+                    .child(div().text_xs().text_color(pal.muted).child(if theme_open {
+                        "▴"
+                    } else {
+                        "▾"
+                    })),
+            );
+
+        if theme_open {
+            let mut menu = div()
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(pal.divider)
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for (pref, id, label) in [
+                (ThemePref::System, "set-theme-sys", self.i18n.t(48)),
+                (ThemePref::Light, "set-theme-light", self.i18n.t(49)),
+                (ThemePref::Dark, "set-theme-dark", self.i18n.t(50)),
+            ] {
+                let active = self.config.theme == pref;
+                menu = menu.child(
+                    div()
+                        .id(id)
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            pal.item_active
+                        } else {
+                            pal.surface_alt
+                        })
+                        .hover(|s| s.bg(pal.item_hover))
+                        .text_sm()
+                        .text_color(if active { pal.accent_text } else { pal.text })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_theme(pref);
+                            this.open_settings_dropdown = None;
+                            cx.notify();
+                        }))
+                        .child(label.to_string()),
+                );
+            }
+            theme_section = theme_section.child(menu);
+        }
+
+        let ns_level = self.config.noise_suppression_level.min(4);
+        let ns_ratio = f32::from(ns_level) / 4.0;
+        let ns_value_text = format!("{}%", u32::from(ns_level) * 25);
+
+        let mic_vol = self.config.mic_volume.min(200);
+        let mic_ratio = f32::from(mic_vol) / 200.0;
+        let mic_value_text = format!("{mic_vol}%");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(lang_section)
+            .child(theme_section)
+            .child(self.render_slider(
+                "slider-noise-suppression",
+                SliderKind::NoiseSuppression,
+                self.i18n.t(56).to_string(),
+                ns_value_text,
+                ns_ratio,
+                5,
+                &["0%", "25%", "50%", "75%", "100%"],
+                pal,
+                cx,
+            ))
+            .child(self.render_slider(
+                "slider-mic-volume",
+                SliderKind::MicVolume,
+                self.i18n.t(84).to_string(),
+                mic_value_text,
+                mic_ratio,
+                5,
+                &["0%", "50%", "100%", "150%", "200%"],
+                pal,
+                cx,
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_slider(
+        &self,
+        id: &'static str,
+        kind: SliderKind,
+        label: String,
+        value_label: String,
+        ratio: f32,
+        ticks: usize,
+        tick_labels: &[&'static str],
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ratio = ratio.clamp(0.0, 1.0);
+        let slider_bounds = self.slider_bounds.clone();
+        let track_color = pal.border;
+        let fill_color = pal.accent;
+        let surface_color = pal.surface;
+        let muted_color = pal.muted;
+
+        let mut labels_row = div().flex().items_center().justify_between();
+        for t in tick_labels {
+            labels_row = labels_row.child(div().text_xs().text_color(pal.muted).child(*t));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_sm().text_color(pal.muted).child(label))
+                    .child(div().text_sm().text_color(pal.text).child(value_label)),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .w_full()
+                    .h(px(28.0))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.handle_slider_mouse_down(kind, ev, cx);
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let thumb_r = 8.0f32;
+                                let left: f32 = bounds.origin.x.into();
+                                let top: f32 = bounds.origin.y.into();
+                                let full_w: f32 = bounds.size.width.into();
+                                let full_h: f32 = bounds.size.height.into();
+                                let track_left = left + thumb_r;
+                                let track_w = (full_w - thumb_r * 2.0).max(1.0);
+                                let center_y = top + full_h * 0.5;
+
+                                slider_bounds.borrow_mut().insert(
+                                    kind,
+                                    Bounds::new(
+                                        point(px(track_left), bounds.origin.y),
+                                        size(px(track_w), bounds.size.height),
+                                    ),
+                                );
+
+                                // Background rail
+                                window.paint_quad(
+                                    fill(
+                                        Bounds::new(
+                                            point(px(track_left), px(center_y - 2.0)),
+                                            size(px(track_w), px(4.0)),
+                                        ),
+                                        track_color,
+                                    )
+                                    .corner_radii(px(2.0)),
+                                );
+
+                                // Active fill
+                                let fill_w = (track_w * ratio).max(0.0);
+                                if fill_w > 0.5 {
+                                    window.paint_quad(
+                                        fill(
+                                            Bounds::new(
+                                                point(px(track_left), px(center_y - 2.0)),
+                                                size(px(fill_w), px(4.0)),
+                                            ),
+                                            fill_color,
+                                        )
+                                        .corner_radii(px(2.0)),
+                                    );
+                                }
+
+                                // Discrete division ticks
+                                if ticks >= 2 {
+                                    for i in 0..ticks {
+                                        let frac = (i as f32) / ((ticks - 1) as f32);
+                                        let tx = track_left + track_w * frac;
+                                        let tc = if frac <= ratio + 0.001 {
+                                            fill_color
+                                        } else {
+                                            muted_color
+                                        };
+                                        window.paint_quad(
+                                            fill(
+                                                Bounds::new(
+                                                    point(px(tx - 1.5), px(center_y - 5.0)),
+                                                    size(px(3.0), px(10.0)),
+                                                ),
+                                                tc,
+                                            )
+                                            .corner_radii(px(1.5)),
+                                        );
+                                    }
+                                }
+
+                                // Draggable circular thumb
+                                let thumb_cx = track_left + track_w * ratio;
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(px(thumb_cx - thumb_r), px(center_y - thumb_r)),
+                                        size(px(thumb_r * 2.0), px(thumb_r * 2.0)),
+                                    ),
+                                    px(thumb_r),
+                                    fill_color,
+                                    Edges::all(px(2.0)),
+                                    surface_color,
+                                    BorderStyle::Solid,
+                                ));
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(labels_row)
+    }
+}
+
+fn render_search_icon(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            // Lens circle
+            window.paint_quad(quad(
+                Bounds::new(point(px(x + 1.5), px(y + 1.5)), size(px(10.0), px(10.0))),
+                px(5.0),
+                Hsla::transparent_black(),
+                Edges::all(px(1.7)),
+                color,
+                BorderStyle::Solid,
+            ));
+            // Diagonal handle
+            let mut pb = PathBuilder::stroke(px(1.8));
+            pb.move_to(point(px(x + 10.0), px(y + 10.0)));
+            pb.line_to(point(px(x + 14.5), px(y + 14.5)));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
 }
 
 fn icon_action_btn(

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
@@ -21,7 +21,7 @@ use seika_core::models::{
     ServerMeta, UserInfo, WsEvent,
 };
 use seika_media::rtc::{CallSnapshot, LiveCallSession};
-use seika_media::{AudioSettings, MediaCapabilities, ScreenQualityPreset, probe_capabilities};
+use seika_media::{AudioSettings, ScreenQualityPreset};
 use smallvec::smallvec;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -42,8 +42,10 @@ pub(crate) enum ActiveField {
     MessageDraft,
     GroupName,
     VoteNameDraft,
+    BotUsername,
     BotName,
     BotWebhookUrl,
+    ProfileDisplayName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +55,19 @@ pub(crate) enum ActiveModal {
     GroupInfo,
     Bots,
     Settings,
+    Profile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsDropdown {
+    Language,
+    Theme,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SliderKind {
+    NoiseSuppression,
+    MicVolume,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,14 +129,16 @@ pub struct SeikaApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) config: AppConfig,
     pub(crate) i18n: Localizer,
-    pub(crate) media: MediaCapabilities,
     pub(crate) audio: AudioSettings,
     pub(crate) screen_preset: ScreenQualityPreset,
     pub(crate) active_field: ActiveField,
     input_selections: HashMap<ActiveField, FieldSelection>,
     dragging_field: Option<ActiveField>,
     input_geometries: Rc<RefCell<HashMap<ActiveField, InputGeometry>>>,
+    pub(crate) dragging_slider: Option<SliderKind>,
+    pub(crate) slider_bounds: Rc<RefCell<HashMap<SliderKind, Bounds<Pixels>>>>,
     pub(crate) app_icon_image: Option<Arc<RenderImage>>,
+    pub(crate) my_avatar_image: Option<Arc<RenderImage>>,
 
     // Auth & connection state
     auth_step: AuthStep,
@@ -136,11 +153,15 @@ pub struct SeikaApp {
     pub(crate) session: Option<AuthSession>,
     pub(crate) client: Option<SeikaClient>,
     ws_rx: Option<UnboundedReceiver<WsEvent>>,
+    token_refreshed_at: Option<Instant>,
     pub(crate) status_banner: Option<String>,
     pub(crate) error_banner: Option<String>,
 
     // Main workspace state
     pub(crate) active_modal: Option<ActiveModal>,
+    pub(crate) plus_menu_open: bool,
+    pub(crate) search_open: bool,
+    pub(crate) open_settings_dropdown: Option<SettingsDropdown>,
     pub(crate) chat_search: String,
     pub(crate) collapse_unread_groups: bool,
     pub(crate) collapse_groups: bool,
@@ -161,8 +182,10 @@ pub struct SeikaApp {
     pub(crate) new_group_name: String,
     pub(crate) new_group_mode: String,
     pub(crate) vote_name_draft: String,
+    pub(crate) new_bot_username: String,
     pub(crate) new_bot_name: String,
     pub(crate) new_bot_webhook: String,
+    pub(crate) profile_name_draft: String,
     pub(crate) last_bot_secret_notice: Option<String>,
     pub(crate) show_owner_leave_prompt: bool,
 
@@ -178,13 +201,33 @@ impl SeikaApp {
     pub fn new(rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let config = AppConfig::load();
+        let mut config = AppConfig::load();
         let i18n = Localizer::load(config.language);
-        let media = probe_capabilities();
         let screen_preset = ScreenQualityPreset::from_id(&config.screen_preset);
+        let ns_level = if config.noise_suppression_level > 0 {
+            config.noise_suppression_level.min(4)
+        } else if config.noise_suppression {
+            2
+        } else {
+            0
+        };
+        config.noise_suppression_level = ns_level;
+        config.noise_suppression = ns_level > 0;
+        let audio_bitrate = if config.audio_bitrate_kbps > 0 {
+            config.audio_bitrate_kbps
+        } else if config.studio_audio {
+            510
+        } else {
+            128
+        };
+        config.audio_bitrate_kbps = audio_bitrate;
+        let mic_vol = config.mic_volume.min(200);
+        config.mic_volume = mic_vol;
         let audio = AudioSettings {
-            bitrate_kbps: if config.studio_audio { 510 } else { 128 },
-            noise_suppression: config.noise_suppression,
+            bitrate_kbps: audio_bitrate,
+            noise_suppression: ns_level > 0,
+            noise_suppression_level: ns_level,
+            mic_volume_percent: mic_vol,
             ..AudioSettings::default()
         };
         let server_url_input = config.server_url.clone();
@@ -215,19 +258,21 @@ impl SeikaApp {
         })
         .detach();
 
-        Self {
+        let app_init = Self {
             rt,
             focus_handle,
             config,
             i18n,
-            media,
             audio,
             screen_preset,
             active_field: ActiveField::None,
             input_selections: HashMap::new(),
             dragging_field: None,
             input_geometries: Rc::new(RefCell::new(HashMap::new())),
+            dragging_slider: None,
+            slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             app_icon_image,
+            my_avatar_image: None,
             auth_step: AuthStep::Choose,
             server_url_input,
             username_input,
@@ -240,9 +285,13 @@ impl SeikaApp {
             session: None,
             client: None,
             ws_rx: None,
+            token_refreshed_at: None,
             status_banner: None,
             error_banner: None,
             active_modal: None,
+            plus_menu_open: false,
+            search_open: false,
+            open_settings_dropdown: None,
             chat_search: String::new(),
             collapse_unread_groups: false,
             collapse_groups: false,
@@ -261,8 +310,10 @@ impl SeikaApp {
             new_group_name: String::new(),
             new_group_mode: "owner".to_string(),
             vote_name_draft: String::new(),
+            new_bot_username: String::new(),
             new_bot_name: String::new(),
             new_bot_webhook: String::new(),
+            profile_name_draft: String::new(),
             last_bot_secret_notice: None,
             show_owner_leave_prompt: false,
             active_call: None,
@@ -270,11 +321,86 @@ impl SeikaApp {
             call_snapshot: CallSnapshot::default(),
             video_tiles: HashMap::new(),
             retired_images: Vec::new(),
+        };
+        let mut app = app_init;
+        app.try_restore_session();
+        app
+    }
+
+    fn try_restore_session(&mut self) {
+        let Some(rtok) = self
+            .config
+            .refresh_token
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        if self.config.server_url.trim().is_empty() {
+            return;
+        }
+        let Ok(mut client) = SeikaClient::new(&self.config.server_url) else {
+            return;
+        };
+        match self.rt.block_on(client.refresh(&rtok)) {
+            Ok(session) => {
+                client.set_access_token(Some(session.access_token.clone()));
+                self.config.refresh_token = Some(session.refresh_token.clone());
+                let _ = self.config.save();
+                self.ws_rx = client.spawn_websocket(self.rt.handle()).ok();
+                self.client = Some(client);
+                self.session = Some(session);
+                self.token_refreshed_at = Some(Instant::now());
+                self.refresh_workspace();
+            }
+            Err(e) => {
+                if e.message.contains("SEIKA-SRV-1006")
+                    || e.message.contains("HTTP 401")
+                    || e.message.contains("SEIKA-SRV-1007")
+                {
+                    self.config.refresh_token = None;
+                    let _ = self.config.save();
+                }
+            }
+        }
+    }
+
+    fn maybe_refresh_access_token(&mut self) {
+        let Some(last) = self.token_refreshed_at else {
+            return;
+        };
+        if last.elapsed() < Duration::from_secs(45 * 60) {
+            return;
+        }
+        let Some(rtok) = self.config.refresh_token.clone() else {
+            return;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return;
+        };
+        match self.rt.block_on(client.refresh(&rtok)) {
+            Ok(session) => {
+                client.set_access_token(Some(session.access_token.clone()));
+                self.config.refresh_token = Some(session.refresh_token.clone());
+                let _ = self.config.save();
+                self.ws_rx = client.spawn_websocket(self.rt.handle()).ok();
+                self.session = Some(session);
+                self.token_refreshed_at = Some(Instant::now());
+            }
+            Err(_) => {
+                // Retry again in 5 minutes rather than tight-looping
+                self.token_refreshed_at = Some(Instant::now() - Duration::from_secs(40 * 60));
+            }
         }
     }
 
     fn poll_live_state(&mut self) -> bool {
         let mut changed = false;
+
+        // 0. Keep access token fresh during long sessions
+        if self.session.is_some() {
+            self.maybe_refresh_access_token();
+        }
 
         // 1. Drain live WebSocket events
         let mut ws_events = Vec::new();
@@ -461,6 +587,78 @@ impl SeikaApp {
         }
     }
 
+    pub(crate) fn set_audio_bitrate(&mut self, bitrate_kbps: u32) {
+        self.config.audio_bitrate_kbps = bitrate_kbps;
+        self.config.studio_audio = bitrate_kbps >= 256;
+        self.audio.bitrate_kbps = bitrate_kbps;
+        let _ = self.config.save();
+        if let Some(session) = self.live_session.as_mut()
+            && let Err(e) = self.rt.block_on(session.set_audio_bitrate(bitrate_kbps))
+        {
+            self.error_banner = Some(
+                self.i18n
+                    .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
+            );
+        }
+    }
+
+    pub(crate) fn set_noise_suppression_level(&mut self, level: u8) {
+        let clamped = level.min(4);
+        self.config.noise_suppression_level = clamped;
+        self.config.noise_suppression = clamped > 0;
+        self.audio.noise_suppression_level = clamped;
+        self.audio.noise_suppression = clamped > 0;
+        if let Some(session) = self.live_session.as_mut() {
+            session.set_noise_suppression_level(clamped);
+        }
+    }
+
+    pub(crate) fn set_mic_volume(&mut self, percent: u8) {
+        let clamped = percent.min(200);
+        self.config.mic_volume = clamped;
+        self.audio.mic_volume_percent = clamped;
+        if let Some(session) = self.live_session.as_mut() {
+            session.set_mic_volume(clamped);
+        }
+    }
+
+    pub(crate) fn update_slider_from_x(&mut self, kind: SliderKind, mouse_x: Pixels) {
+        let bounds = self.slider_bounds.borrow().get(&kind).copied();
+        let Some(b) = bounds else {
+            return;
+        };
+        let width: f32 = b.size.width.into();
+        if width <= 1.0 {
+            return;
+        }
+        let origin_x: f32 = b.origin.x.into();
+        let mx: f32 = mouse_x.into();
+        let t = ((mx - origin_x) / width).clamp(0.0, 1.0);
+        match kind {
+            SliderKind::NoiseSuppression => {
+                let level = (t * 4.0).round() as u8;
+                self.set_noise_suppression_level(level);
+            }
+            SliderKind::MicVolume => {
+                let step = (t * 40.0).round() as u8 * 5;
+                self.set_mic_volume(step);
+            }
+        }
+    }
+
+    pub(crate) fn handle_slider_mouse_down(
+        &mut self,
+        kind: SliderKind,
+        ev: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_slider = Some(kind);
+        self.dragging_field = None;
+        self.open_settings_dropdown = None;
+        self.update_slider_from_x(kind, ev.position.x);
+        cx.notify();
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -574,7 +772,8 @@ impl SeikaApp {
                         }
                     }
                     ActiveField::InviteCode => ActiveField::ServerUrl,
-                    ActiveField::BotName => ActiveField::BotWebhookUrl,
+                    ActiveField::BotName => ActiveField::BotUsername,
+                    ActiveField::BotUsername => ActiveField::BotWebhookUrl,
                     ActiveField::BotWebhookUrl => ActiveField::BotName,
                     other => other,
                 };
@@ -585,6 +784,9 @@ impl SeikaApp {
             "escape" => {
                 self.active_field = ActiveField::None;
                 self.dragging_field = None;
+                self.dragging_slider = None;
+                self.plus_menu_open = false;
+                self.open_settings_dropdown = None;
                 self.active_modal = None;
                 self.show_owner_leave_prompt = false;
                 cx.notify();
@@ -599,7 +801,9 @@ impl SeikaApp {
                     ActiveField::MessageDraft => self.send_current_message(),
                     ActiveField::GroupName => self.create_new_group(),
                     ActiveField::VoteNameDraft => self.propose_group_name_vote(),
-                    ActiveField::BotName | ActiveField::BotWebhookUrl => self.create_new_bot(),
+                    ActiveField::BotName => self.select_field_end(ActiveField::BotUsername),
+                    ActiveField::BotUsername | ActiveField::BotWebhookUrl => self.create_new_bot(),
+                    ActiveField::ProfileDisplayName => self.save_profile_display_name(),
                     _ => {}
                 }
                 cx.notify();
@@ -620,8 +824,10 @@ impl SeikaApp {
             ActiveField::MessageDraft => Some(&self.message_draft),
             ActiveField::GroupName => Some(&self.new_group_name),
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
+            ActiveField::BotUsername => Some(&self.new_bot_username),
             ActiveField::BotName => Some(&self.new_bot_name),
             ActiveField::BotWebhookUrl => Some(&self.new_bot_webhook),
+            ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
             ActiveField::None => None,
         }
     }
@@ -893,6 +1099,16 @@ impl SeikaApp {
     }
 
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(slider) = self.dragging_slider {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                self.dragging_slider = None;
+                let _ = self.config.save();
+                return;
+            }
+            self.update_slider_from_x(slider, ev.position.x);
+            cx.notify();
+            return;
+        }
         let Some(field) = self.dragging_field else {
             return;
         };
@@ -916,6 +1132,9 @@ impl SeikaApp {
 
     fn handle_mouse_up(&mut self, _ev: &MouseUpEvent) {
         self.dragging_field = None;
+        if self.dragging_slider.take().is_some() {
+            let _ = self.config.save();
+        }
     }
 
     fn active_input_ref(&self) -> Option<&str> {
@@ -929,8 +1148,10 @@ impl SeikaApp {
             ActiveField::MessageDraft => Some(&self.message_draft),
             ActiveField::GroupName => Some(&self.new_group_name),
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
+            ActiveField::BotUsername => Some(&self.new_bot_username),
             ActiveField::BotName => Some(&self.new_bot_name),
             ActiveField::BotWebhookUrl => Some(&self.new_bot_webhook),
+            ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
             ActiveField::None => None,
         }
     }
@@ -946,8 +1167,10 @@ impl SeikaApp {
             ActiveField::MessageDraft => Some(&mut self.message_draft),
             ActiveField::GroupName => Some(&mut self.new_group_name),
             ActiveField::VoteNameDraft => Some(&mut self.vote_name_draft),
+            ActiveField::BotUsername => Some(&mut self.new_bot_username),
             ActiveField::BotName => Some(&mut self.new_bot_name),
             ActiveField::BotWebhookUrl => Some(&mut self.new_bot_webhook),
+            ActiveField::ProfileDisplayName => Some(&mut self.profile_name_draft),
             ActiveField::None => None,
         }
     }
@@ -1071,6 +1294,7 @@ impl SeikaApp {
                 let _ = self.config.save();
                 self.ws_rx = client.spawn_websocket(self.rt.handle()).ok();
                 self.session = Some(session);
+                self.token_refreshed_at = Some(Instant::now());
                 self.challenge = None;
                 if let Some(old) = self.totp_qr_image.take() {
                     self.retired_images.push(old);
@@ -1101,12 +1325,17 @@ impl SeikaApp {
         if let Ok(bots) = self.rt.block_on(client.list_bots()) {
             self.bots = bots;
         }
+        if self.my_avatar_image.is_none() {
+            self.load_my_avatar();
+        }
         self.refresh_selected_chat();
     }
 
     pub(crate) fn select_chat(&mut self, chat_id: Uuid) {
         self.selected_chat_id = Some(chat_id);
         self.active_modal = None;
+        self.plus_menu_open = false;
+        self.open_settings_dropdown = None;
         self.show_owner_leave_prompt = false;
         self.error_banner = None;
         if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
@@ -1206,18 +1435,75 @@ impl SeikaApp {
         }
     }
 
+    pub(crate) fn load_my_avatar(&mut self) {
+        let (Some(client), Some(session)) = (self.client.clone(), self.session.as_ref()) else {
+            return;
+        };
+        if session.user.avatar_url.is_none() {
+            return;
+        }
+        let uid = session.user.id;
+        if let Ok(bytes) = self.rt.block_on(client.fetch_user_avatar(uid))
+            && let Some(img) = build_any_render_image(&bytes)
+            && let Some(old) = self.my_avatar_image.replace(img)
+        {
+            self.retired_images.push(old);
+        }
+    }
+
+    pub(crate) fn save_profile_display_name(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let trimmed = self.profile_name_draft.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        match self.rt.block_on(client.update_my_display_name(&trimmed)) {
+            Ok(updated) => {
+                if let Some(sess) = self.session.as_mut() {
+                    sess.user = updated;
+                }
+                self.profile_name_draft = trimmed;
+                self.error_banner = None;
+                self.refresh_workspace();
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
     pub(crate) fn upload_user_avatar(&mut self) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
             .pick_file()
         else {
             return;
         };
         match self.rt.block_on(client.upload_my_avatar(&path)) {
-            Ok(_) => self.status_banner = Some("Avatar updated".to_string()),
+            Ok(val) => {
+                if let Some(sess) = self.session.as_mut()
+                    && let Some(url) = val.get("avatar_url").and_then(|v| v.as_str())
+                {
+                    sess.user.avatar_url = Some(url.to_string());
+                }
+                if let Ok(bytes) = std::fs::read(&path)
+                    && let Some(img) = build_any_render_image(&bytes)
+                {
+                    if let Some(old) = self.my_avatar_image.replace(img) {
+                        self.retired_images.push(old);
+                    }
+                } else {
+                    self.load_my_avatar();
+                }
+            }
             Err(e) => {
                 self.error_banner = Some(
                     self.i18n
@@ -1392,12 +1678,21 @@ impl SeikaApp {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let username = self.new_bot_username.trim().to_string();
         let name = self.new_bot_name.trim().to_string();
-        if name.is_empty() {
+        if username.is_empty() || name.is_empty() {
+            self.error_banner = Some(self.i18n.t_fmt(
+                58,
+                &[
+                    ("code", "SEIKA-DESK-3001"),
+                    ("message", "Fill in both bot login and display name"),
+                ],
+            ));
             return;
         }
         let webhook = self.new_bot_webhook.trim().to_string();
         match self.rt.block_on(client.create_bot(
+            &username,
             &name,
             if webhook.is_empty() {
                 None
@@ -1411,6 +1706,7 @@ impl SeikaApp {
                     bot.api_token.clone().unwrap_or_default(),
                     bot.signing_secret.clone().unwrap_or_default()
                 ));
+                self.new_bot_username.clear();
                 self.new_bot_name.clear();
                 self.new_bot_webhook.clear();
                 self.bots.insert(0, bot);
@@ -1562,13 +1858,26 @@ impl SeikaApp {
 
     pub(crate) fn sign_out(&mut self) {
         self.leave_active_call();
+        if let (Some(client), Some(rtok)) = (self.client.clone(), self.config.refresh_token.clone())
+        {
+            let _ = self.rt.block_on(client.logout(&rtok));
+        }
         self.session = None;
+        self.token_refreshed_at = None;
         self.challenge = None;
         self.active_modal = None;
+        self.plus_menu_open = false;
+        self.search_open = false;
+        self.open_settings_dropdown = None;
+        self.dragging_slider = None;
+        self.profile_name_draft.clear();
         self.call_fullscreen = false;
         self.auth_step = AuthStep::Choose;
         self.active_field = ActiveField::None;
         if let Some(old) = self.totp_qr_image.take() {
+            self.retired_images.push(old);
+        }
+        if let Some(old) = self.my_avatar_image.take() {
             self.retired_images.push(old);
         }
         self.ws_rx = None;
@@ -1592,11 +1901,40 @@ impl SeikaApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.render_input_box_validated(id, label, None, value, masked, field, pal, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_input_box_validated(
+        &self,
+        id: &'static str,
+        label: String,
+        inline_error: Option<&str>,
+        value: &str,
+        masked: bool,
+        field: ActiveField,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut label_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(div().text_sm().text_color(pal.muted).child(label));
+        if let Some(err) = inline_error {
+            label_row = label_row.child(
+                div()
+                    .text_xs()
+                    .text_color(pal.danger)
+                    .child(err.to_string()),
+            );
+        }
         div()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(div().text_sm().text_color(pal.muted).child(label))
+            .child(label_row)
             .child(self.render_compact_input(id, "", value, masked, field, pal, cx))
     }
 
@@ -2282,6 +2620,18 @@ fn build_qr_render_image(uri: &str) -> Option<Arc<RenderImage>> {
 
 fn build_png_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut bgra = rgba.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let frame_img = RgbaImage::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(frame_img)])))
+}
+
+fn build_any_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    let img = image::load_from_memory(bytes).ok()?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut bgra = rgba.into_raw();

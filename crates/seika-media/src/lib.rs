@@ -162,7 +162,15 @@ pub struct AudioSettings {
     pub channels: u8,
     pub bitrate_kbps: u32,
     pub noise_suppression: bool,
+    #[serde(default)]
+    pub noise_suppression_level: u8,
+    #[serde(default = "default_mic_volume_percent")]
+    pub mic_volume_percent: u8,
     pub pipewire_app_audio_capture: bool,
+}
+
+fn default_mic_volume_percent() -> u8 {
+    100
 }
 
 impl Default for AudioSettings {
@@ -172,6 +180,8 @@ impl Default for AudioSettings {
             channels: 2,
             bitrate_kbps: 510,
             noise_suppression: false,
+            noise_suppression_level: 0,
+            mic_volume_percent: 100,
             pipewire_app_audio_capture: true,
         }
     }

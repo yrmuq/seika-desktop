@@ -61,7 +61,7 @@ pub type SharedVideoFrames = Arc<Mutex<HashMap<String, VideoTileFrame>>>;
 mod live {
     use std::borrow::Cow;
     use std::collections::{HashMap, VecDeque};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -136,6 +136,9 @@ mod live {
         room_events_task: JoinHandle<()>,
         audio_stop: Arc<AtomicBool>,
         mic_enabled: Arc<AtomicBool>,
+        mic_gain_x100: Arc<AtomicU32>,
+        ns_level: Arc<AtomicU8>,
+        audio_settings: AudioSettings,
         mic_handle: Option<StopHandle>,
         cam_handle: Option<StopHandle>,
         screen_handle: Option<StopHandle>,
@@ -389,10 +392,16 @@ mod live {
             });
 
             let mic_enabled = Arc::new(AtomicBool::new(true));
+            let mic_gain_x100 = Arc::new(AtomicU32::new(u32::from(
+                audio_settings.mic_volume_percent.min(200),
+            )));
+            let ns_level = Arc::new(AtomicU8::new(audio_settings.noise_suppression_level.min(4)));
             let mic_handle = match start_mic_publisher(
                 room.clone(),
-                audio_settings,
+                audio_settings.clone(),
                 mic_enabled.clone(),
+                mic_gain_x100.clone(),
+                ns_level.clone(),
             )
             .await
             {
@@ -411,6 +420,9 @@ mod live {
                 room_events_task,
                 audio_stop,
                 mic_enabled,
+                mic_gain_x100,
+                ns_level,
+                audio_settings,
                 mic_handle,
                 cam_handle: None,
                 screen_handle: None,
@@ -441,6 +453,37 @@ mod live {
             if let Ok(mut s) = self.snapshot.lock() {
                 s.mic_enabled = enabled;
             }
+        }
+
+        pub fn set_mic_volume(&mut self, percent: u8) {
+            let clamped = percent.min(200);
+            self.audio_settings.mic_volume_percent = clamped;
+            self.mic_gain_x100
+                .store(u32::from(clamped), Ordering::Relaxed);
+        }
+
+        pub fn set_noise_suppression_level(&mut self, level: u8) {
+            let clamped = level.min(4);
+            self.audio_settings.noise_suppression_level = clamped;
+            self.audio_settings.noise_suppression = clamped > 0;
+            self.ns_level.store(clamped, Ordering::Relaxed);
+        }
+
+        pub async fn set_audio_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+            self.audio_settings.bitrate_kbps = bitrate_kbps;
+            if let Some(h) = self.mic_handle.take() {
+                h.shutdown(&self.room).await;
+            }
+            let handle = start_mic_publisher(
+                self.room.clone(),
+                self.audio_settings.clone(),
+                self.mic_enabled.clone(),
+                self.mic_gain_x100.clone(),
+                self.ns_level.clone(),
+            )
+            .await?;
+            self.mic_handle = Some(handle);
+            Ok(())
         }
 
         pub async fn set_cam_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -568,11 +611,14 @@ mod live {
         room: Arc<Room>,
         settings: AudioSettings,
         mic_enabled: Arc<AtomicBool>,
+        mic_gain_x100: Arc<AtomicU32>,
+        ns_level: Arc<AtomicU8>,
     ) -> Result<StopHandle, String> {
+        let ns_on = settings.noise_suppression || settings.noise_suppression_level > 0;
         let src_opts = AudioSourceOptions {
             echo_cancellation: true,
-            auto_gain_control: settings.noise_suppression,
-            noise_suppression: settings.noise_suppression,
+            auto_gain_control: ns_on,
+            noise_suppression: ns_on,
         };
 
         let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 200);
@@ -601,6 +647,8 @@ mod live {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
         let thread_stop = stop.clone();
         let thread_mic_on = mic_enabled.clone();
+        let thread_gain = mic_gain_x100.clone();
+        let thread_ns = ns_level.clone();
 
         let thread = std::thread::spawn(move || {
             let host = cpal::default_host();
@@ -622,6 +670,27 @@ mod live {
                 config,
                 move |data: &[f32], _| {
                     let muted = !thread_mic_on.load(Ordering::Relaxed);
+                    let gain = (thread_gain.load(Ordering::Relaxed) as f32) / 100.0;
+                    let ns = thread_ns.load(Ordering::Relaxed);
+                    let gate_threshold = match ns {
+                        0 => 0.0f32,
+                        1 => 0.004,
+                        2 => 0.010,
+                        3 => 0.020,
+                        _ => 0.035,
+                    };
+                    let block_rms = if !muted && ns > 0 && !data.is_empty() {
+                        let sum_sq: f32 = data.iter().map(|s| s * s).sum();
+                        (sum_sq / (data.len() as f32)).sqrt()
+                    } else {
+                        1.0
+                    };
+                    let ns_atten = if ns > 0 && block_rms < gate_threshold {
+                        0.08f32
+                    } else {
+                        1.0f32
+                    };
+                    let scale = if muted { 0.0 } else { gain * ns_atten };
                     let frames_in = data.len() / in_channels.max(1);
                     let ratio = f64::from(in_rate) / f64::from(AUDIO_SAMPLE_RATE);
                     let frames_out = ((frames_in as f64) / ratio).round().max(1.0) as usize;
@@ -629,15 +698,12 @@ mod live {
                         let src_idx =
                             (((i as f64) * ratio) as usize).min(frames_in.saturating_sub(1));
                         let base = src_idx * in_channels;
-                        let left = if muted {
-                            0.0
-                        } else {
-                            data.get(base).copied().unwrap_or(0.0)
-                        };
-                        let right = if muted {
-                            0.0
-                        } else if in_channels >= 2 {
-                            data.get(base + 1).copied().unwrap_or(left)
+                        let left = data.get(base).copied().unwrap_or(0.0) * scale;
+                        let right = if in_channels >= 2 {
+                            data.get(base + 1)
+                                .copied()
+                                .unwrap_or(left / scale.max(1e-6))
+                                * scale
                         } else {
                             left
                         };
@@ -1113,6 +1179,14 @@ mod stub {
         }
 
         pub fn set_mic_enabled(&self, _enabled: bool) {}
+
+        pub fn set_mic_volume(&mut self, _percent: u8) {}
+
+        pub fn set_noise_suppression_level(&mut self, _level: u8) {}
+
+        pub async fn set_audio_bitrate(&mut self, _bitrate_kbps: u32) -> Result<(), String> {
+            Ok(())
+        }
 
         pub async fn set_cam_enabled(&mut self, enabled: bool) -> Result<(), String> {
             self.snapshot.cam_enabled = enabled;

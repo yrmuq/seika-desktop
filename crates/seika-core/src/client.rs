@@ -34,10 +34,15 @@ impl SeikaClient {
                 "Server URL must start with https:// or http://",
             ));
         }
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Ok(Self {
             base_url: trimmed.to_string(),
             access_token: None,
-            http: Client::new(),
+            http,
         })
     }
 
@@ -164,6 +169,16 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-1002").await
     }
 
+    pub async fn logout(&self, refresh_token: &str) -> ClientResult<()> {
+        let _ = self
+            .http
+            .post(self.url("/api/v1/auth/logout"))
+            .json(&serde_json::json!({ "refresh_token": refresh_token }))
+            .send()
+            .await;
+        Ok(())
+    }
+
     pub async fn list_users(&self, q: &str) -> ClientResult<Vec<UserInfo>> {
         let resp = self
             .auth_header(self.http.get(self.url("/api/v1/users")).query(&[("q", q)]))
@@ -171,6 +186,34 @@ impl SeikaClient {
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
         self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn update_my_display_name(&self, display_name: &str) -> ClientResult<UserInfo> {
+        let resp = self
+            .auth_header(self.http.patch(self.url("/api/v1/users/me")))
+            .json(&serde_json::json!({ "display_name": display_name }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn fetch_user_avatar(&self, user_id: Uuid) -> ClientResult<Vec<u8>> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .get(self.url(&format!("/api/v1/users/{user_id}/avatar"))),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ClientError::new("SEIKA-DESK-2001", "avatar unavailable"));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))
     }
 
     pub async fn upload_my_avatar(&self, path: &Path) -> ClientResult<serde_json::Value> {
@@ -447,12 +490,14 @@ impl SeikaClient {
 
     pub async fn create_bot(
         &self,
+        username: &str,
         name: &str,
         outbound_webhook_url: Option<&str>,
     ) -> ClientResult<BotInfo> {
         let resp = self
             .auth_header(self.http.post(self.url("/api/v1/bots")))
             .json(&serde_json::json!({
+                "username": username,
                 "name": name,
                 "outbound_webhook_url": outbound_webhook_url,
             }))
