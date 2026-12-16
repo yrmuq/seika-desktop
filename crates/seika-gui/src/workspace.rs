@@ -11,9 +11,10 @@ use seika_core::models::{ChatSummary, GroupVote};
 use seika_media::ScreenQualityPreset;
 
 use crate::app::{
-    ActiveField, ActiveModal, RenderedVideoTile, SeikaApp, SettingsDropdown, SliderKind,
+    ActiveField, ActiveModal, ColorTarget, ConfirmAction, InlineEditField, RenderedVideoTile,
+    SeikaApp, SettingsDropdown, SettingsTab, SliderKind,
 };
-use crate::theme::{Palette, avatar_color_for};
+use crate::theme::{Palette, avatar_color_for, hsv_to_rgb_u32};
 
 impl SeikaApp {
     pub(crate) fn render_workspace(
@@ -34,12 +35,7 @@ impl SeikaApp {
                     .h_full()
                     .flex_shrink_0()
                     .cursor_col_resize()
-                    .bg(if self.resizing_sidebar {
-                        pal.accent
-                    } else {
-                        pal.border
-                    })
-                    .hover(|s| s.bg(pal.accent))
+                    .bg(pal.border)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -210,14 +206,7 @@ impl SeikaApp {
                     .p(px(4.0))
                     .hover(|s| s.bg(pal.item_hover))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.plus_menu_open = false;
-                        this.open_settings_dropdown = None;
-                        this.profile_name_draft = this
-                            .session
-                            .as_ref()
-                            .map(|s| s.user.display_name.clone())
-                            .unwrap_or_default();
-                        this.active_modal = Some(ActiveModal::Profile);
+                        this.open_user_profile_modal();
                         cx.notify();
                     }))
                     .child(if let Some(avatar) = &self.my_avatar_image {
@@ -331,10 +320,8 @@ impl SeikaApp {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.plus_menu_open = false;
-                                this.open_settings_dropdown = None;
-                                this.active_modal = Some(ActiveModal::Settings);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_settings_modal(pal);
                                 cx.notify();
                             }))
                             .child(render_gear_icon(pal.text)),
@@ -944,6 +931,8 @@ impl SeikaApp {
                     }))
                     .child(if in_this_call {
                         self.i18n.t(21).to_string()
+                    } else if self.is_connecting_call() {
+                        "...".to_string()
                     } else if chat.active_call_id.is_some() {
                         self.i18n.t(20).to_string()
                     } else {
@@ -1364,7 +1353,7 @@ impl SeikaApp {
             );
 
         let mut wrapper = div()
-            .bg(rgb(0x0b1017))
+            .bg(rgb(0x111113))
             .border_b_1()
             .border_color(pal.border)
             .p(px(12.0))
@@ -1466,11 +1455,22 @@ impl SeikaApp {
                 bubble = bubble.child(author_row);
             }
 
+            let bubble_text_color = if is_mine {
+                pal.bubble_out_text
+            } else {
+                pal.bubble_in_text
+            };
+            let bubble_muted_color = if is_mine {
+                pal.bubble_out_muted
+            } else {
+                pal.bubble_in_muted
+            };
+
             if !msg.content.trim().is_empty() {
                 bubble = bubble.child(
                     div()
                         .text_sm()
-                        .text_color(pal.text)
+                        .text_color(bubble_text_color)
                         .child(msg.content.clone()),
                 );
             }
@@ -1539,10 +1539,12 @@ impl SeikaApp {
             }
 
             bubble = bubble.child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .child(div().text_xs().text_color(pal.muted).child(time_str)),
+                div().flex().justify_end().child(
+                    div()
+                        .text_xs()
+                        .text_color(bubble_muted_color)
+                        .child(time_str),
+                ),
             );
 
             let row = if is_mine {
@@ -1574,17 +1576,15 @@ impl SeikaApp {
             .child(
                 div()
                     .id("btn-composer-attach")
-                    .w(px(42.0))
-                    .h(px(42.0))
-                    .rounded(px(10.0))
-                    .bg(pal.surface_alt)
-                    .text_color(pal.text)
-                    .text_xl()
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .text_color(pal.muted)
+                    .hover(|s| s.text_color(pal.text))
+                    .text_2xl()
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(pal.item_hover))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.attach_and_send_file();
                         cx.notify();
@@ -1603,12 +1603,11 @@ impl SeikaApp {
             .child(
                 div()
                     .id("btn-composer-send")
-                    .w(px(42.0))
-                    .h(px(42.0))
-                    .rounded(px(10.0))
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .rounded(px(20.0))
+                    .flex_shrink_0()
                     .bg(pal.accent)
-                    .text_color(pal.accent_text)
-                    .text_base()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1617,7 +1616,7 @@ impl SeikaApp {
                         this.send_current_message();
                         cx.notify();
                     }))
-                    .child("➤"),
+                    .child(render_arrow_up_icon(pal.accent_text)),
             )
     }
 
@@ -1647,9 +1646,76 @@ impl SeikaApp {
             ActiveModal::Profile => self.render_modal_profile(pal, cx).into_any_element(),
         };
 
+        let card_width = if modal == ActiveModal::Settings {
+            px(620.0)
+        } else {
+            px(520.0)
+        };
+
+        let header = if modal == ActiveModal::Settings {
+            let mut tabs_row = div().flex().items_center().gap(px(18.0));
+            for (tab, id, label) in [
+                (
+                    SettingsTab::General,
+                    "settings-tab-general",
+                    self.i18n.t(92),
+                ),
+                (SettingsTab::Themes, "settings-tab-themes", self.i18n.t(99)),
+                (SettingsTab::About, "settings-tab-about", self.i18n.t(93)),
+            ] {
+                let selected = self.settings_tab == tab;
+                tabs_row = tabs_row.child(
+                    div()
+                        .id(id)
+                        .h(px(52.0))
+                        .flex()
+                        .items_center()
+                        .border_b_2()
+                        .border_color(if selected {
+                            pal.accent
+                        } else {
+                            gpui::rgba(0x00000000)
+                        })
+                        .text_sm()
+                        .text_color(if selected { pal.text } else { pal.muted })
+                        .hover(|s| s.text_color(pal.text))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings_tab = tab;
+                            this.open_settings_dropdown = None;
+                            cx.notify();
+                        }))
+                        .child(label.to_string()),
+                );
+            }
+            div()
+                .pl(px(20.0))
+                .pr(px(40.0))
+                .h(px(54.0))
+                .border_b_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .gap(px(24.0))
+                .child(div().text_lg().text_color(pal.text).child(title))
+                .child(tabs_row)
+        } else {
+            div()
+                .pl(px(20.0))
+                .pr(px(40.0))
+                .py(px(14.0))
+                .border_b_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .child(div().text_lg().text_color(pal.text).child(title))
+        };
+
         let card = div()
             .id("modal-card")
-            .w(px(520.0))
+            .relative()
+            .occlude()
+            .w(card_width)
             .max_h(px(640.0))
             .rounded(px(14.0))
             .bg(pal.surface)
@@ -1658,25 +1724,10 @@ impl SeikaApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(
-                div()
-                    .px(px(20.0))
-                    .py(px(14.0))
-                    .border_b_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_lg().text_color(pal.text).child(title))
-                    .child(render_close_cross_btn(
-                        "btn-modal-close",
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.close_modal();
-                            cx.notify();
-                        }),
-                    )),
-            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(header)
             .child(
                 div()
                     .id("modal-scroll-body")
@@ -1685,9 +1736,23 @@ impl SeikaApp {
                     .overflow_y_scroll()
                     .p(px(20.0))
                     .child(body),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(5.0))
+                    .right(px(5.0))
+                    .child(render_close_cross_btn(
+                        "btn-modal-close",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_modal();
+                            cx.notify();
+                        }),
+                    )),
             );
 
-        div()
+        let mut backdrop = div()
             .id("modal-backdrop")
             .absolute()
             .inset_0()
@@ -1695,7 +1760,23 @@ impl SeikaApp {
             .flex()
             .items_center()
             .justify_center()
-            .child(card)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_modal();
+                    cx.notify();
+                }),
+            )
+            .child(card);
+
+        if let Some(target) = self.color_picker_target {
+            backdrop = backdrop.child(self.render_color_picker_overlay(target, pal, cx));
+        }
+        if let Some(action) = self.pending_confirm {
+            backdrop = backdrop.child(self.render_confirm_overlay(action, pal, cx));
+        }
+
+        backdrop
     }
 
     fn render_modal_new_dm(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2347,15 +2428,15 @@ impl SeikaApp {
             .as_ref()
             .map(|s| s.user.id == bot.owner_id)
             .unwrap_or(false);
-        let bot_avatar_el = if let Some(avatar) = self.bot_avatars.get(&bot.id) {
+        let bot_avatar_inner = if let Some(avatar) = self.bot_avatars.get(&bot.id) {
             img(avatar.clone())
-                .w(px(64.0))
-                .h(px(64.0))
-                .rounded(px(32.0))
+                .w(px(80.0))
+                .h(px(80.0))
+                .rounded(px(40.0))
                 .object_fit(ObjectFit::Cover)
                 .into_any_element()
         } else {
-            render_avatar_circle(&bot.name, 64.0, false, true, pal).into_any_element()
+            render_avatar_circle(&bot.name, 80.0, false, true, pal).into_any_element()
         };
 
         if !is_owner {
@@ -2364,141 +2445,220 @@ impl SeikaApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(14.0))
-                    .child(bot_avatar_el)
+                    .gap(px(16.0))
+                    .child(bot_avatar_inner)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_base()
-                                    .text_color(pal.text)
-                                    .child(bot.name.clone()),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child(self.i18n.t(71).to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .text_color(pal.text)
+                                            .child(bot.name.clone()),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .id("bot-profile-ro-login")
-                                    .text_sm()
-                                    .text_color(pal.muted)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            login_copy.clone(),
-                                        ));
-                                    }))
-                                    .child(format!("@{}", bot.username)),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child(self.i18n.t(78).to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("bot-profile-ro-login")
+                                            .text_sm()
+                                            .text_color(pal.muted)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    login_copy.clone(),
+                                                ));
+                                            }))
+                                            .child(format!("@{}", bot.username)),
+                                    ),
                             ),
                     ),
             );
         }
 
-        let login_raw = self.bot_edit_username.trim();
-        let login_err = if !login_raw.is_empty()
-            && (login_raw.len() > 32
-                || !login_raw
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-        {
-            Some("a-z, 0-9, -, _")
-        } else {
-            None
-        };
-
-        let hook_raw = self.bot_edit_webhook.trim();
-        let hook_err = if !hook_raw.is_empty()
-            && !hook_raw.starts_with("https://")
-            && !hook_raw.starts_with("http://")
-        {
-            Some("https://")
-        } else {
-            None
-        };
+        let avatar_btn = div()
+            .id("bot-profile-avatar-hover")
+            .relative()
+            .w(px(80.0))
+            .h(px(80.0))
+            .rounded(px(40.0))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                this.avatar_hovered = *hovered;
+                cx.notify();
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.upload_profile_bot_avatar();
+                cx.notify();
+            }))
+            .child(bot_avatar_inner)
+            .when(self.avatar_hovered, |el| {
+                el.child(render_avatar_plus_overlay())
+            });
 
         let inbound_hook = format!("{}{}", self.config.server_url, bot.webhook_path);
         let inbound_copy = inbound_hook.clone();
 
-        let mut col = div()
+        let (token_display, token_copy_opt) = if let Some(full) = &self.bot_profile_token_notice {
+            (full.clone(), Some(full.clone()))
+        } else if !bot.token_prefix.is_empty() {
+            (format!("{}***", bot.token_prefix), None)
+        } else {
+            ("skb_*****".to_string(), None)
+        };
+
+        let mut token_box = div()
+            .id("bot-profile-token-box")
+            .flex_1()
+            .min_w_0()
+            .min_h(px(40.0))
+            .px(px(12.0))
+            .rounded(px(10.0))
+            .bg(if token_copy_opt.is_some() {
+                pal.badge_bg
+            } else {
+                pal.surface_alt
+            })
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .text_sm()
+            .text_color(if token_copy_opt.is_some() {
+                pal.text
+            } else {
+                pal.muted
+            })
+            .overflow_hidden()
+            .child(div().truncate().child(token_display));
+
+        if let Some(copy_tok) = token_copy_opt {
+            token_box = token_box
+                .cursor_pointer()
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy_tok.clone()));
+                }));
+        }
+
+        div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(16.0))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(16.0))
-                    .child(bot_avatar_el)
+                    .items_start()
+                    .gap(px(18.0))
+                    .child(avatar_btn)
                     .child(
                         div()
-                            .id("bot-profile-btn-avatar")
-                            .px(px(14.0))
-                            .h(px(38.0))
-                            .rounded(px(8.0))
-                            .bg(pal.surface_alt)
-                            .hover(|s| s.bg(pal.item_hover))
-                            .border_1()
-                            .border_color(pal.border)
-                            .text_color(pal.text)
-                            .text_sm()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.upload_profile_bot_avatar();
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(77).to_string()),
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(self.render_inline_editable_field(
+                                "bot-inline-name",
+                                InlineEditField::BotName,
+                                ActiveField::BotEditName,
+                                self.i18n.t(71).to_string(),
+                                &bot.name,
+                                &self.bot_edit_name,
+                                None,
+                                pal,
+                                cx,
+                            ))
+                            .child(self.render_inline_editable_field(
+                                "bot-inline-login",
+                                InlineEditField::BotUsername,
+                                ActiveField::BotEditUsername,
+                                self.i18n.t(78).to_string(),
+                                &format!("@{}", bot.username),
+                                &self.bot_edit_username,
+                                Some(bot.username.clone()),
+                                pal,
+                                cx,
+                            )),
                     ),
             )
-            .child(self.render_input_box(
-                "bot-profile-input-name",
-                self.i18n.t(71).to_string(),
-                &self.bot_edit_name,
-                false,
-                ActiveField::BotEditName,
-                pal,
-                cx,
-            ))
-            .child(self.render_input_box_validated(
-                "bot-profile-input-username",
-                self.i18n.t(78).to_string(),
-                login_err,
-                &self.bot_edit_username,
-                false,
-                ActiveField::BotEditUsername,
-                pal,
-                cx,
-            ))
-            .child(self.render_input_box_validated(
-                "bot-profile-input-webhook",
-                self.i18n.t(70).to_string(),
-                hook_err,
-                &self.bot_edit_webhook,
-                false,
+            .child(div().h(px(1.0)).bg(pal.divider))
+            .child(self.render_inline_editable_field(
+                "bot-inline-webhook",
+                InlineEditField::BotWebhook,
                 ActiveField::BotEditWebhookUrl,
+                self.i18n.t(70).to_string(),
+                bot.outbound_webhook_url.as_deref().unwrap_or("—"),
+                &self.bot_edit_webhook,
+                bot.outbound_webhook_url.clone(),
                 pal,
                 cx,
             ))
             .child(
                 div()
-                    .id("bot-profile-btn-save")
-                    .w_full()
-                    .h(px(42.0))
-                    .rounded(px(8.0))
-                    .bg(pal.accent)
-                    .text_color(pal.accent_text)
-                    .text_sm()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.save_bot_profile();
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(83).to_string()),
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(self.i18n.t(100).to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(token_box)
+                            .child(
+                                div()
+                                    .id("bot-profile-btn-reroll-icon")
+                                    .w(px(36.0))
+                                    .h(px(36.0))
+                                    .rounded(px(18.0))
+                                    .flex_shrink_0()
+                                    .bg(pal.surface_alt)
+                                    .hover(|s| s.bg(pal.item_hover))
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pending_confirm = Some(ConfirmAction::RerollBotToken);
+                                        cx.notify();
+                                    }))
+                                    .child(render_refresh_circle_icon(pal.text)),
+                            ),
+                    ),
             )
             .child(
                 div()
@@ -2507,7 +2667,7 @@ impl SeikaApp {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_sm()
+                            .text_xs()
                             .text_color(pal.muted)
                             .child(self.i18n.t(91).to_string()),
                     )
@@ -2517,7 +2677,7 @@ impl SeikaApp {
                             .w_full()
                             .px(px(12.0))
                             .py(px(10.0))
-                            .rounded(px(8.0))
+                            .rounded(px(10.0))
                             .bg(pal.surface_alt)
                             .border_1()
                             .border_color(pal.border)
@@ -2532,66 +2692,26 @@ impl SeikaApp {
                             .child(inbound_hook),
                     ),
             )
+            .child(div().h(px(1.0)).bg(pal.divider))
             .child(
                 div()
-                    .id("bot-profile-btn-reroll")
+                    .id("bot-profile-btn-delete")
                     .w_full()
-                    .h(px(40.0))
+                    .h(px(42.0))
                     .rounded(px(8.0))
-                    .bg(pal.surface_alt)
-                    .hover(|s| s.bg(pal.item_hover))
-                    .border_1()
-                    .border_color(pal.border)
-                    .text_color(pal.text)
+                    .bg(pal.danger)
+                    .text_color(rgb(0xffffff))
                     .text_sm()
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.reroll_profile_bot_token();
+                        this.pending_confirm = Some(ConfirmAction::DeleteBot);
                         cx.notify();
                     }))
-                    .child(self.i18n.t(44).to_string()),
-            );
-
-        if let Some(tok) = &self.bot_profile_token_notice {
-            let tok_copy = tok.clone();
-            col = col.child(
-                div()
-                    .id("bot-profile-token-copy")
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(pal.badge_bg)
-                    .text_color(pal.text)
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(tok_copy.clone()));
-                    }))
-                    .child(tok.clone()),
-            );
-        }
-
-        col.child(div().h(px(1.0)).bg(pal.divider)).child(
-            div()
-                .id("bot-profile-btn-delete")
-                .w_full()
-                .h(px(42.0))
-                .rounded(px(8.0))
-                .bg(pal.danger)
-                .text_color(pal.accent_text)
-                .text_sm()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.delete_profile_bot();
-                    cx.notify();
-                }))
-                .child(self.i18n.t(89).to_string()),
-        )
+                    .child(self.i18n.t(89).to_string()),
+            )
     }
 
     fn render_modal_profile(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2600,111 +2720,80 @@ impl SeikaApp {
             .as_ref()
             .map(|s| (s.user.display_name.clone(), s.user.username.clone()))
             .unwrap_or_else(|| ("Seika".to_string(), String::new()));
-        let login_copy = me_login.clone();
+
+        let avatar_inner = if let Some(avatar) = &self.my_avatar_image {
+            img(avatar.clone())
+                .w(px(80.0))
+                .h(px(80.0))
+                .rounded(px(40.0))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            render_avatar_circle(&me_name, 80.0, false, false, pal).into_any_element()
+        };
+
+        let avatar_btn = div()
+            .id("profile-avatar-hover")
+            .relative()
+            .w(px(80.0))
+            .h(px(80.0))
+            .rounded(px(40.0))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_hover(cx.listener(|this, hovered, _, cx| {
+                this.avatar_hovered = *hovered;
+                cx.notify();
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.upload_user_avatar();
+                cx.notify();
+            }))
+            .child(avatar_inner)
+            .when(self.avatar_hovered, |el| {
+                el.child(render_avatar_plus_overlay())
+            });
 
         div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
+            .gap(px(18.0))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(16.0))
-                    .child(if let Some(avatar) = &self.my_avatar_image {
-                        img(avatar.clone())
-                            .w(px(64.0))
-                            .h(px(64.0))
-                            .rounded(px(32.0))
-                            .object_fit(ObjectFit::Cover)
-                            .into_any_element()
-                    } else {
-                        render_avatar_circle(&me_name, 64.0, false, false, pal).into_any_element()
-                    })
+                    .items_start()
+                    .gap(px(18.0))
+                    .child(avatar_btn)
                     .child(
                         div()
-                            .id("profile-btn-avatar")
-                            .px(px(14.0))
-                            .h(px(38.0))
-                            .rounded(px(8.0))
-                            .bg(pal.surface_alt)
-                            .hover(|s| s.bg(pal.item_hover))
-                            .border_1()
-                            .border_color(pal.border)
-                            .text_color(pal.text)
-                            .text_sm()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.upload_user_avatar();
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(77).to_string()),
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(self.render_inline_editable_field(
+                                "profile-inline-name",
+                                InlineEditField::ProfileName,
+                                ActiveField::ProfileDisplayName,
+                                self.i18n.t(71).to_string(),
+                                &me_name,
+                                &self.profile_name_draft,
+                                None,
+                                pal,
+                                cx,
+                            ))
+                            .child(self.render_inline_editable_field(
+                                "profile-inline-login",
+                                InlineEditField::ProfileUsername,
+                                ActiveField::ProfileUsername,
+                                self.i18n.t(78).to_string(),
+                                &format!("@{me_login}"),
+                                &self.profile_username_draft,
+                                Some(me_login.clone()),
+                                pal,
+                                cx,
+                            )),
                     ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(pal.muted)
-                            .child(self.i18n.t(78).to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("profile-login-copy")
-                            .w_full()
-                            .min_h(px(40.0))
-                            .px(px(14.0))
-                            .rounded(px(10.0))
-                            .bg(pal.surface_alt)
-                            .border_1()
-                            .border_color(pal.border)
-                            .flex()
-                            .items_center()
-                            .text_sm()
-                            .text_color(pal.muted)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    login_copy.clone(),
-                                ));
-                            }))
-                            .child(format!("@{me_login}")),
-                    ),
-            )
-            .child(self.render_input_box(
-                "profile-input-name",
-                self.i18n.t(71).to_string(),
-                &self.profile_name_draft,
-                false,
-                ActiveField::ProfileDisplayName,
-                pal,
-                cx,
-            ))
-            .child(
-                div()
-                    .id("profile-btn-save")
-                    .w_full()
-                    .h(px(42.0))
-                    .rounded(px(8.0))
-                    .bg(pal.accent)
-                    .text_color(pal.accent_text)
-                    .text_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.save_profile_display_name();
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(83).to_string()),
             )
             .child(div().h(px(1.0)).bg(pal.divider))
             .child(
@@ -2714,21 +2803,333 @@ impl SeikaApp {
                     .h(px(42.0))
                     .rounded(px(8.0))
                     .bg(pal.danger)
-                    .text_color(pal.accent_text)
+                    .text_color(rgb(0xffffff))
                     .text_sm()
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.sign_out();
+                        this.pending_confirm = Some(ConfirmAction::SignOut);
                         cx.notify();
                     }))
                     .child(self.i18n.t(51).to_string()),
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_inline_editable_field(
+        &self,
+        id_prefix: &'static str,
+        edit_field: InlineEditField,
+        active_field: ActiveField,
+        label: String,
+        display_value: &str,
+        draft_value: &str,
+        copy_on_click: Option<String>,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_editing = self.editing_inline == Some(edit_field);
+        let invalid_hint = if is_editing {
+            self.inline_field_validation_hint(edit_field)
+        } else {
+            None
+        };
+
+        let row = if is_editing {
+            let right_action = if let Some(hint) = invalid_hint {
+                let mut info_wrap = div().relative().flex_shrink_0().child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-info")))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_hover(cx.listener(|this, hovered, _, cx| {
+                            this.inline_info_open = *hovered;
+                            cx.notify();
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.inline_info_open = !this.inline_info_open;
+                            cx.notify();
+                        }))
+                        .child(render_orange_info_icon()),
+                );
+
+                if self.inline_info_open {
+                    info_wrap = info_wrap.child(
+                        div()
+                            .occlude()
+                            .absolute()
+                            .bottom(px(34.0))
+                            .right(px(0.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(rgb(0xf59e0b))
+                            .text_xs()
+                            .text_color(pal.text)
+                            .whitespace_nowrap()
+                            .child(hint.to_string()),
+                    );
+                }
+                info_wrap.into_any_element()
+            } else {
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-save")))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(14.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.commit_inline_edit();
+                        cx.notify();
+                    }))
+                    .child(render_check_circle_icon(pal.success))
+                    .into_any_element()
+            };
+
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().flex_1().min_w_0().child(self.render_compact_input(
+                    id_prefix,
+                    "",
+                    draft_value,
+                    false,
+                    active_field,
+                    pal,
+                    cx,
+                )))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-cancel")))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(6.0))
+                        .flex_shrink_0()
+                        .hover(|s| s.bg(pal.surface_alt))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_inline_edit();
+                            cx.notify();
+                        }))
+                        .child(render_cross_canvas(pal.danger)),
+                )
+                .child(right_action)
+        } else {
+            let mut val_box = div()
+                .id(SharedString::from(format!("{id_prefix}-ro")))
+                .flex_1()
+                .min_w_0()
+                .min_h(px(40.0))
+                .px(px(12.0))
+                .rounded(px(10.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .text_sm()
+                .text_color(pal.text)
+                .overflow_hidden()
+                .child(div().truncate().child(display_value.to_string()));
+
+            if let Some(copy_str) = copy_on_click {
+                val_box = val_box
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_str.clone()));
+                    }));
+            }
+
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(val_box)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-edit")))
+                        .w(px(32.0))
+                        .h(px(32.0))
+                        .rounded(px(8.0))
+                        .flex_shrink_0()
+                        .hover(|s| s.bg(pal.surface_alt))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_inline_edit(edit_field);
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(render_pencil_icon(pal.muted)),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(div().text_xs().text_color(pal.muted).child(label))
+            .child(row)
+    }
+
+    fn render_confirm_overlay(
+        &self,
+        action: ConfirmAction,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (prompt, confirm_label, is_danger) = match action {
+            ConfirmAction::SignOut => (
+                self.i18n.t(103).to_string(),
+                self.i18n.t(51).to_string(),
+                true,
+            ),
+            ConfirmAction::DeleteBot => (
+                self.i18n.t(104).to_string(),
+                self.i18n.t(89).to_string(),
+                true,
+            ),
+            ConfirmAction::RerollBotToken => (
+                self.i18n.t(105).to_string(),
+                self.i18n.t(102).to_string(),
+                false,
+            ),
+        };
+
+        let card = div()
+            .id("confirm-dialog-card")
+            .relative()
+            .occlude()
+            .w(px(340.0))
+            .p(px(20.0))
+            .rounded(px(14.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.divider)
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .pr(px(26.0))
+                    .text_base()
+                    .text_color(pal.text)
+                    .child(prompt),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(5.0))
+                    .right(px(5.0))
+                    .child(render_close_cross_btn(
+                        "btn-confirm-close",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.pending_confirm = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .id("btn-confirm-cancel")
+                            .flex_1()
+                            .h(px(38.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface_alt)
+                            .hover(|s| s.bg(pal.item_hover))
+                            .text_color(pal.text)
+                            .text_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pending_confirm = None;
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(101).to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("btn-confirm-ok")
+                            .flex_1()
+                            .h(px(38.0))
+                            .rounded(px(8.0))
+                            .bg(if is_danger { pal.danger } else { pal.accent })
+                            .text_color(if is_danger {
+                                rgb(0xffffff)
+                            } else {
+                                pal.accent_text
+                            })
+                            .text_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.execute_pending_confirm();
+                                cx.notify();
+                            }))
+                            .child(confirm_label),
+                    ),
+            );
+
+        div()
+            .id("confirm-dialog-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(pal.modal_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.pending_confirm = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(card)
+    }
+
     fn render_modal_settings(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        match self.settings_tab {
+            SettingsTab::General => self.render_settings_general(pal, cx).into_any_element(),
+            SettingsTab::Themes => self.render_settings_themes(pal, cx).into_any_element(),
+            SettingsTab::About => self.render_settings_about(pal, cx).into_any_element(),
+        }
+    }
+
+    fn render_settings_general(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let current_lang_label = match self.config.language {
             LanguagePref::Auto => self.i18n.t(48).to_string(),
             LanguagePref::En => "English".to_string(),
@@ -2736,48 +3137,38 @@ impl SeikaApp {
         };
         let lang_open = self.open_settings_dropdown == Some(SettingsDropdown::Language);
 
-        let mut lang_section = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(pal.muted)
-                    .child(self.i18n.t(46).to_string()),
-            )
-            .child(
-                div()
-                    .id("set-dropdown-lang")
-                    .w_full()
-                    .h(px(40.0))
-                    .px(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface_alt)
-                    .border_1()
-                    .border_color(if lang_open { pal.accent } else { pal.border })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_sm()
-                    .text_color(pal.text)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_settings_dropdown =
-                            if this.open_settings_dropdown == Some(SettingsDropdown::Language) {
-                                None
-                            } else {
-                                Some(SettingsDropdown::Language)
-                            };
-                        cx.notify();
-                    }))
-                    .child(current_lang_label)
-                    .child(div().text_xs().text_color(pal.muted).child(if lang_open {
-                        "▴"
-                    } else {
-                        "▾"
-                    })),
-            );
+        let mut lang_control = div().flex().flex_col().gap(px(4.0)).child(
+            div()
+                .id("set-dropdown-lang")
+                .w_full()
+                .h(px(40.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(if lang_open { pal.accent } else { pal.border })
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_sm()
+                .text_color(pal.text)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings_dropdown =
+                        if this.open_settings_dropdown == Some(SettingsDropdown::Language) {
+                            None
+                        } else {
+                            Some(SettingsDropdown::Language)
+                        };
+                    cx.notify();
+                }))
+                .child(current_lang_label)
+                .child(div().text_xs().text_color(pal.muted).child(if lang_open {
+                    "▴"
+                } else {
+                    "▾"
+                })),
+        );
 
         if lang_open {
             let mut menu = div()
@@ -2818,9 +3209,59 @@ impl SeikaApp {
                         .child(label.to_string()),
                 );
             }
-            lang_section = lang_section.child(menu);
+            lang_control = lang_control.child(menu);
         }
 
+        let ns_level = self.config.noise_suppression_level.min(4);
+        let ns_ratio = f32::from(ns_level) / 4.0;
+        let ns_value_text = format!("{}%", u32::from(ns_level) * 25);
+
+        let mic_vol = self.config.mic_volume.min(200);
+        let mic_ratio = f32::from(mic_vol) / 200.0;
+        let mic_value_text = format!("{mic_vol}%");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(render_settings_row(
+                self.i18n.t(46).to_string(),
+                lang_control,
+                pal,
+            ))
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(56).to_string(),
+                self.render_slider_control(
+                    "slider-noise-suppression",
+                    SliderKind::NoiseSuppression,
+                    ns_value_text,
+                    ns_ratio,
+                    5,
+                    &["0%", "25%", "50%", "75%", "100%"],
+                    pal,
+                    cx,
+                ),
+                pal,
+            ))
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(84).to_string(),
+                self.render_slider_control(
+                    "slider-mic-volume",
+                    SliderKind::MicVolume,
+                    mic_value_text,
+                    mic_ratio,
+                    5,
+                    &["0%", "50%", "100%", "150%", "200%"],
+                    pal,
+                    cx,
+                ),
+                pal,
+            ))
+    }
+
+    fn render_settings_themes(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let current_theme_label = match self.config.theme {
             ThemePref::System => self.i18n.t(48).to_string(),
             ThemePref::Light => self.i18n.t(49).to_string(),
@@ -2828,48 +3269,38 @@ impl SeikaApp {
         };
         let theme_open = self.open_settings_dropdown == Some(SettingsDropdown::Theme);
 
-        let mut theme_section = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(pal.muted)
-                    .child(self.i18n.t(47).to_string()),
-            )
-            .child(
-                div()
-                    .id("set-dropdown-theme")
-                    .w_full()
-                    .h(px(40.0))
-                    .px(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface_alt)
-                    .border_1()
-                    .border_color(if theme_open { pal.accent } else { pal.border })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_sm()
-                    .text_color(pal.text)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_settings_dropdown =
-                            if this.open_settings_dropdown == Some(SettingsDropdown::Theme) {
-                                None
-                            } else {
-                                Some(SettingsDropdown::Theme)
-                            };
-                        cx.notify();
-                    }))
-                    .child(current_theme_label)
-                    .child(div().text_xs().text_color(pal.muted).child(if theme_open {
-                        "▴"
-                    } else {
-                        "▾"
-                    })),
-            );
+        let mut theme_control = div().flex().flex_col().gap(px(4.0)).child(
+            div()
+                .id("set-dropdown-theme")
+                .w_full()
+                .h(px(40.0))
+                .px(px(12.0))
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(if theme_open { pal.accent } else { pal.border })
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_sm()
+                .text_color(pal.text)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings_dropdown =
+                        if this.open_settings_dropdown == Some(SettingsDropdown::Theme) {
+                            None
+                        } else {
+                            Some(SettingsDropdown::Theme)
+                        };
+                    cx.notify();
+                }))
+                .child(current_theme_label)
+                .child(div().text_xs().text_color(pal.muted).child(if theme_open {
+                    "▴"
+                } else {
+                    "▾"
+                })),
+        );
 
         if theme_open {
             let mut menu = div()
@@ -2902,61 +3333,407 @@ impl SeikaApp {
                         .text_sm()
                         .text_color(if active { pal.accent_text } else { pal.text })
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_theme(pref);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let sys_dark = matches!(
+                                window.appearance(),
+                                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+                            );
+                            this.set_theme(pref, sys_dark);
                             this.open_settings_dropdown = None;
                             cx.notify();
                         }))
                         .child(label.to_string()),
                 );
             }
-            theme_section = theme_section.child(menu);
+            theme_control = theme_control.child(menu);
         }
 
-        let ns_level = self.config.noise_suppression_level.min(4);
-        let ns_ratio = f32::from(ns_level) / 4.0;
-        let ns_value_text = format!("{}%", u32::from(ns_level) * 25);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(render_settings_row(
+                self.i18n.t(47).to_string(),
+                theme_control,
+                pal,
+            ))
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(94).to_string(),
+                self.render_color_setting_control(
+                    "color-swatch-accent",
+                    "color-hex-accent",
+                    ColorTarget::Accent,
+                    pal.accent,
+                    pal.accent_hex,
+                    &self.accent_hex_input,
+                    ActiveField::ColorAccentHex,
+                    pal,
+                    cx,
+                ),
+                pal,
+            ))
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(95).to_string(),
+                self.render_color_setting_control(
+                    "color-swatch-bubble-out",
+                    "color-hex-bubble-out",
+                    ColorTarget::BubbleOut,
+                    pal.bubble_out,
+                    pal.bubble_out_hex,
+                    &self.bubble_out_hex_input,
+                    ActiveField::ColorBubbleOutHex,
+                    pal,
+                    cx,
+                ),
+                pal,
+            ))
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(96).to_string(),
+                self.render_color_setting_control(
+                    "color-swatch-bubble-in",
+                    "color-hex-bubble-in",
+                    ColorTarget::BubbleIn,
+                    pal.bubble_in,
+                    pal.bubble_in_hex,
+                    &self.bubble_in_hex_input,
+                    ActiveField::ColorBubbleInHex,
+                    pal,
+                    cx,
+                ),
+                pal,
+            ))
+    }
 
-        let mic_vol = self.config.mic_volume.min(200);
-        let mic_ratio = f32::from(mic_vol) / 200.0;
-        let mic_value_text = format!("{mic_vol}%");
+    #[allow(clippy::too_many_arguments)]
+    fn render_color_setting_control(
+        &self,
+        swatch_id: &'static str,
+        input_id: &'static str,
+        target: ColorTarget,
+        swatch_color: gpui::Rgba,
+        current_hex: u32,
+        hex_value: &str,
+        field: ActiveField,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .id(swatch_id)
+                    .w(px(34.0))
+                    .h(px(34.0))
+                    .rounded(px(17.0))
+                    .flex_shrink_0()
+                    .bg(swatch_color)
+                    .border_2()
+                    .border_color(pal.divider)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_color_picker(target, current_hex);
+                        cx.notify();
+                    })),
+            )
+            .child(div().flex_1().min_w_0().child(
+                self.render_compact_input(input_id, "#000000", hex_value, false, field, pal, cx),
+            ))
+    }
+
+    fn render_settings_about(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut header = div().flex().items_center().gap(px(14.0));
+        if let Some(icon) = &self.app_icon_image {
+            header = header.child(
+                img(icon.clone())
+                    .w(px(48.0))
+                    .h(px(48.0))
+                    .object_fit(ObjectFit::Contain),
+            );
+        }
+        header = header.child(
+            div()
+                .text_xl()
+                .text_color(pal.text)
+                .child(self.i18n.t(1).to_string()),
+        );
 
         div()
             .flex()
             .flex_col()
             .gap(px(16.0))
-            .child(lang_section)
-            .child(theme_section)
-            .child(self.render_slider(
-                "slider-noise-suppression",
-                SliderKind::NoiseSuppression,
-                self.i18n.t(56).to_string(),
-                ns_value_text,
-                ns_ratio,
-                5,
-                &["0%", "25%", "50%", "75%", "100%"],
+            .child(header)
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(97).to_string(),
+                div().text_sm().text_color(pal.text).child("GPL-3.0"),
                 pal,
-                cx,
             ))
-            .child(self.render_slider(
-                "slider-mic-volume",
-                SliderKind::MicVolume,
-                self.i18n.t(84).to_string(),
-                mic_value_text,
-                mic_ratio,
-                5,
-                &["0%", "50%", "100%", "150%", "200%"],
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(98).to_string(),
+                div()
+                    .id("about-repo-link")
+                    .text_sm()
+                    .text_color(pal.accent)
+                    .underline()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.open_external_url("https://github.com/yrmuq/seika-desktop");
+                    }))
+                    .child("GitHub"),
                 pal,
-                cx,
             ))
     }
 
+    fn render_color_picker_overlay(
+        &self,
+        target: ColorTarget,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let title = match target {
+            ColorTarget::Accent => self.i18n.t(94).to_string(),
+            ColorTarget::BubbleOut => self.i18n.t(95).to_string(),
+            ColorTarget::BubbleIn => self.i18n.t(96).to_string(),
+        };
+        let cur_hex = hsv_to_rgb_u32(
+            self.color_picker_h,
+            self.color_picker_s,
+            self.color_picker_v,
+        );
+        let preview_color = rgb(cur_hex);
+        let sv_bounds_ref = self.color_picker_sv_bounds.clone();
+        let hue_bounds_ref = self.color_picker_hue_bounds.clone();
+        let cur_s = self.color_picker_s;
+        let cur_v = self.color_picker_v;
+        let cur_h = self.color_picker_h;
+
+        let mut sv_box = div()
+            .id("color-picker-sv")
+            .relative()
+            .w(px(268.0))
+            .h(px(180.0))
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(pal.divider)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.handle_color_sv_down(ev, cx);
+                }),
+            );
+
+        if let Some(sv_img) = &self.color_picker_sv_image {
+            sv_box = sv_box.child(img(sv_img.clone()).size_full().object_fit(ObjectFit::Fill));
+        }
+
+        sv_box = sv_box.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    *sv_bounds_ref.borrow_mut() = Some(bounds);
+                    let ox: f32 = bounds.origin.x.into();
+                    let oy: f32 = bounds.origin.y.into();
+                    let w: f32 = bounds.size.width.into();
+                    let h: f32 = bounds.size.height.into();
+                    let cx_pos = ox + cur_s.clamp(0.0, 1.0) * w;
+                    let cy_pos = oy + (1.0 - cur_v.clamp(0.0, 1.0)) * h;
+                    let r = 7.0f32;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(px(cx_pos - r), px(cy_pos - r)),
+                            size(px(r * 2.0), px(r * 2.0)),
+                        ),
+                        px(r),
+                        Hsla::transparent_black(),
+                        Edges::all(px(2.0)),
+                        rgb(0xffffff),
+                        BorderStyle::Solid,
+                    ));
+                    let r_in = 5.0f32;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(px(cx_pos - r_in), px(cy_pos - r_in)),
+                            size(px(r_in * 2.0), px(r_in * 2.0)),
+                        ),
+                        px(r_in),
+                        Hsla::transparent_black(),
+                        Edges::all(px(1.2)),
+                        rgb(0x111111),
+                        BorderStyle::Solid,
+                    ));
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+
+        let mut hue_box = div()
+            .id("color-picker-hue")
+            .relative()
+            .w(px(268.0))
+            .h(px(18.0))
+            .rounded(px(9.0))
+            .overflow_hidden()
+            .border_1()
+            .border_color(pal.divider)
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.handle_color_hue_down(ev, cx);
+                }),
+            );
+
+        if let Some(hue_img) = &self.color_picker_hue_image {
+            hue_box = hue_box.child(img(hue_img.clone()).size_full().object_fit(ObjectFit::Fill));
+        }
+
+        hue_box = hue_box.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    *hue_bounds_ref.borrow_mut() = Some(bounds);
+                    let ox: f32 = bounds.origin.x.into();
+                    let oy: f32 = bounds.origin.y.into();
+                    let w: f32 = bounds.size.width.into();
+                    let h: f32 = bounds.size.height.into();
+                    let cx_pos = ox + (cur_h / 360.0).clamp(0.0, 1.0) * w;
+                    let cy_pos = oy + h * 0.5;
+                    let r = 7.5f32;
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(px(cx_pos - r), px(cy_pos - r)),
+                            size(px(r * 2.0), px(r * 2.0)),
+                        ),
+                        px(r),
+                        rgb(hsv_to_rgb_u32(cur_h, 1.0, 1.0)),
+                        Edges::all(px(2.0)),
+                        rgb(0xffffff),
+                        BorderStyle::Solid,
+                    ));
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+
+        let card = div()
+            .id("color-picker-card")
+            .relative()
+            .occlude()
+            .w(px(304.0))
+            .p(px(18.0))
+            .rounded(px(14.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.divider)
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .pr(px(28.0))
+                    .flex()
+                    .items_center()
+                    .child(div().text_base().text_color(pal.text).child(title)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(5.0))
+                    .right(px(5.0))
+                    .child(render_close_cross_btn(
+                        "btn-color-picker-close",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_color_picker();
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .child(sv_box)
+            .child(hue_box)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .rounded(px(18.0))
+                            .flex_shrink_0()
+                            .bg(preview_color)
+                            .border_2()
+                            .border_color(pal.divider),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.render_compact_input(
+                        "color-picker-hex-input",
+                        "#000000",
+                        &self.color_picker_hex_input,
+                        false,
+                        ActiveField::ColorPickerHex,
+                        pal,
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .id("btn-color-picker-ok")
+                            .px(px(14.0))
+                            .h(px(42.0))
+                            .rounded(px(8.0))
+                            .bg(pal.accent)
+                            .text_color(pal.accent_text)
+                            .text_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_color_picker();
+                                cx.notify();
+                            }))
+                            .child("OK"),
+                    ),
+            );
+
+        div()
+            .id("color-picker-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(pal.modal_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_color_picker();
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(card)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn render_slider(
+    fn render_slider_control(
         &self,
         id: &'static str,
         kind: SliderKind,
-        label: String,
         value_label: String,
         ratio: f32,
         ticks: usize,
@@ -2979,14 +3756,12 @@ impl SeikaApp {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(4.0))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_sm().text_color(pal.muted).child(label))
-                    .child(div().text_sm().text_color(pal.text).child(value_label)),
+                    .justify_end()
+                    .child(div().text_xs().text_color(pal.text).child(value_label)),
             )
             .child(
                 div()
@@ -3093,6 +3868,16 @@ impl SeikaApp {
     }
 }
 
+fn render_settings_row(label: String, control: impl IntoElement, pal: Palette) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(16.0))
+        .child(div().w_1_2().text_sm().text_color(pal.text).child(label))
+        .child(div().w_1_2().min_w_0().child(control))
+}
+
 fn render_search_icon(color: gpui::Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -3176,32 +3961,247 @@ fn render_close_cross_btn(
         .justify_center()
         .cursor_pointer()
         .on_click(on_click)
+        .child(render_cross_canvas(color))
+}
+
+fn render_cross_canvas(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let pad = 2.5f32;
+            let mut p1 = PathBuilder::stroke(px(2.0));
+            p1.move_to(point(px(x + pad), px(y + pad)));
+            p1.line_to(point(px(x + w - pad), px(y + h - pad)));
+            if let Ok(path) = p1.build() {
+                window.paint_path(path, color);
+            }
+            let mut p2 = PathBuilder::stroke(px(2.0));
+            p2.move_to(point(px(x + w - pad), px(y + pad)));
+            p2.line_to(point(px(x + pad), px(y + h - pad)));
+            if let Ok(path) = p2.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(14.0))
+    .h(px(14.0))
+}
+
+fn render_avatar_plus_overlay() -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
         .child(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
-                    let x: f32 = bounds.origin.x.into();
-                    let y: f32 = bounds.origin.y.into();
-                    let w: f32 = bounds.size.width.into();
-                    let h: f32 = bounds.size.height.into();
-                    let pad = 2.5f32;
-                    let mut p1 = PathBuilder::stroke(px(2.0));
-                    p1.move_to(point(px(x + pad), px(y + pad)));
-                    p1.line_to(point(px(x + w - pad), px(y + h - pad)));
-                    if let Ok(path) = p1.build() {
-                        window.paint_path(path, color);
+                    let cx: f32 = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                    let cy: f32 = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                    let half = 11.0f32;
+                    // Subtle dark shadow outline for contrast on any avatar without adding a background box
+                    let shadow = gpui::rgba(0x000000aa);
+                    let mut sh1 = PathBuilder::stroke(px(5.0));
+                    sh1.move_to(point(px(cx - half), px(cy)));
+                    sh1.line_to(point(px(cx + half), px(cy)));
+                    if let Ok(path) = sh1.build() {
+                        window.paint_path(path, shadow);
                     }
-                    let mut p2 = PathBuilder::stroke(px(2.0));
-                    p2.move_to(point(px(x + w - pad), px(y + pad)));
-                    p2.line_to(point(px(x + pad), px(y + h - pad)));
-                    if let Ok(path) = p2.build() {
-                        window.paint_path(path, color);
+                    let mut sh2 = PathBuilder::stroke(px(5.0));
+                    sh2.move_to(point(px(cx), px(cy - half)));
+                    sh2.line_to(point(px(cx), px(cy + half)));
+                    if let Ok(path) = sh2.build() {
+                        window.paint_path(path, shadow);
+                    }
+                    let mut l1 = PathBuilder::stroke(px(2.8));
+                    l1.move_to(point(px(cx - half), px(cy)));
+                    l1.line_to(point(px(cx + half), px(cy)));
+                    if let Ok(path) = l1.build() {
+                        window.paint_path(path, rgb(0xffffff));
+                    }
+                    let mut l2 = PathBuilder::stroke(px(2.8));
+                    l2.move_to(point(px(cx), px(cy - half)));
+                    l2.line_to(point(px(cx), px(cy + half)));
+                    if let Ok(path) = l2.build() {
+                        window.paint_path(path, rgb(0xffffff));
                     }
                 },
             )
-            .w(px(14.0))
-            .h(px(14.0)),
+            .w(px(30.0))
+            .h(px(30.0)),
         )
+}
+
+fn render_pencil_icon(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            // Pencil body diagonal
+            let mut body = PathBuilder::stroke(px(1.7));
+            body.move_to(point(px(x + 3.0), px(y + 12.5)));
+            body.line_to(point(px(x + 11.2), px(y + 4.3)));
+            body.line_to(point(px(x + 13.7), px(y + 6.8)));
+            body.line_to(point(px(x + 5.5), px(y + 15.0)));
+            body.line_to(point(px(x + 2.0), px(y + 15.5)));
+            body.line_to(point(px(x + 3.0), px(y + 12.5)));
+            if let Ok(path) = body.build() {
+                window.paint_path(path, color);
+            }
+            // Eraser collar line
+            let mut cap = PathBuilder::stroke(px(1.5));
+            cap.move_to(point(px(x + 9.7), px(y + 5.8)));
+            cap.line_to(point(px(x + 12.2), px(y + 8.3)));
+            if let Ok(path) = cap.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+}
+
+fn render_check_circle_icon(bg: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let r = w.min(h) * 0.5;
+            window.paint_quad(
+                fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), bg).corner_radii(px(r)),
+            );
+            let mut check = PathBuilder::stroke(px(2.1));
+            check.move_to(point(px(x + w * 0.27), px(y + h * 0.52)));
+            check.line_to(point(px(x + w * 0.44), px(y + h * 0.68)));
+            check.line_to(point(px(x + w * 0.74), px(y + h * 0.34)));
+            if let Ok(path) = check.build() {
+                window.paint_path(path, rgb(0xffffff));
+            }
+        },
+    )
+    .w(px(24.0))
+    .h(px(24.0))
+}
+
+fn render_orange_info_icon() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let r = w.min(h) * 0.5;
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+                    rgb(0xf59e0b),
+                )
+                .corner_radii(px(r)),
+            );
+            let dark = rgb(0x18181b);
+            let cx = x + w * 0.5;
+            // Dot of 'i'
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(px(cx - 1.3), px(y + h * 0.24)),
+                        size(px(2.6), px(2.6)),
+                    ),
+                    dark,
+                )
+                .corner_radii(px(1.3)),
+            );
+            // Stem of 'i'
+            let mut stem = PathBuilder::stroke(px(2.2));
+            stem.move_to(point(px(cx), px(y + h * 0.44)));
+            stem.line_to(point(px(cx), px(y + h * 0.76)));
+            if let Ok(path) = stem.build() {
+                window.paint_path(path, dark);
+            }
+        },
+    )
+    .w(px(24.0))
+    .h(px(24.0))
+}
+
+fn render_arrow_up_icon(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let cx: f32 = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let y: f32 = bounds.origin.y.into();
+            let h: f32 = bounds.size.height.into();
+            let top = y + 3.0;
+            let bot = y + h - 3.0;
+            let mut shaft = PathBuilder::stroke(px(2.1));
+            shaft.move_to(point(px(cx), px(bot)));
+            shaft.line_to(point(px(cx), px(top + 0.5)));
+            if let Ok(path) = shaft.build() {
+                window.paint_path(path, color);
+            }
+            let mut head = PathBuilder::stroke(px(2.1));
+            head.move_to(point(px(cx - 5.0), px(top + 5.2)));
+            head.line_to(point(px(cx), px(top)));
+            head.line_to(point(px(cx + 5.0), px(top + 5.2)));
+            if let Ok(path) = head.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(18.0))
+    .h(px(18.0))
+}
+
+fn render_refresh_circle_icon(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let cx: f32 = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let cy: f32 = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            let r = 5.8f32;
+            // Draw ~285 deg circular arc with smooth segments
+            let steps = 18usize;
+            let start_deg = -40.0f32;
+            let sweep_deg = 285.0f32;
+            let mut arc = PathBuilder::stroke(px(1.9));
+            for i in 0..=steps {
+                let rad = (start_deg + sweep_deg * (i as f32) / (steps as f32)).to_radians();
+                let pt = point(px(cx + r * rad.cos()), px(cy + r * rad.sin()));
+                if i == 0 {
+                    arc.move_to(pt);
+                } else {
+                    arc.line_to(pt);
+                }
+            }
+            if let Ok(path) = arc.build() {
+                window.paint_path(path, color);
+            }
+            // Arrowhead at the start of the arc (upper-right)
+            let tip_rad = start_deg.to_radians();
+            let tx = cx + r * tip_rad.cos();
+            let ty = cy + r * tip_rad.sin();
+            let mut head = PathBuilder::stroke(px(1.9));
+            head.move_to(point(px(tx - 3.6), px(ty + 0.4)));
+            head.line_to(point(px(tx), px(ty)));
+            head.line_to(point(px(tx - 0.6), px(ty - 3.6)));
+            if let Ok(path) = head.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
 }
 
 fn render_section_header(

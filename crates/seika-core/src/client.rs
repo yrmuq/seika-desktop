@@ -188,10 +188,17 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-2001").await
     }
 
-    pub async fn update_my_display_name(&self, display_name: &str) -> ClientResult<UserInfo> {
+    pub async fn update_me(
+        &self,
+        display_name: Option<&str>,
+        username: Option<&str>,
+    ) -> ClientResult<UserInfo> {
         let resp = self
             .auth_header(self.http.patch(self.url("/api/v1/users/me")))
-            .json(&serde_json::json!({ "display_name": display_name }))
+            .json(&serde_json::json!({
+                "display_name": display_name,
+                "username": username,
+            }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;

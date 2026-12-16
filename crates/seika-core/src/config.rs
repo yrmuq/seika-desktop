@@ -46,6 +46,12 @@ pub struct AppConfig {
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default)]
+    pub accent_color: Option<String>,
+    #[serde(default)]
+    pub bubble_out_color: Option<String>,
+    #[serde(default)]
+    pub bubble_in_color: Option<String>,
+    #[serde(default)]
     pub saved_username: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
@@ -88,6 +94,9 @@ impl Default for AppConfig {
             noise_suppression_level: 0,
             mic_volume: default_mic_volume(),
             sidebar_width: default_sidebar_width(),
+            accent_color: None,
+            bubble_out_color: None,
+            bubble_in_color: None,
             saved_username: String::new(),
             refresh_token: None,
         }

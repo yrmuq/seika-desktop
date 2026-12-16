@@ -26,10 +26,11 @@ use seika_media::{AudioSettings, ScreenQualityPreset};
 use smallvec::smallvec;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot::{self, error::TryRecvError};
 use uuid::Uuid;
 
 use crate::APP_ICON_PNG;
-use crate::theme::Palette;
+use crate::theme::{Palette, format_hex_rgb, hsv_to_rgb_u32, parse_hex_rgb, rgb_u32_to_hsv};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ActiveField {
@@ -50,6 +51,47 @@ pub(crate) enum ActiveField {
     BotEditUsername,
     BotEditWebhookUrl,
     ProfileDisplayName,
+    ProfileUsername,
+    ColorAccentHex,
+    ColorBubbleOutHex,
+    ColorBubbleInHex,
+    ColorPickerHex,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineEditField {
+    ProfileName,
+    ProfileUsername,
+    BotName,
+    BotUsername,
+    BotWebhook,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmAction {
+    SignOut,
+    DeleteBot,
+    RerollBotToken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    General,
+    Themes,
+    About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorTarget {
+    Accent,
+    BubbleOut,
+    BubbleIn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorDragMode {
+    Sv,
+    Hue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +171,34 @@ pub(crate) struct IncomingCallAlert {
     pub(crate) caller_name: String,
 }
 
+enum AuthTaskResult {
+    Challenge {
+        client: SeikaClient,
+        meta: Option<ServerMeta>,
+        username: String,
+        challenge: AuthChallenge,
+    },
+    Session {
+        client: SeikaClient,
+        session: AuthSession,
+    },
+    Err {
+        code: &'static str,
+        message: String,
+    },
+}
+
+enum CallConnectResult {
+    Connected {
+        call: CallJoinInfo,
+        session: LiveCallSession,
+    },
+    Err {
+        code: &'static str,
+        message: String,
+    },
+}
+
 pub struct SeikaApp {
     pub(crate) rt: Arc<Runtime>,
     pub(crate) focus_handle: FocusHandle,
@@ -161,6 +231,8 @@ pub struct SeikaApp {
     pub(crate) session: Option<AuthSession>,
     pub(crate) client: Option<SeikaClient>,
     ws_rx: Option<UnboundedReceiver<WsEvent>>,
+    pending_auth_rx: Option<oneshot::Receiver<AuthTaskResult>>,
+    pending_call_rx: Option<oneshot::Receiver<CallConnectResult>>,
     token_refreshed_at: Option<Instant>,
     pub(crate) status_banner: Option<String>,
     pub(crate) error_banner: Option<String>,
@@ -169,7 +241,21 @@ pub struct SeikaApp {
     pub(crate) active_modal: Option<ActiveModal>,
     pub(crate) plus_menu_open: bool,
     pub(crate) search_open: bool,
+    pub(crate) settings_tab: SettingsTab,
     pub(crate) open_settings_dropdown: Option<SettingsDropdown>,
+    pub(crate) accent_hex_input: String,
+    pub(crate) bubble_out_hex_input: String,
+    pub(crate) bubble_in_hex_input: String,
+    pub(crate) color_picker_target: Option<ColorTarget>,
+    pub(crate) color_picker_h: f32,
+    pub(crate) color_picker_s: f32,
+    pub(crate) color_picker_v: f32,
+    pub(crate) color_picker_hex_input: String,
+    pub(crate) color_picker_sv_image: Option<Arc<RenderImage>>,
+    pub(crate) color_picker_hue_image: Option<Arc<RenderImage>>,
+    pub(crate) color_picker_sv_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) color_picker_hue_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub(crate) dragging_color: Option<ColorDragMode>,
     pub(crate) chat_search: String,
     pub(crate) collapse_unread_groups: bool,
     pub(crate) collapse_groups: bool,
@@ -202,6 +288,11 @@ pub struct SeikaApp {
     pub(crate) bot_edit_webhook: String,
     pub(crate) bot_profile_token_notice: Option<String>,
     pub(crate) profile_name_draft: String,
+    pub(crate) profile_username_draft: String,
+    pub(crate) editing_inline: Option<InlineEditField>,
+    pub(crate) inline_info_open: bool,
+    pub(crate) avatar_hovered: bool,
+    pub(crate) pending_confirm: Option<ConfirmAction>,
     pub(crate) last_bot_secret_notice: Option<String>,
     pub(crate) show_owner_leave_prompt: bool,
 
@@ -261,7 +352,7 @@ impl SeikaApp {
                 let delay = if in_call {
                     Duration::from_millis(33)
                 } else {
-                    Duration::from_millis(200)
+                    Duration::from_millis(100)
                 };
                 cx.background_executor().timer(delay).await;
                 let ok = this.update(cx, |app, cx| {
@@ -306,13 +397,29 @@ impl SeikaApp {
             session: None,
             client: None,
             ws_rx: None,
+            pending_auth_rx: None,
+            pending_call_rx: None,
             token_refreshed_at: None,
             status_banner: None,
             error_banner: None,
             active_modal: None,
             plus_menu_open: false,
             search_open: false,
+            settings_tab: SettingsTab::General,
             open_settings_dropdown: None,
+            accent_hex_input: String::new(),
+            bubble_out_hex_input: String::new(),
+            bubble_in_hex_input: String::new(),
+            color_picker_target: None,
+            color_picker_h: 210.0,
+            color_picker_s: 0.6,
+            color_picker_v: 0.75,
+            color_picker_hex_input: String::new(),
+            color_picker_sv_image: None,
+            color_picker_hue_image: None,
+            color_picker_sv_bounds: Rc::new(RefCell::new(None)),
+            color_picker_hue_bounds: Rc::new(RefCell::new(None)),
+            dragging_color: None,
             chat_search: String::new(),
             collapse_unread_groups: false,
             collapse_groups: false,
@@ -343,6 +450,11 @@ impl SeikaApp {
             bot_edit_webhook: String::new(),
             bot_profile_token_notice: None,
             profile_name_draft: String::new(),
+            profile_username_draft: String::new(),
+            editing_inline: None,
+            inline_info_open: false,
+            avatar_hovered: false,
+            pending_confirm: None,
             last_bot_secret_notice: None,
             show_owner_leave_prompt: false,
             active_call: None,
@@ -425,6 +537,108 @@ impl SeikaApp {
 
     fn poll_live_state(&mut self) -> bool {
         let mut changed = false;
+
+        // -2. Poll non-blocking auth / TOTP task
+        if let Some(rx) = self.pending_auth_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.pending_auth_rx = None;
+                    changed = true;
+                    match res {
+                        AuthTaskResult::Challenge {
+                            client,
+                            meta,
+                            username,
+                            challenge,
+                        } => {
+                            self.client = Some(client);
+                            if meta.is_some() {
+                                self.server_meta = meta;
+                            }
+                            self.config.saved_username = username;
+                            let _ = self.config.save();
+                            if let Some(old) = self.totp_qr_image.take() {
+                                self.retired_images.push(old);
+                            }
+                            if let Some(uri) = challenge.totp_uri.as_deref() {
+                                self.totp_qr_image = build_qr_render_image(uri);
+                            }
+                            self.challenge = Some(challenge);
+                            self.select_field_end(ActiveField::TotpCode);
+                            self.password_input.clear();
+                            self.input_selections
+                                .insert(ActiveField::Password, FieldSelection::caret(0));
+                            self.error_banner = None;
+                        }
+                        AuthTaskResult::Session {
+                            mut client,
+                            session,
+                        } => {
+                            client.set_access_token(Some(session.access_token.clone()));
+                            self.config.refresh_token = Some(session.refresh_token.clone());
+                            let _ = self.config.save();
+                            self.ws_rx = client.spawn_websocket(self.rt.handle()).ok();
+                            self.client = Some(client);
+                            self.session = Some(session);
+                            self.token_refreshed_at = Some(Instant::now());
+                            self.challenge = None;
+                            if let Some(old) = self.totp_qr_image.take() {
+                                self.retired_images.push(old);
+                            }
+                            self.totp_input.clear();
+                            self.error_banner = None;
+                            self.active_field = ActiveField::MessageDraft;
+                            self.refresh_workspace();
+                        }
+                        AuthTaskResult::Err { code, message } => {
+                            self.error_banner = Some(
+                                self.i18n
+                                    .t_fmt(58, &[("code", code), ("message", &message)]),
+                            );
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Closed) => {
+                    self.pending_auth_rx = None;
+                    changed = true;
+                }
+            }
+        }
+
+        // -1. Poll non-blocking LiveKit call connection
+        if let Some(rx) = self.pending_call_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.pending_call_rx = None;
+                    changed = true;
+                    match res {
+                        CallConnectResult::Connected { call, session } => {
+                            self.call_snapshot = session.snapshot();
+                            self.live_session = Some(session);
+                            self.active_call = Some(call);
+                            self.incoming_call = None;
+                            self.error_banner = None;
+                            self.status_banner = Some(format!(
+                                "LiveKit call connected ({})",
+                                self.call_snapshot.status_text
+                            ));
+                        }
+                        CallConnectResult::Err { code, message } => {
+                            self.error_banner = Some(
+                                self.i18n
+                                    .t_fmt(58, &[("code", code), ("message", &message)]),
+                            );
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Closed) => {
+                    self.pending_call_rx = None;
+                    changed = true;
+                }
+            }
+        }
 
         // 0. Keep access token fresh during long sessions
         if self.session.is_some() {
@@ -593,9 +807,25 @@ impl SeikaApp {
         let _ = self.config.save();
     }
 
-    pub(crate) fn set_theme(&mut self, pref: ThemePref) {
+    pub(crate) fn set_theme(&mut self, pref: ThemePref, system_dark: bool) {
         self.config.theme = pref;
         let _ = self.config.save();
+        let pal = Palette::resolve(
+            self.config.theme,
+            system_dark,
+            self.config.accent_color.as_deref(),
+            self.config.bubble_out_color.as_deref(),
+            self.config.bubble_in_color.as_deref(),
+        );
+        if self.config.accent_color.is_none() {
+            self.accent_hex_input = format_hex_rgb(pal.accent_hex);
+        }
+        if self.config.bubble_out_color.is_none() {
+            self.bubble_out_hex_input = format_hex_rgb(pal.bubble_out_hex);
+        }
+        if self.config.bubble_in_color.is_none() {
+            self.bubble_in_hex_input = format_hex_rgb(pal.bubble_in_hex);
+        }
     }
 
     pub(crate) fn set_screen_preset(&mut self, preset: ScreenQualityPreset) {
@@ -688,6 +918,200 @@ impl SeikaApp {
         cx.notify();
     }
 
+    pub(crate) fn open_settings_modal(&mut self, pal: Palette) {
+        self.plus_menu_open = false;
+        self.open_settings_dropdown = None;
+        self.color_picker_target = None;
+        self.dragging_color = None;
+        self.accent_hex_input = format_hex_rgb(pal.accent_hex);
+        self.bubble_out_hex_input = format_hex_rgb(pal.bubble_out_hex);
+        self.bubble_in_hex_input = format_hex_rgb(pal.bubble_in_hex);
+        self.active_modal = Some(ActiveModal::Settings);
+    }
+
+    pub(crate) fn open_color_picker(&mut self, target: ColorTarget, current_hex: u32) {
+        let (h, s, v) = rgb_u32_to_hsv(current_hex);
+        self.color_picker_target = Some(target);
+        self.color_picker_h = h;
+        self.color_picker_s = s;
+        self.color_picker_v = v;
+        self.color_picker_hex_input = format_hex_rgb(current_hex);
+        self.open_settings_dropdown = None;
+        self.rebuild_color_picker_sv_image();
+        if self.color_picker_hue_image.is_none() {
+            self.color_picker_hue_image = build_hue_bar_image();
+        }
+    }
+
+    pub(crate) fn close_color_picker(&mut self) {
+        self.color_picker_target = None;
+        self.dragging_color = None;
+        if self.active_field == ActiveField::ColorPickerHex {
+            self.active_field = ActiveField::None;
+        }
+        let _ = self.config.save();
+    }
+
+    fn rebuild_color_picker_sv_image(&mut self) {
+        if let Some(img) = build_sv_picker_image(self.color_picker_h)
+            && let Some(old) = self.color_picker_sv_image.replace(img)
+        {
+            self.retired_images.push(old);
+        }
+    }
+
+    fn apply_color_target(&mut self, target: ColorTarget, hex: Option<u32>, save: bool) {
+        let formatted = hex.map(format_hex_rgb);
+        match target {
+            ColorTarget::Accent => {
+                self.config.accent_color = formatted.clone();
+                if let Some(s) = formatted {
+                    self.accent_hex_input = s;
+                }
+            }
+            ColorTarget::BubbleOut => {
+                self.config.bubble_out_color = formatted.clone();
+                if let Some(s) = formatted {
+                    self.bubble_out_hex_input = s;
+                }
+            }
+            ColorTarget::BubbleIn => {
+                self.config.bubble_in_color = formatted.clone();
+                if let Some(s) = formatted {
+                    self.bubble_in_hex_input = s;
+                }
+            }
+        }
+        if save {
+            let _ = self.config.save();
+        }
+    }
+
+    pub(crate) fn update_color_from_sv(&mut self, pos: Point<Pixels>) {
+        let bounds = *self.color_picker_sv_bounds.borrow();
+        let Some(b) = bounds else {
+            return;
+        };
+        let w: f32 = b.size.width.into();
+        let h: f32 = b.size.height.into();
+        if w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        let ox: f32 = b.origin.x.into();
+        let oy: f32 = b.origin.y.into();
+        let mx: f32 = pos.x.into();
+        let my: f32 = pos.y.into();
+        self.color_picker_s = ((mx - ox) / w).clamp(0.0, 1.0);
+        self.color_picker_v = (1.0 - (my - oy) / h).clamp(0.0, 1.0);
+        let hex = hsv_to_rgb_u32(
+            self.color_picker_h,
+            self.color_picker_s,
+            self.color_picker_v,
+        );
+        self.color_picker_hex_input = format_hex_rgb(hex);
+        if let Some(target) = self.color_picker_target {
+            self.apply_color_target(target, Some(hex), false);
+        }
+    }
+
+    pub(crate) fn update_color_from_hue(&mut self, x: Pixels) {
+        let bounds = *self.color_picker_hue_bounds.borrow();
+        let Some(b) = bounds else {
+            return;
+        };
+        let w: f32 = b.size.width.into();
+        if w <= 1.0 {
+            return;
+        }
+        let ox: f32 = b.origin.x.into();
+        let mx: f32 = x.into();
+        let new_h = (((mx - ox) / w).clamp(0.0, 1.0)) * 359.99;
+        if (new_h - self.color_picker_h).abs() > 0.2 {
+            self.color_picker_h = new_h;
+            self.rebuild_color_picker_sv_image();
+        }
+        let hex = hsv_to_rgb_u32(
+            self.color_picker_h,
+            self.color_picker_s,
+            self.color_picker_v,
+        );
+        self.color_picker_hex_input = format_hex_rgb(hex);
+        if let Some(target) = self.color_picker_target {
+            self.apply_color_target(target, Some(hex), false);
+        }
+    }
+
+    pub(crate) fn handle_color_sv_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.dragging_color = Some(ColorDragMode::Sv);
+        self.dragging_field = None;
+        self.dragging_slider = None;
+        self.update_color_from_sv(ev.position);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_color_hue_down(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.dragging_color = Some(ColorDragMode::Hue);
+        self.dragging_field = None;
+        self.dragging_slider = None;
+        self.update_color_from_hue(ev.position.x);
+        cx.notify();
+    }
+
+    fn sync_color_from_active_field(&mut self) {
+        match self.active_field {
+            ActiveField::ColorAccentHex => {
+                let raw = self.accent_hex_input.trim().to_string();
+                if raw.is_empty() {
+                    self.config.accent_color = None;
+                    let _ = self.config.save();
+                } else if let Some(hex) = parse_hex_rgb(&raw) {
+                    self.config.accent_color = Some(format_hex_rgb(hex));
+                    let _ = self.config.save();
+                }
+            }
+            ActiveField::ColorBubbleOutHex => {
+                let raw = self.bubble_out_hex_input.trim().to_string();
+                if raw.is_empty() {
+                    self.config.bubble_out_color = None;
+                    let _ = self.config.save();
+                } else if let Some(hex) = parse_hex_rgb(&raw) {
+                    self.config.bubble_out_color = Some(format_hex_rgb(hex));
+                    let _ = self.config.save();
+                }
+            }
+            ActiveField::ColorBubbleInHex => {
+                let raw = self.bubble_in_hex_input.trim().to_string();
+                if raw.is_empty() {
+                    self.config.bubble_in_color = None;
+                    let _ = self.config.save();
+                } else if let Some(hex) = parse_hex_rgb(&raw) {
+                    self.config.bubble_in_color = Some(format_hex_rgb(hex));
+                    let _ = self.config.save();
+                }
+            }
+            ActiveField::ColorPickerHex => {
+                if let Some(hex) = parse_hex_rgb(&self.color_picker_hex_input) {
+                    let (h, s, v) = rgb_u32_to_hsv(hex);
+                    let hue_changed = (h - self.color_picker_h).abs() > 0.2;
+                    self.color_picker_h = h;
+                    self.color_picker_s = s;
+                    self.color_picker_v = v;
+                    if hue_changed {
+                        self.rebuild_color_picker_sv_image();
+                    }
+                    if let Some(target) = self.color_picker_target {
+                        self.apply_color_target(target, Some(hex), true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn open_external_url(&self, url: &str) {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -742,6 +1166,7 @@ impl SeikaApp {
                 self.input_selections
                     .insert(field, FieldSelection::caret(0));
             }
+            self.sync_color_from_active_field();
             cx.notify();
             cx.stop_propagation();
             return;
@@ -752,6 +1177,7 @@ impl SeikaApp {
                 target.clear();
                 self.input_selections
                     .insert(field, FieldSelection::caret(0));
+                self.sync_color_from_active_field();
                 cx.notify();
             }
             cx.stop_propagation();
@@ -814,12 +1240,20 @@ impl SeikaApp {
                 cx.stop_propagation();
             }
             "escape" => {
-                self.active_field = ActiveField::None;
-                self.dragging_field = None;
-                self.dragging_slider = None;
-                self.resizing_sidebar = false;
-                self.plus_menu_open = false;
-                self.close_modal();
+                if self.pending_confirm.is_some() {
+                    self.pending_confirm = None;
+                } else if self.editing_inline.is_some() {
+                    self.cancel_inline_edit();
+                } else if self.color_picker_target.is_some() {
+                    self.close_color_picker();
+                } else {
+                    self.active_field = ActiveField::None;
+                    self.dragging_field = None;
+                    self.dragging_slider = None;
+                    self.resizing_sidebar = false;
+                    self.plus_menu_open = false;
+                    self.close_modal();
+                }
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -834,11 +1268,12 @@ impl SeikaApp {
                     ActiveField::VoteNameDraft => self.propose_group_name_vote(),
                     ActiveField::BotName => self.select_field_end(ActiveField::BotUsername),
                     ActiveField::BotUsername | ActiveField::BotWebhookUrl => self.create_new_bot(),
-                    ActiveField::BotEditName => self.select_field_end(ActiveField::BotEditUsername),
-                    ActiveField::BotEditUsername | ActiveField::BotEditWebhookUrl => {
-                        self.save_bot_profile()
-                    }
-                    ActiveField::ProfileDisplayName => self.save_profile_display_name(),
+                    ActiveField::BotEditName
+                    | ActiveField::BotEditUsername
+                    | ActiveField::BotEditWebhookUrl
+                    | ActiveField::ProfileDisplayName
+                    | ActiveField::ProfileUsername => self.commit_inline_edit(),
+                    ActiveField::ColorPickerHex => self.close_color_picker(),
                     _ => {}
                 }
                 cx.notify();
@@ -866,6 +1301,11 @@ impl SeikaApp {
             ActiveField::BotEditUsername => Some(&self.bot_edit_username),
             ActiveField::BotEditWebhookUrl => Some(&self.bot_edit_webhook),
             ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
+            ActiveField::ProfileUsername => Some(&self.profile_username_draft),
+            ActiveField::ColorAccentHex => Some(&self.accent_hex_input),
+            ActiveField::ColorBubbleOutHex => Some(&self.bubble_out_hex_input),
+            ActiveField::ColorBubbleInHex => Some(&self.bubble_in_hex_input),
+            ActiveField::ColorPickerHex => Some(&self.color_picker_hex_input),
             ActiveField::None => None,
         }
     }
@@ -941,10 +1381,12 @@ impl SeikaApp {
             self.input_selections
                 .insert(field, FieldSelection::caret(cur + added));
         }
+        self.sync_color_from_active_field();
     }
 
     fn backspace_at_cursor(&mut self, by_word: bool) {
         if self.delete_selected_range() {
+            self.sync_color_from_active_field();
             return;
         }
         let field = self.active_field;
@@ -964,10 +1406,12 @@ impl SeikaApp {
             self.input_selections
                 .insert(field, FieldSelection::caret(new_cur));
         }
+        self.sync_color_from_active_field();
     }
 
     fn delete_at_cursor(&mut self) {
         if self.delete_selected_range() {
+            self.sync_color_from_active_field();
             return;
         }
         let field = self.active_field;
@@ -983,6 +1427,7 @@ impl SeikaApp {
             self.input_selections
                 .insert(field, FieldSelection::caret(cur));
         }
+        self.sync_color_from_active_field();
     }
 
     fn move_cursor_left(&mut self, by_word: bool, extend: bool) {
@@ -1137,6 +1582,19 @@ impl SeikaApp {
     }
 
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(mode) = self.dragging_color {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                self.dragging_color = None;
+                let _ = self.config.save();
+                return;
+            }
+            match mode {
+                ColorDragMode::Sv => self.update_color_from_sv(ev.position),
+                ColorDragMode::Hue => self.update_color_from_hue(ev.position.x),
+            }
+            cx.notify();
+            return;
+        }
         if self.resizing_sidebar {
             if ev.pressed_button != Some(MouseButton::Left) {
                 self.resizing_sidebar = false;
@@ -1185,6 +1643,9 @@ impl SeikaApp {
 
     fn handle_mouse_up(&mut self, _ev: &MouseUpEvent) {
         self.dragging_field = None;
+        if self.dragging_color.take().is_some() {
+            let _ = self.config.save();
+        }
         if self.dragging_slider.take().is_some() {
             let _ = self.config.save();
         }
@@ -1212,6 +1673,11 @@ impl SeikaApp {
             ActiveField::BotEditUsername => Some(&self.bot_edit_username),
             ActiveField::BotEditWebhookUrl => Some(&self.bot_edit_webhook),
             ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
+            ActiveField::ProfileUsername => Some(&self.profile_username_draft),
+            ActiveField::ColorAccentHex => Some(&self.accent_hex_input),
+            ActiveField::ColorBubbleOutHex => Some(&self.bubble_out_hex_input),
+            ActiveField::ColorBubbleInHex => Some(&self.bubble_in_hex_input),
+            ActiveField::ColorPickerHex => Some(&self.color_picker_hex_input),
             ActiveField::None => None,
         }
     }
@@ -1234,145 +1700,139 @@ impl SeikaApp {
             ActiveField::BotEditUsername => Some(&mut self.bot_edit_username),
             ActiveField::BotEditWebhookUrl => Some(&mut self.bot_edit_webhook),
             ActiveField::ProfileDisplayName => Some(&mut self.profile_name_draft),
+            ActiveField::ProfileUsername => Some(&mut self.profile_username_draft),
+            ActiveField::ColorAccentHex => Some(&mut self.accent_hex_input),
+            ActiveField::ColorBubbleOutHex => Some(&mut self.bubble_out_hex_input),
+            ActiveField::ColorBubbleInHex => Some(&mut self.bubble_in_hex_input),
+            ActiveField::ColorPickerHex => Some(&mut self.color_picker_hex_input),
             ActiveField::None => None,
         }
     }
 
-    fn connect_server(&mut self) {
-        self.error_banner = None;
-        self.config.set_server_url(&self.server_url_input);
-        let _ = self.config.save();
-        match SeikaClient::new(&self.config.server_url) {
-            Ok(client) => {
-                let res = self.rt.block_on(client.fetch_meta());
-                match res {
-                    Ok(meta) => {
-                        self.status_banner = Some(format!(
-                            "{} v{} ({})",
-                            self.i18n.t(54),
-                            meta.version,
-                            meta.registration_mode
-                        ));
-                        self.server_meta = Some(meta);
-                        self.client = Some(client);
-                    }
-                    Err(e) => {
-                        self.error_banner = Some(
-                            self.i18n
-                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
-    }
-
     fn submit_auth(&mut self) {
+        if self.pending_auth_rx.is_some() {
+            return;
+        }
         self.error_banner = None;
         self.status_banner = None;
-        let url_trimmed = self.server_url_input.trim().to_string();
-        if url_trimmed.is_empty() {
+        let url_trimmed = self
+            .server_url_input
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if url_trimmed.is_empty()
+            || (!url_trimmed.starts_with("https://") && !url_trimmed.starts_with("http://"))
+        {
             self.error_banner = Some(self.i18n.t_fmt(
                 58,
                 &[
                     ("code", "SEIKA-DESK-1001"),
-                    ("message", "Server URL required"),
+                    ("message", "Server URL must start with https:// or http://"),
                 ],
             ));
             return;
         }
-        let needs_reconnect = self.client.is_none() || self.config.server_url != url_trimmed;
-        if needs_reconnect {
-            self.connect_server();
+        let url_changed = self.config.server_url != url_trimmed;
+        if url_changed {
+            self.client = None;
+        }
+        self.config.set_server_url(&url_trimmed);
+        let _ = self.config.save();
+
+        let username = self.username_input.trim().to_string();
+        let password = self.password_input.clone();
+        let invite = self.invite_input.trim().to_string();
+        let step = self.auth_step;
+        let existing_client = if url_changed {
+            None
+        } else {
+            self.client.clone()
+        };
+
+        let (tx, rx) = oneshot::channel();
+        self.pending_auth_rx = Some(rx);
+        self.rt.spawn(async move {
+            let (client, meta) = match existing_client {
+                Some(c) => (c, None),
+                None => match SeikaClient::new(&url_trimmed) {
+                    Ok(c) => match c.fetch_meta().await {
+                        Ok(m) => (c, Some(m)),
+                        Err(e) => {
+                            let _ = tx.send(AuthTaskResult::Err {
+                                code: e.code,
+                                message: e.message,
+                            });
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        let _ = tx.send(AuthTaskResult::Err {
+                            code: e.code,
+                            message: e.message,
+                        });
+                        return;
+                    }
+                },
+            };
+
+            let res = match step {
+                AuthStep::Register => {
+                    client
+                        .register(
+                            &username,
+                            Some(&username),
+                            &password,
+                            if invite.is_empty() {
+                                None
+                            } else {
+                                Some(invite.as_str())
+                            },
+                        )
+                        .await
+                }
+                AuthStep::Login | AuthStep::Choose => client.login(&username, &password).await,
+            };
+
+            let msg = match res {
+                Ok(challenge) => AuthTaskResult::Challenge {
+                    client,
+                    meta,
+                    username,
+                    challenge,
+                },
+                Err(e) => AuthTaskResult::Err {
+                    code: e.code,
+                    message: e.message,
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn submit_totp(&mut self) {
+        if self.pending_auth_rx.is_some() {
+            return;
         }
         let Some(client) = self.client.clone() else {
             return;
         };
-        let username = self.username_input.trim().to_string();
-        let password = self.password_input.clone();
-        let invite = self.invite_input.trim().to_string();
-
-        let res = match self.auth_step {
-            AuthStep::Register => self.rt.block_on(client.register(
-                &username,
-                Some(&username),
-                &password,
-                if invite.is_empty() {
-                    None
-                } else {
-                    Some(invite.as_str())
-                },
-            )),
-            AuthStep::Login | AuthStep::Choose => {
-                self.rt.block_on(client.login(&username, &password))
-            }
-        };
-
-        match res {
-            Ok(challenge) => {
-                self.config.saved_username = username;
-                let _ = self.config.save();
-                if let Some(old) = self.totp_qr_image.take() {
-                    self.retired_images.push(old);
-                }
-                if let Some(uri) = challenge.totp_uri.as_deref() {
-                    self.totp_qr_image = build_qr_render_image(uri);
-                }
-                self.challenge = Some(challenge);
-                self.select_field_end(ActiveField::TotpCode);
-                self.password_input.clear();
-                self.input_selections
-                    .insert(ActiveField::Password, FieldSelection::caret(0));
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
-    }
-
-    fn submit_totp(&mut self) {
-        let Some(client) = self.client.as_mut() else {
+        let Some(ch) = self.challenge.clone() else {
             return;
         };
-        let Some(ch) = &self.challenge else {
-            return;
-        };
+        let code = self.totp_input.trim().to_string();
         self.error_banner = None;
-        let res = self
-            .rt
-            .block_on(client.verify_totp(&ch.challenge_token, &self.totp_input));
-        match res {
-            Ok(session) => {
-                client.set_access_token(Some(session.access_token.clone()));
-                self.config.refresh_token = Some(session.refresh_token.clone());
-                let _ = self.config.save();
-                self.ws_rx = client.spawn_websocket(self.rt.handle()).ok();
-                self.session = Some(session);
-                self.token_refreshed_at = Some(Instant::now());
-                self.challenge = None;
-                if let Some(old) = self.totp_qr_image.take() {
-                    self.retired_images.push(old);
-                }
-                self.totp_input.clear();
-                self.active_field = ActiveField::MessageDraft;
-                self.refresh_workspace();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+        let (tx, rx) = oneshot::channel();
+        self.pending_auth_rx = Some(rx);
+        self.rt.spawn(async move {
+            let msg = match client.verify_totp(&ch.challenge_token, &code).await {
+                Ok(session) => AuthTaskResult::Session { client, session },
+                Err(e) => AuthTaskResult::Err {
+                    code: e.code,
+                    message: e.message,
+                },
+            };
+            let _ = tx.send(msg);
+        });
     }
 
     pub(crate) fn refresh_workspace(&mut self) {
@@ -1515,29 +1975,266 @@ impl SeikaApp {
         }
     }
 
-    pub(crate) fn save_profile_display_name(&mut self) {
+    pub(crate) fn open_user_profile_modal(&mut self) {
+        self.plus_menu_open = false;
+        self.open_settings_dropdown = None;
+        self.editing_inline = None;
+        self.inline_info_open = false;
+        self.avatar_hovered = false;
+        self.pending_confirm = None;
+        if let Some(sess) = &self.session {
+            self.profile_name_draft = sess.user.display_name.clone();
+            self.profile_username_draft = sess.user.username.clone();
+        }
+        self.active_modal = Some(ActiveModal::Profile);
+    }
+
+    pub(crate) fn inline_field_validation_hint(
+        &self,
+        field: InlineEditField,
+    ) -> Option<&'static str> {
+        match field {
+            InlineEditField::ProfileName => {
+                let t = self.profile_name_draft.trim();
+                if t.is_empty() || t.chars().count() > 64 {
+                    Some("1–64")
+                } else {
+                    None
+                }
+            }
+            InlineEditField::ProfileUsername => {
+                let t = self.profile_username_draft.trim();
+                if t.len() < 3
+                    || t.len() > 32
+                    || !t
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+                {
+                    Some("3–32: a-z, 0-9, -, _, .")
+                } else {
+                    None
+                }
+            }
+            InlineEditField::BotName => {
+                let t = self.bot_edit_name.trim();
+                if t.is_empty() || t.chars().count() > 64 {
+                    Some("1–64")
+                } else {
+                    None
+                }
+            }
+            InlineEditField::BotUsername => {
+                let t = self.bot_edit_username.trim();
+                if t.len() < 2
+                    || t.len() > 32
+                    || !t
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    Some("2–32: a-z, 0-9, -, _")
+                } else {
+                    None
+                }
+            }
+            InlineEditField::BotWebhook => {
+                let t = self.bot_edit_webhook.trim();
+                if !t.is_empty() && !t.starts_with("https://") && !t.starts_with("http://") {
+                    Some("https://")
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) fn start_inline_edit(&mut self, field: InlineEditField) {
+        if self.editing_inline.is_some() {
+            self.cancel_inline_edit();
+        }
+        if let Some(sess) = &self.session {
+            self.profile_name_draft = sess.user.display_name.clone();
+            self.profile_username_draft = sess.user.username.clone();
+        }
+        if let Some(bot) = &self.profile_bot {
+            self.bot_edit_name = bot.name.clone();
+            self.bot_edit_username = bot.username.clone();
+            self.bot_edit_webhook = bot.outbound_webhook_url.clone().unwrap_or_default();
+        }
+        self.editing_inline = Some(field);
+        self.inline_info_open = false;
+        let af = match field {
+            InlineEditField::ProfileName => ActiveField::ProfileDisplayName,
+            InlineEditField::ProfileUsername => ActiveField::ProfileUsername,
+            InlineEditField::BotName => ActiveField::BotEditName,
+            InlineEditField::BotUsername => ActiveField::BotEditUsername,
+            InlineEditField::BotWebhook => ActiveField::BotEditWebhookUrl,
+        };
+        self.select_field_end(af);
+    }
+
+    pub(crate) fn cancel_inline_edit(&mut self) {
+        if let Some(sess) = &self.session {
+            self.profile_name_draft = sess.user.display_name.clone();
+            self.profile_username_draft = sess.user.username.clone();
+        }
+        if let Some(bot) = &self.profile_bot {
+            self.bot_edit_name = bot.name.clone();
+            self.bot_edit_username = bot.username.clone();
+            self.bot_edit_webhook = bot.outbound_webhook_url.clone().unwrap_or_default();
+        }
+        self.editing_inline = None;
+        self.inline_info_open = false;
+        self.active_field = ActiveField::None;
+    }
+
+    pub(crate) fn commit_inline_edit(&mut self) {
+        let Some(field) = self.editing_inline else {
+            return;
+        };
+        if self.inline_field_validation_hint(field).is_some() {
+            self.inline_info_open = true;
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
-        let trimmed = self.profile_name_draft.trim().to_string();
-        if trimmed.is_empty() {
-            return;
-        }
-        match self.rt.block_on(client.update_my_display_name(&trimmed)) {
-            Ok(updated) => {
-                if let Some(sess) = self.session.as_mut() {
-                    sess.user = updated;
+        match field {
+            InlineEditField::ProfileName => {
+                let name = self.profile_name_draft.trim().to_string();
+                match self.rt.block_on(client.update_me(Some(&name), None)) {
+                    Ok(updated) => {
+                        if let Some(sess) = self.session.as_mut() {
+                            sess.user = updated;
+                        }
+                        self.profile_name_draft = name;
+                        self.editing_inline = None;
+                        self.inline_info_open = false;
+                        self.active_field = ActiveField::None;
+                        self.error_banner = None;
+                        self.refresh_workspace();
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(
+                            self.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        );
+                    }
                 }
-                self.profile_name_draft = trimmed;
-                self.error_banner = None;
-                self.refresh_workspace();
             }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
+            InlineEditField::ProfileUsername => {
+                let username = self.profile_username_draft.trim().to_string();
+                match self.rt.block_on(client.update_me(None, Some(&username))) {
+                    Ok(updated) => {
+                        self.config.saved_username = updated.username.clone();
+                        let _ = self.config.save();
+                        self.profile_username_draft = updated.username.clone();
+                        if let Some(sess) = self.session.as_mut() {
+                            sess.user = updated;
+                        }
+                        self.editing_inline = None;
+                        self.inline_info_open = false;
+                        self.active_field = ActiveField::None;
+                        self.error_banner = None;
+                        self.refresh_workspace();
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(
+                            self.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        );
+                    }
+                }
             }
+            InlineEditField::BotName => {
+                let Some(bot) = self.profile_bot.clone() else {
+                    return;
+                };
+                let name = self.bot_edit_name.trim().to_string();
+                match self
+                    .rt
+                    .block_on(client.update_bot(bot.id, None, Some(&name), None))
+                {
+                    Ok(updated) => {
+                        self.bot_edit_name = updated.name.clone();
+                        self.profile_bot = Some(updated);
+                        self.editing_inline = None;
+                        self.inline_info_open = false;
+                        self.active_field = ActiveField::None;
+                        self.error_banner = None;
+                        self.refresh_workspace();
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(
+                            self.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        );
+                    }
+                }
+            }
+            InlineEditField::BotUsername => {
+                let Some(bot) = self.profile_bot.clone() else {
+                    return;
+                };
+                let username = self.bot_edit_username.trim().to_string();
+                match self
+                    .rt
+                    .block_on(client.update_bot(bot.id, Some(&username), None, None))
+                {
+                    Ok(updated) => {
+                        self.bot_edit_username = updated.username.clone();
+                        self.profile_bot = Some(updated);
+                        self.editing_inline = None;
+                        self.inline_info_open = false;
+                        self.active_field = ActiveField::None;
+                        self.error_banner = None;
+                        self.refresh_workspace();
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(
+                            self.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        );
+                    }
+                }
+            }
+            InlineEditField::BotWebhook => {
+                let Some(bot) = self.profile_bot.clone() else {
+                    return;
+                };
+                let webhook = self.bot_edit_webhook.trim().to_string();
+                match self
+                    .rt
+                    .block_on(client.update_bot(bot.id, None, None, Some(&webhook)))
+                {
+                    Ok(updated) => {
+                        self.bot_edit_webhook =
+                            updated.outbound_webhook_url.clone().unwrap_or_default();
+                        self.profile_bot = Some(updated);
+                        self.editing_inline = None;
+                        self.inline_info_open = false;
+                        self.active_field = ActiveField::None;
+                        self.error_banner = None;
+                        self.refresh_workspace();
+                    }
+                    Err(e) => {
+                        self.error_banner = Some(
+                            self.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn execute_pending_confirm(&mut self) {
+        let Some(action) = self.pending_confirm.take() else {
+            return;
+        };
+        match action {
+            ConfirmAction::SignOut => self.sign_out(),
+            ConfirmAction::DeleteBot => self.delete_profile_bot(),
+            ConfirmAction::RerollBotToken => self.reroll_profile_bot_token(),
         }
     }
 
@@ -1741,6 +2438,12 @@ impl SeikaApp {
     pub(crate) fn close_modal(&mut self) {
         self.active_modal = None;
         self.open_settings_dropdown = None;
+        self.color_picker_target = None;
+        self.dragging_color = None;
+        self.editing_inline = None;
+        self.inline_info_open = false;
+        self.avatar_hovered = false;
+        self.pending_confirm = None;
         self.show_owner_leave_prompt = false;
         self.last_bot_secret_notice = None;
         self.last_created_bot_webhook = None;
@@ -1821,6 +2524,10 @@ impl SeikaApp {
         };
         self.plus_menu_open = false;
         self.open_settings_dropdown = None;
+        self.editing_inline = None;
+        self.inline_info_open = false;
+        self.avatar_hovered = false;
+        self.pending_confirm = None;
         self.bot_profile_token_notice = None;
         self.error_banner = None;
 
@@ -1844,39 +2551,6 @@ impl SeikaApp {
         self.bot_edit_webhook = bot.outbound_webhook_url.clone().unwrap_or_default();
         self.profile_bot = Some(bot);
         self.active_modal = Some(ActiveModal::BotProfile);
-    }
-
-    pub(crate) fn save_bot_profile(&mut self) {
-        let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
-            return;
-        };
-        let name = self.bot_edit_name.trim().to_string();
-        let username = self.bot_edit_username.trim().to_string();
-        let webhook = self.bot_edit_webhook.trim().to_string();
-        if name.is_empty() || username.is_empty() {
-            return;
-        }
-        match self.rt.block_on(client.update_bot(
-            bot.id,
-            Some(&username),
-            Some(&name),
-            Some(&webhook),
-        )) {
-            Ok(updated) => {
-                self.bot_edit_name = updated.name.clone();
-                self.bot_edit_username = updated.username.clone();
-                self.bot_edit_webhook = updated.outbound_webhook_url.clone().unwrap_or_default();
-                self.profile_bot = Some(updated);
-                self.error_banner = None;
-                self.refresh_workspace();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
     }
 
     pub(crate) fn upload_profile_bot_avatar(&mut self) {
@@ -1920,6 +2594,14 @@ impl SeikaApp {
         match self.rt.block_on(client.reroll_bot_token(bot.id)) {
             Ok(val) => {
                 if let Some(tok) = val.get("api_token").and_then(|v| v.as_str()) {
+                    let prefix = val
+                        .get("token_prefix")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| tok.chars().take(9).collect());
+                    if let Some(pb) = self.profile_bot.as_mut() {
+                        pb.token_prefix = prefix;
+                    }
                     self.bot_profile_token_notice = Some(tok.to_string());
                 }
             }
@@ -2049,7 +2731,14 @@ impl SeikaApp {
         }
     }
 
+    pub(crate) fn is_connecting_call(&self) -> bool {
+        self.pending_call_rx.is_some()
+    }
+
     pub(crate) fn start_or_join_call(&mut self) {
+        if self.pending_call_rx.is_some() {
+            return;
+        }
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
@@ -2057,54 +2746,58 @@ impl SeikaApp {
         if self.live_session.is_some() {
             self.leave_active_call();
         }
-        match self.rt.block_on(client.start_or_join_call(chat_id)) {
-            Ok(call) => {
-                match self.rt.block_on(LiveCallSession::connect(
-                    &call.livekit_url,
-                    &call.livekit_token,
-                    &call.e2ee_key_b64,
-                    &call.room_name,
-                    self.audio.clone(),
-                    self.screen_preset,
-                )) {
-                    Ok(session) => {
-                        self.call_snapshot = session.snapshot();
-                        self.live_session = Some(session);
-                        self.active_call = Some(call);
-                        self.incoming_call = None;
-                        self.status_banner = Some(format!(
-                            "LiveKit call connected ({})",
-                            self.call_snapshot.status_text
-                        ));
-                    }
-                    Err(e) => {
-                        let _ = self.rt.block_on(client.leave_call(chat_id));
-                        self.error_banner = Some(
-                            self.i18n
-                                .t_fmt(58, &[("code", "SEIKA-DESK-4001"), ("message", &e)]),
-                        );
+        let audio = self.audio.clone();
+        let preset = self.screen_preset;
+        let (tx, rx) = oneshot::channel();
+        self.pending_call_rx = Some(rx);
+        self.rt.spawn(async move {
+            match client.start_or_join_call(chat_id).await {
+                Ok(call) => {
+                    match LiveCallSession::connect(
+                        &call.livekit_url,
+                        &call.livekit_token,
+                        &call.e2ee_key_b64,
+                        &call.room_name,
+                        audio,
+                        preset,
+                    )
+                    .await
+                    {
+                        Ok(session) => {
+                            let _ = tx.send(CallConnectResult::Connected { call, session });
+                        }
+                        Err(e) => {
+                            let _ = client.leave_call(chat_id).await;
+                            let _ = tx.send(CallConnectResult::Err {
+                                code: "SEIKA-DESK-4001",
+                                message: e,
+                            });
+                        }
                     }
                 }
+                Err(e) => {
+                    let _ = tx.send(CallConnectResult::Err {
+                        code: e.code,
+                        message: e.message,
+                    });
+                }
             }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+        });
     }
 
     pub(crate) fn leave_active_call(&mut self) {
+        self.pending_call_rx = None;
         if let Some(session) = self.live_session.take() {
-            self.rt.block_on(session.disconnect());
+            self.rt.spawn(session.disconnect());
         }
         for (_, tile) in self.video_tiles.drain() {
             self.retired_images.push(tile.image);
         }
         self.call_snapshot = CallSnapshot::default();
         if let (Some(client), Some(call)) = (self.client.clone(), self.active_call.take()) {
-            let _ = self.rt.block_on(client.leave_call(call.chat_id));
+            self.rt.spawn(async move {
+                let _ = client.leave_call(call.chat_id).await;
+            });
         }
     }
 
@@ -2147,6 +2840,7 @@ impl SeikaApp {
 
     pub(crate) fn sign_out(&mut self) {
         self.leave_active_call();
+        self.pending_auth_rx = None;
         if let (Some(client), Some(rtok)) = (self.client.clone(), self.config.refresh_token.clone())
         {
             let _ = self.rt.block_on(client.logout(&rtok));
@@ -2161,6 +2855,7 @@ impl SeikaApp {
         self.resizing_sidebar = false;
         self.profile_bot = None;
         self.profile_name_draft.clear();
+        self.profile_username_draft.clear();
         self.call_fullscreen = false;
         self.auth_step = AuthStep::Choose;
         self.active_field = ActiveField::None;
@@ -2414,6 +3109,7 @@ impl SeikaApp {
                             .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
+                                this.pending_auth_rx = None;
                                 this.challenge = None;
                                 this.totp_input.clear();
                                 this.error_banner = None;
@@ -2626,6 +3322,7 @@ impl SeikaApp {
                             .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.pending_auth_rx = None;
                                 this.auth_step = AuthStep::Choose;
                                 this.active_field = ActiveField::None;
                                 this.error_banner = None;
@@ -2832,7 +3529,13 @@ impl Render for SeikaApp {
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
-        let pal = Palette::resolve(self.config.theme, system_dark);
+        let pal = Palette::resolve(
+            self.config.theme,
+            system_dark,
+            self.config.accent_color.as_deref(),
+            self.config.bubble_out_color.as_deref(),
+            self.config.bubble_in_color.as_deref(),
+        );
 
         let body = if self.session.is_some() {
             self.render_workspace(pal, cx).into_any_element()
@@ -2930,6 +3633,49 @@ fn build_any_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     let mut bgra = rgba.into_raw();
     for px in bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
+    }
+    let frame_img = RgbaImage::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(frame_img)])))
+}
+
+fn build_sv_picker_image(hue: f32) -> Option<Arc<RenderImage>> {
+    let w = 256u32;
+    let h = 180u32;
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        let v = 1.0 - (y as f32) / ((h - 1) as f32);
+        let row = (y as usize) * (w as usize);
+        for x in 0..w {
+            let s = (x as f32) / ((w - 1) as f32);
+            let hex = hsv_to_rgb_u32(hue, s, v);
+            let idx = (row + x as usize) * 4;
+            bgra[idx] = (hex & 0xff) as u8;
+            bgra[idx + 1] = ((hex >> 8) & 0xff) as u8;
+            bgra[idx + 2] = ((hex >> 16) & 0xff) as u8;
+            bgra[idx + 3] = 255;
+        }
+    }
+    let frame_img = RgbaImage::from_raw(w, h, bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(frame_img)])))
+}
+
+fn build_hue_bar_image() -> Option<Arc<RenderImage>> {
+    let w = 256u32;
+    let h = 16u32;
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    for x in 0..w {
+        let hue = (x as f32) / ((w - 1) as f32) * 359.99;
+        let hex = hsv_to_rgb_u32(hue, 1.0, 1.0);
+        let b = (hex & 0xff) as u8;
+        let g = ((hex >> 8) & 0xff) as u8;
+        let r = ((hex >> 16) & 0xff) as u8;
+        for y in 0..h {
+            let idx = ((y as usize) * (w as usize) + x as usize) * 4;
+            bgra[idx] = b;
+            bgra[idx + 1] = g;
+            bgra[idx + 2] = r;
+            bgra[idx + 3] = 255;
+        }
     }
     let frame_img = RgbaImage::from_raw(w, h, bgra)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(frame_img)])))

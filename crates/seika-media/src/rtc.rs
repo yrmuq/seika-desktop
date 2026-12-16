@@ -101,6 +101,7 @@ mod live {
 
     const AUDIO_SAMPLE_RATE: u32 = 48_000;
     const AUDIO_CHANNELS: u32 = 2;
+    const MIC_CHANNELS: u32 = 1;
     const MAX_MIXER_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize) * (AUDIO_CHANNELS as usize) / 2;
 
     static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -621,7 +622,9 @@ mod live {
             noise_suppression: ns_on,
         };
 
-        let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 200);
+        // Use 48 kHz mono for mic capture to prevent livekit-rust stereo SDP munging
+        // from causing libwebrtc BUNDLE payload-type 111 collisions in multi-peer calls.
+        let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, MIC_CHANNELS, 200);
         let track = LocalAudioTrack::create_audio_track(
             "microphone",
             RtcAudioSource::Native(source.clone()),
@@ -662,7 +665,7 @@ mod live {
             let in_channels = supported.channels() as usize;
             let in_rate = supported.sample_rate();
             let config: cpal::StreamConfig = supported.into();
-            let chunk_samples = (AUDIO_SAMPLE_RATE / 100) as usize * (AUDIO_CHANNELS as usize);
+            let chunk_samples = (AUDIO_SAMPLE_RATE / 100) as usize * (MIC_CHANNELS as usize);
             let mut accum: Vec<i16> = Vec::with_capacity(chunk_samples * 2);
             let tx_cb = tx.clone();
 
@@ -698,17 +701,14 @@ mod live {
                         let src_idx =
                             (((i as f64) * ratio) as usize).min(frames_in.saturating_sub(1));
                         let base = src_idx * in_channels;
-                        let left = data.get(base).copied().unwrap_or(0.0) * scale;
-                        let right = if in_channels >= 2 {
-                            data.get(base + 1)
-                                .copied()
-                                .unwrap_or(left / scale.max(1e-6))
-                                * scale
+                        let mono = if in_channels >= 2 {
+                            let l = data.get(base).copied().unwrap_or(0.0);
+                            let r = data.get(base + 1).copied().unwrap_or(l);
+                            (l + r) * 0.5 * scale
                         } else {
-                            left
+                            data.get(base).copied().unwrap_or(0.0) * scale
                         };
-                        accum.push((left.clamp(-1.0, 1.0) * 32767.0) as i16);
-                        accum.push((right.clamp(-1.0, 1.0) * 32767.0) as i16);
+                        accum.push((mono.clamp(-1.0, 1.0) * 32767.0) as i16);
                         if accum.len() >= chunk_samples {
                             let packet: Vec<i16> = accum.drain(..chunk_samples).collect();
                             let _ = tx_cb.try_send(packet);
@@ -741,7 +741,7 @@ mod live {
                 let frame = AudioFrame {
                     data: Cow::Owned(pcm),
                     sample_rate: AUDIO_SAMPLE_RATE,
-                    num_channels: AUDIO_CHANNELS,
+                    num_channels: MIC_CHANNELS,
                     samples_per_channel,
                 };
                 let _ = source.capture_frame(&frame).await;

@@ -159,6 +159,8 @@ pub struct BotInfo {
     pub description: String,
     #[serde(default)]
     pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub token_prefix: String,
     pub webhook_path: String,
     pub outbound_webhook_url: Option<String>,
     pub api_token: Option<String>,
