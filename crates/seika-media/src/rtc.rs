@@ -116,7 +116,7 @@ mod live {
     use std::collections::{HashMap, VecDeque};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use ashpd::desktop::PersistMode;
@@ -145,6 +145,7 @@ mod live {
         AudioFrame, AudioSourceOptions, I420Buffer, RtcAudioSource, RtcVideoSource, VideoBuffer,
         VideoFrame, VideoResolution, VideoRotation,
     };
+    use livekit::webrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame};
     use livekit::webrtc::video_source::native::NativeVideoSource;
     use livekit::webrtc::video_stream::native::NativeVideoStream;
     use tokio::sync::oneshot;
@@ -159,11 +160,15 @@ mod live {
         AudioAppInfo, CallParticipantInfo, CallSnapshot, CaptureSourceInfo, ScreenAudioTarget,
         ScreenShareMode, ScreenShareRequest, SharedVideoFrames, VideoTileFrame,
     };
-    use crate::pipewire::{self, PwAudioStream, PwVideoStream};
+    use crate::audio_dsp::{StudioVoiceLeveler, mic_trim_gain, playback_gain, soft_limit};
+    #[cfg(target_os = "linux")]
+    use crate::gst_hw_enc::{HwCodec, HwEncoderCandidate, HwEncoderSession};
+    use crate::pipewire::{self, PwAudioStream, PwMicStream, PwPlayoutStream, PwVideoStream};
     use crate::{AudioSettings, DisplayBackend, ScreenQualityPreset, detect_display_backend};
 
     const AUDIO_SAMPLE_RATE: u32 = 48_000;
     const AUDIO_CHANNELS: u32 = 2;
+    const STUDIO_OPUS_BITRATE_BPS: u64 = 510_000;
     const JITTER_PREFILL_FRAMES: usize = 1_440; // 30 ms stereo prefill at 48 kHz
     const MAX_TRACK_FRAMES: usize = 4_800; // 100 ms max cap (keeps latency < 40 ms)
 
@@ -190,37 +195,76 @@ mod live {
     type SharedAudioMixer = Arc<Mutex<HashMap<String, AudioTrackBuffer>>>;
     type RemoteTaskMap = Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>;
 
-    /// Transparent studio soft-knee limiter: 100% linear up to 0.85, smoothly saturates up to 1.0
-    /// so vocal peaks and multi-speaker sums never suffer harsh digital clipping.
-    #[inline]
-    fn soft_limit(x: f32) -> f32 {
-        const KNEE: f32 = 0.85;
-        let ax = x.abs();
-        if ax <= KNEE {
-            x
-        } else {
-            let excess = (ax - KNEE) / (1.0 - KNEE);
-            let shaped = KNEE + (1.0 - KNEE) * excess.tanh();
-            shaped.copysign(x)
+    fn pop_mixed_frame(tracks: &mut HashMap<String, AudioTrackBuffer>, vol_gain: f32) -> [f32; 2] {
+        let mut sum_l = 0.0f32;
+        let mut sum_r = 0.0f32;
+        for tb in tracks.values_mut() {
+            if !tb.primed {
+                continue;
+            }
+            if let Some([l, r]) = tb.frames.pop_front() {
+                let fl = f32::from(l) / 32768.0;
+                let fr = f32::from(r) / 32768.0;
+                tb.last_frame = [fl, fr];
+                tb.underrun_frames = 0;
+                sum_l += fl;
+                sum_r += fr;
+            } else {
+                // Smooth exponential decay on brief jitter underruns (zero clicks/pops)
+                tb.last_frame[0] *= 0.94;
+                tb.last_frame[1] *= 0.94;
+                tb.underrun_frames = tb.underrun_frames.saturating_add(1);
+                if tb.underrun_frames > 480 {
+                    tb.primed = false;
+                    tb.last_frame = [0.0, 0.0];
+                }
+                sum_l += tb.last_frame[0];
+                sum_r += tb.last_frame[1];
+            }
+        }
+        [soft_limit(sum_l * vol_gain), soft_limit(sum_r * vol_gain)]
+    }
+
+    struct PlayoutHandle {
+        pw: Option<PwPlayoutStream>,
+        cpal_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl PlayoutHandle {
+        async fn shutdown(mut self) {
+            drop(self.pw.take());
+            if let Some(th) = self.cpal_thread.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = th.join();
+                })
+                .await;
+            }
         }
     }
 
     struct StopHandle {
         stop: Arc<AtomicBool>,
+        wake_slot: Option<FrameSlot>,
         track_sid: Option<TrackSid>,
         task: Option<JoinHandle<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
+        aux_thread: Option<std::thread::JoinHandle<()>>,
         pw_video: Option<PwVideoStream>,
         pw_audio: Option<PwAudioStream>,
+        pw_mic: Option<PwMicStream>,
         portal_close: Option<oneshot::Sender<()>>,
     }
 
     impl StopHandle {
         async fn shutdown(mut self, room: &Room) {
             self.stop.store(true, Ordering::Relaxed);
+            if let Some(slot) = self.wake_slot.take() {
+                slot.1.notify_all();
+            }
             // Stop PipeWire loops first so callbacks cannot fire into aborted tasks.
             drop(self.pw_video.take());
             drop(self.pw_audio.take());
+            drop(self.pw_mic.take());
             if let Some(close_tx) = self.portal_close.take() {
                 let _ = close_tx.send(());
             }
@@ -229,6 +273,12 @@ mod live {
                 let _ = task.await;
             }
             if let Some(th) = self.thread.take() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = th.join();
+                })
+                .await;
+            }
+            if let Some(th) = self.aux_thread.take() {
                 let _ = tokio::task::spawn_blocking(move || {
                     let _ = th.join();
                 })
@@ -307,6 +357,7 @@ mod live {
         audio_stop: Arc<AtomicBool>,
         mic_enabled: Arc<AtomicBool>,
         mic_gain_x100: Arc<AtomicU32>,
+        call_volume_x100: Arc<AtomicU32>,
         ns_level: Arc<AtomicU8>,
         audio_settings: AudioSettings,
         mic_handle: Option<StopHandle>,
@@ -316,7 +367,7 @@ mod live {
         active_screen_preset: Arc<Mutex<ScreenQualityPreset>>,
         frames: SharedVideoFrames,
         snapshot: Arc<Mutex<CallSnapshot>>,
-        playout_thread: Option<std::thread::JoinHandle<()>>,
+        playout: Option<PlayoutHandle>,
     }
 
     impl LiveCallSession {
@@ -377,10 +428,17 @@ mod live {
             }));
 
             let audio_stop = Arc::new(AtomicBool::new(false));
+            let call_volume_x100 = Arc::new(AtomicU32::new(u32::from(
+                audio_settings.call_volume_percent.min(250),
+            )));
             let mixer_tracks: SharedAudioMixer = Arc::new(Mutex::new(HashMap::new()));
             let remote_audio_tasks: RemoteTaskMap = Arc::new(Mutex::new(HashMap::new()));
 
-            let playout_thread = start_audio_playout(mixer_tracks.clone(), audio_stop.clone());
+            let playout = start_audio_playout(
+                mixer_tracks.clone(),
+                call_volume_x100.clone(),
+                audio_stop.clone(),
+            );
 
             let ev_frames = frames.clone();
             let ev_snapshot = snapshot.clone();
@@ -684,6 +742,7 @@ mod live {
                 audio_stop,
                 mic_enabled,
                 mic_gain_x100,
+                call_volume_x100,
                 ns_level,
                 audio_settings,
                 mic_handle,
@@ -693,7 +752,7 @@ mod live {
                 active_screen_preset: Arc::new(Mutex::new(initial_preset)),
                 frames,
                 snapshot,
-                playout_thread: Some(playout_thread),
+                playout: Some(playout),
             })
         }
 
@@ -734,6 +793,13 @@ mod live {
                 .store(u32::from(clamped), Ordering::Relaxed);
         }
 
+        pub fn set_call_volume(&mut self, percent: u16) {
+            let clamped = percent.min(250);
+            self.audio_settings.call_volume_percent = clamped;
+            self.call_volume_x100
+                .store(u32::from(clamped), Ordering::Relaxed);
+        }
+
         pub fn set_noise_suppression_level(&mut self, level: u8) {
             let clamped = level.min(4);
             self.audio_settings.noise_suppression_level = clamped;
@@ -748,25 +814,6 @@ mod live {
             if let Ok(mut s) = self.snapshot.lock() {
                 s.active_preset = preset;
             }
-        }
-
-        pub async fn set_audio_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
-            self.audio_settings.bitrate_kbps = bitrate_kbps;
-            if let Some(h) = self.mic_handle.take() {
-                h.shutdown(&self.room).await;
-                // Give WebRTC SDP state machine a brief settle window before publishing the new track.
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-            let handle = start_mic_publisher(
-                self.room.clone(),
-                self.audio_settings.clone(),
-                self.mic_enabled.clone(),
-                self.mic_gain_x100.clone(),
-                self.ns_level.clone(),
-            )
-            .await?;
-            self.mic_handle = Some(handle);
-            Ok(())
         }
 
         pub async fn set_cam_enabled(&mut self, enabled: bool) -> Result<(), String> {
@@ -877,28 +924,60 @@ mod live {
             self.audio_stop.store(true, Ordering::Relaxed);
             self.room_events_task.abort();
             let _ = self.room.close().await;
-            if let Some(th) = self.playout_thread.take() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = th.join();
-                })
-                .await;
+            if let Some(playout) = self.playout.take() {
+                playout.shutdown().await;
             }
         }
     }
 
     fn start_audio_playout(
         mixer: SharedAudioMixer,
+        call_volume_x100: Arc<AtomicU32>,
         stop: Arc<AtomicBool>,
-    ) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
+    ) -> PlayoutHandle {
+        if pipewire::is_available() {
+            let pw_mixer = mixer.clone();
+            let pw_vol = call_volume_x100.clone();
+            match PwPlayoutStream::start(move |out: &mut [f32], max_frames: u32| -> u32 {
+                let frames = max_frames as usize;
+                let Ok(mut tracks) = pw_mixer.lock() else {
+                    out[..(frames * 2).min(out.len())].fill(0.0);
+                    return max_frames;
+                };
+                let vol = playback_gain(pw_vol.load(Ordering::Relaxed) as u16);
+                for i in 0..frames {
+                    let [l, r] = pop_mixed_frame(&mut tracks, vol);
+                    let base = i * 2;
+                    if base + 1 < out.len() {
+                        out[base] = l;
+                        out[base + 1] = r;
+                    }
+                }
+                max_frames
+            }) {
+                Ok(pw_stream) => {
+                    tracing::info!("audio playout backend: native PipeWire (48 kHz stereo)");
+                    return PlayoutHandle {
+                        pw: Some(pw_stream),
+                        cpal_thread: None,
+                    };
+                }
+                Err(err) => {
+                    tracing::info!(
+                        error = %err,
+                        "native PipeWire playout unavailable; falling back to cpal"
+                    );
+                }
+            }
+        }
+
+        let th = std::thread::spawn(move || {
             let host = cpal::default_host();
             let Some(device) = host.default_output_device() else {
                 tracing::warn!("no default audio output device found");
                 return;
             };
 
-            // Prefer native 48 kHz stereo (PipeWire's native graph rate — zero resampling).
-            // Fall back to the device's default config with linear resampling if needed.
             let native_cfg = cpal::StreamConfig {
                 channels: AUDIO_CHANNELS as u16,
                 sample_rate: AUDIO_SAMPLE_RATE,
@@ -910,39 +989,10 @@ mod live {
                 let out_rate = cfg.sample_rate;
                 let ratio = f64::from(AUDIO_SAMPLE_RATE) / f64::from(out_rate.max(1));
                 let mixer_cb = mixer.clone();
+                let vol_cb = call_volume_x100.clone();
                 let mut phase: f64 = 0.0;
                 let mut cur_frame: [f32; 2] = [0.0, 0.0];
                 let mut next_frame: [f32; 2] = [0.0, 0.0];
-
-                let pop_mixed_frame = |tracks: &mut HashMap<String, AudioTrackBuffer>| -> [f32; 2] {
-                    let mut sum_l = 0.0f32;
-                    let mut sum_r = 0.0f32;
-                    for tb in tracks.values_mut() {
-                        if !tb.primed {
-                            continue;
-                        }
-                        if let Some([l, r]) = tb.frames.pop_front() {
-                            let fl = f32::from(l) / 32768.0;
-                            let fr = f32::from(r) / 32768.0;
-                            tb.last_frame = [fl, fr];
-                            tb.underrun_frames = 0;
-                            sum_l += fl;
-                            sum_r += fr;
-                        } else {
-                            // Smooth exponential decay on brief jitter underruns (zero clicks/pops)
-                            tb.last_frame[0] *= 0.94;
-                            tb.last_frame[1] *= 0.94;
-                            tb.underrun_frames = tb.underrun_frames.saturating_add(1);
-                            if tb.underrun_frames > 480 {
-                                tb.primed = false;
-                                tb.last_frame = [0.0, 0.0];
-                            }
-                            sum_l += tb.last_frame[0];
-                            sum_r += tb.last_frame[1];
-                        }
-                    }
-                    [soft_limit(sum_l), soft_limit(sum_r)]
-                };
 
                 device.build_output_stream(
                     cfg,
@@ -951,10 +1001,11 @@ mod live {
                             data.fill(0.0);
                             return;
                         };
+                        let vol = playback_gain(vol_cb.load(Ordering::Relaxed) as u16);
                         let frames_out = data.len() / out_channels;
                         if out_rate == AUDIO_SAMPLE_RATE {
                             for i in 0..frames_out {
-                                let [l, r] = pop_mixed_frame(&mut tracks);
+                                let [l, r] = pop_mixed_frame(&mut tracks, vol);
                                 let base = i * out_channels;
                                 if out_channels == 1 {
                                     data[base] = (l + r) * 0.5;
@@ -969,7 +1020,7 @@ mod live {
                                 while phase >= 1.0 {
                                     phase -= 1.0;
                                     cur_frame = next_frame;
-                                    next_frame = pop_mixed_frame(&mut tracks);
+                                    next_frame = pop_mixed_frame(&mut tracks, vol);
                                 }
                                 let t = phase as f32;
                                 let l = cur_frame[0] + (next_frame[0] - cur_frame[0]) * t;
@@ -1005,11 +1056,163 @@ mod live {
             if stream.play().is_err() {
                 return;
             }
+            tracing::info!("audio playout backend: cpal");
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
             }
             drop(stream);
-        })
+        });
+
+        PlayoutHandle {
+            pw: None,
+            cpal_thread: Some(th),
+        }
+    }
+
+    struct MicDspProcessor {
+        leveler: StudioVoiceLeveler,
+        chunk_samples: usize,
+        accum: Vec<i16>,
+        phase: f64,
+        prev_lr: [f32; 2],
+        rms_l: f32,
+        rms_r: f32,
+        gate_env: f32,
+    }
+
+    impl MicDspProcessor {
+        fn new() -> Self {
+            let chunk_samples = (AUDIO_SAMPLE_RATE / 100) as usize * (AUDIO_CHANNELS as usize);
+            Self {
+                leveler: StudioVoiceLeveler::new(AUDIO_SAMPLE_RATE),
+                chunk_samples,
+                accum: Vec::with_capacity(chunk_samples * 2),
+                phase: 0.0,
+                prev_lr: [0.0, 0.0],
+                rms_l: 0.0,
+                rms_r: 0.0,
+                gate_env: 1.0,
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn process_interleaved(
+            &mut self,
+            data: &[f32],
+            in_channels: usize,
+            in_rate: u32,
+            muted: bool,
+            mic_vol_pct: u8,
+            ns: u8,
+            tx_cb: &tokio::sync::mpsc::Sender<Vec<i16>>,
+        ) {
+            let in_channels = in_channels.max(1);
+            let in_rate = in_rate.max(1);
+            let frames_in = data.len() / in_channels;
+            if frames_in == 0 {
+                return;
+            }
+
+            // First pass: extract stereo frames (with mono XLR ch1/ch2 rescue) & DC-block,
+            // measuring true pre-gain RMS and peak for the studio auto-leveler.
+            let mut sum_sq = 0.0f32;
+            let mut peak = 0.0f32;
+            let mut extracted: Vec<[f32; 2]> = Vec::with_capacity(frames_in);
+
+            for i in 0..frames_in {
+                let base = i * in_channels;
+                let raw_lr = if in_channels == 1 {
+                    let s = data.get(base).copied().unwrap_or(0.0);
+                    [s, s]
+                } else {
+                    let l = data.get(base).copied().unwrap_or(0.0);
+                    let r = data.get(base + 1).copied().unwrap_or(0.0);
+                    self.rms_l = self.rms_l * 0.995 + l.abs() * 0.005;
+                    self.rms_r = self.rms_r * 0.995 + r.abs() * 0.005;
+                    if self.rms_r < self.rms_l * 0.15 {
+                        [l, l]
+                    } else if self.rms_l < self.rms_r * 0.15 {
+                        [r, r]
+                    } else {
+                        [l, r]
+                    }
+                };
+                let lr = self.leveler.dc_block(raw_lr[0], raw_lr[1]);
+                let energy = 0.5 * (lr[0] * lr[0] + lr[1] * lr[1]);
+                sum_sq += energy;
+                peak = peak.max(lr[0].abs()).max(lr[1].abs());
+                extracted.push(lr);
+            }
+
+            let block_rms = (sum_sq / (frames_in as f32)).sqrt();
+            let auto_gain = if muted {
+                self.leveler.current_gain()
+            } else {
+                self.leveler.update_block(block_rms, peak, frames_in)
+            };
+            let trim = mic_trim_gain(mic_vol_pct);
+            let target_gain = if muted { 0.0 } else { auto_gain * trim };
+
+            let gate_target = if muted {
+                0.0f32
+            } else if ns == 0 {
+                1.0f32
+            } else {
+                let threshold = match ns {
+                    1 => 0.003f32,
+                    2 => 0.007,
+                    3 => 0.014,
+                    _ => 0.024,
+                };
+                if block_rms < threshold { 0.12 } else { 1.0 }
+            };
+
+            let push_one =
+                |accum: &mut Vec<i16>, gate_env: &mut f32, chunk_samples: usize, lr: [f32; 2]| {
+                    let coeff = if gate_target > *gate_env {
+                        0.015
+                    } else {
+                        0.001
+                    };
+                    *gate_env += (gate_target - *gate_env) * coeff;
+                    let scale = target_gain * *gate_env;
+                    let l = soft_limit(lr[0] * scale);
+                    let r = soft_limit(lr[1] * scale);
+                    accum.push((l * 32767.0) as i16);
+                    accum.push((r * 32767.0) as i16);
+                    if accum.len() >= chunk_samples {
+                        let packet: Vec<i16> = accum.drain(..chunk_samples).collect();
+                        let _ = tx_cb.try_send(packet);
+                    }
+                };
+
+            if in_rate == AUDIO_SAMPLE_RATE {
+                for &lr in &extracted {
+                    push_one(&mut self.accum, &mut self.gate_env, self.chunk_samples, lr);
+                }
+            } else {
+                let ratio = f64::from(in_rate) / f64::from(AUDIO_SAMPLE_RATE);
+                let max_pos = frames_in as f64;
+                while self.phase < max_pos {
+                    let idx = self.phase.floor() as isize;
+                    let frac = (self.phase - (idx as f64)) as f32;
+                    let s0 = if idx <= 0 {
+                        self.prev_lr
+                    } else {
+                        extracted[(idx - 1) as usize]
+                    };
+                    let s1 = extracted[(idx.max(0) as usize).min(frames_in - 1)];
+                    let lr = [
+                        s0[0] + (s1[0] - s0[0]) * frac,
+                        s0[1] + (s1[1] - s0[1]) * frac,
+                    ];
+                    push_one(&mut self.accum, &mut self.gate_env, self.chunk_samples, lr);
+                    self.phase += ratio;
+                }
+                self.prev_lr = extracted[frames_in - 1];
+                self.phase -= max_pos;
+            }
+        }
     }
 
     async fn start_mic_publisher(
@@ -1020,17 +1223,15 @@ mod live {
         ns_level: Arc<AtomicU8>,
     ) -> Result<StopHandle, String> {
         let ns_on = settings.noise_suppression || settings.noise_suppression_level > 0;
-        // Disable blind echo_cancellation & AGC (playout runs via cpal without WebRTC APM reverse
-        // stream, so enabling AEC without reference muffles and attenuates voice).
-        // When noise suppression is 0%, all WebRTC APM voice processing is bypassed for pure 48 kHz studio audio.
+        // Disable blind WebRTC AEC/AGC (playout runs natively outside WebRTC APM).
+        // StudioVoiceLeveler handles transparent broadcast leveling; NS runs only if enabled.
         let src_opts = AudioSourceOptions {
             echo_cancellation: false,
             auto_gain_control: false,
             noise_suppression: ns_on,
         };
 
-        // 48 kHz STEREO + queue_size_ms = 0 (fast path: direct 10ms frames into Opus with zero
-        // timer-drift silence insertions and full 48 kHz stereo bandwidth up to 510 kbps).
+        // 48 kHz STEREO + queue_size_ms = 0, locked to maximum studio Opus 510 kbps.
         let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 0);
         let track = LocalAudioTrack::create_audio_track(
             "microphone",
@@ -1040,7 +1241,7 @@ mod live {
         let publish_opts = TrackPublishOptions {
             source: TrackSource::Microphone,
             audio_encoding: Some(AudioEncoding {
-                max_bitrate: u64::from(settings.bitrate_kbps) * 1000,
+                max_bitrate: STUDIO_OPUS_BITRATE_BPS,
             }),
             dtx: false,
             red: false,
@@ -1055,177 +1256,129 @@ mod live {
 
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
-        let thread_stop = stop.clone();
-        let thread_mic_on = mic_enabled.clone();
-        let thread_gain = mic_gain_x100.clone();
-        let thread_ns = ns_level.clone();
 
-        let thread = std::thread::spawn(move || {
-            let host = cpal::default_host();
-            let Some(device) = host.default_input_device() else {
-                return;
-            };
+        let mut pw_mic_handle: Option<PwMicStream> = None;
+        let mut cpal_thread: Option<std::thread::JoinHandle<()>> = None;
 
-            let chunk_samples = (AUDIO_SAMPLE_RATE / 100) as usize * (AUDIO_CHANNELS as usize);
+        if pipewire::is_available() {
+            let pw_mic_on = mic_enabled.clone();
+            let pw_gain = mic_gain_x100.clone();
+            let pw_ns = ns_level.clone();
+            let pw_tx = tx.clone();
+            let mut dsp = MicDspProcessor::new();
 
-            // Prefer native 48 kHz mono (PipeWire routes the active mic channel at unity gain and
-            // resamples with SPA high-quality resampler), then 48 kHz stereo, then default config.
-            let candidates: Vec<cpal::StreamConfig> = {
-                let mut v = vec![
-                    cpal::StreamConfig {
-                        channels: 1,
-                        sample_rate: AUDIO_SAMPLE_RATE,
-                        buffer_size: cpal::BufferSize::Default,
-                    },
-                    cpal::StreamConfig {
-                        channels: 2,
-                        sample_rate: AUDIO_SAMPLE_RATE,
-                        buffer_size: cpal::BufferSize::Default,
-                    },
-                ];
-                if let Ok(def) = device.default_input_config() {
-                    v.push(def.into());
+            match PwMicStream::start(move |samples: &[f32], _frames: u32, channels: u32| {
+                let muted = !pw_mic_on.load(Ordering::Relaxed);
+                let vol = pw_gain.load(Ordering::Relaxed) as u8;
+                let ns = pw_ns.load(Ordering::Relaxed);
+                dsp.process_interleaved(
+                    samples,
+                    channels as usize,
+                    AUDIO_SAMPLE_RATE,
+                    muted,
+                    vol,
+                    ns,
+                    &pw_tx,
+                );
+            }) {
+                Ok(stream) => {
+                    tracing::info!(
+                        "microphone backend: native PipeWire (48 kHz stereo, 510 kbps Opus, studio auto-leveler)"
+                    );
+                    pw_mic_handle = Some(stream);
                 }
-                v
-            };
-
-            let mut opened_stream = None;
-            for cfg in candidates {
-                let in_channels = usize::from(cfg.channels).max(1);
-                let in_rate = cfg.sample_rate.max(1);
-                let ratio = f64::from(in_rate) / f64::from(AUDIO_SAMPLE_RATE);
-
-                let stop_on_muted = thread_mic_on.clone();
-                let gain_ref = thread_gain.clone();
-                let ns_ref = thread_ns.clone();
-                let tx_cb = tx.clone();
-
-                let mut accum: Vec<i16> = Vec::with_capacity(chunk_samples * 2);
-                let mut phase: f64 = 0.0;
-                let mut prev_lr: [f32; 2] = [0.0, 0.0];
-                let mut rms_l: f32 = 0.0;
-                let mut rms_r: f32 = 0.0;
-                let mut gate_env: f32 = 1.0;
-
-                if let Ok(stream) = device.build_input_stream(
-                    cfg,
-                    move |data: &[f32], _| {
-                        let muted = !stop_on_muted.load(Ordering::Relaxed);
-                        let p = gain_ref.load(Ordering::Relaxed) as f32;
-                        // Studio gain curve: 0% -> 0.0, 100% -> 1.5x (+3.5 dB), 200% -> 4.0x (+12 dB)
-                        let gain = if p <= 100.0 {
-                            1.5 * (p / 100.0)
-                        } else {
-                            1.5 + 2.5 * ((p - 100.0) / 100.0)
-                        };
-                        let ns = ns_ref.load(Ordering::Relaxed);
-                        let frames_in = data.len() / in_channels;
-                        if frames_in == 0 {
-                            return;
-                        }
-
-                        // Compute block RMS only when software noise gate is explicitly enabled (ns > 0)
-                        let gate_target = if muted {
-                            0.0f32
-                        } else if ns == 0 {
-                            1.0f32
-                        } else {
-                            let threshold = match ns {
-                                1 => 0.003f32,
-                                2 => 0.007,
-                                3 => 0.014,
-                                _ => 0.024,
-                            };
-                            let sum_sq: f32 = data.iter().map(|s| s * s).sum();
-                            let rms = (sum_sq / (data.len() as f32)).sqrt();
-                            if rms < threshold { 0.12 } else { 1.0 }
-                        };
-
-                        let extract_lr =
-                            |frame_idx: usize, rms_l: &mut f32, rms_r: &mut f32| -> [f32; 2] {
-                                let base = frame_idx * in_channels;
-                                if in_channels == 1 {
-                                    let s = data.get(base).copied().unwrap_or(0.0);
-                                    [s, s]
-                                } else {
-                                    let l = data.get(base).copied().unwrap_or(0.0);
-                                    let r = data.get(base + 1).copied().unwrap_or(0.0);
-                                    *rms_l = *rms_l * 0.995 + l.abs() * 0.005;
-                                    *rms_r = *rms_r * 0.995 + r.abs() * 0.005;
-                                    // Avoid -6 dB halving on mono XLR/USB mics plugged into channel 1 or 2
-                                    if *rms_r < *rms_l * 0.15 {
-                                        [l, l]
-                                    } else if *rms_l < *rms_r * 0.15 {
-                                        [r, r]
-                                    } else {
-                                        [l, r]
-                                    }
-                                }
-                            };
-
-                        let mut push_stereo = |l_raw: f32, r_raw: f32| {
-                            // Smooth envelope follower (fast attack ~5ms, gentle release ~80ms)
-                            let coeff = if gate_target > gate_env { 0.015 } else { 0.001 };
-                            gate_env += (gate_target - gate_env) * coeff;
-                            let scale = if muted { 0.0 } else { gain * gate_env };
-                            let l = soft_limit(l_raw * scale);
-                            let r = soft_limit(r_raw * scale);
-                            accum.push((l * 32767.0) as i16);
-                            accum.push((r * 32767.0) as i16);
-                            if accum.len() >= chunk_samples {
-                                let packet: Vec<i16> = accum.drain(..chunk_samples).collect();
-                                let _ = tx_cb.try_send(packet);
-                            }
-                        };
-
-                        if in_rate == AUDIO_SAMPLE_RATE {
-                            for i in 0..frames_in {
-                                let [l, r] = extract_lr(i, &mut rms_l, &mut rms_r);
-                                push_stereo(l, r);
-                            }
-                        } else {
-                            // Continuous-phase linear-interpolating resampler (zero aliasing/clicks)
-                            let max_pos = frames_in as f64;
-                            while phase < max_pos {
-                                let idx = phase.floor() as isize;
-                                let frac = (phase - (idx as f64)) as f32;
-                                let s0 = if idx <= 0 {
-                                    prev_lr
-                                } else {
-                                    extract_lr((idx - 1) as usize, &mut rms_l, &mut rms_r)
-                                };
-                                let s1 = extract_lr(
-                                    (idx.max(0) as usize).min(frames_in - 1),
-                                    &mut rms_l,
-                                    &mut rms_r,
-                                );
-                                let l = s0[0] + (s1[0] - s0[0]) * frac;
-                                let r = s0[1] + (s1[1] - s0[1]) * frac;
-                                push_stereo(l, r);
-                                phase += ratio;
-                            }
-                            prev_lr = extract_lr(frames_in - 1, &mut rms_l, &mut rms_r);
-                            phase -= max_pos;
-                        }
-                    },
-                    |err| tracing::warn!(error = %err, "mic input stream error"),
-                    None,
-                ) && stream.play().is_ok()
-                {
-                    opened_stream = Some(stream);
-                    break;
+                Err(err) => {
+                    tracing::info!(
+                        error = %err,
+                        "native PipeWire microphone unavailable; falling back to cpal"
+                    );
                 }
             }
+        }
 
-            let Some(stream) = opened_stream else {
-                tracing::warn!("failed to open any microphone input stream");
-                return;
-            };
-            while !thread_stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            drop(stream);
-        });
+        if pw_mic_handle.is_none() {
+            let thread_stop = stop.clone();
+            let thread_mic_on = mic_enabled.clone();
+            let thread_gain = mic_gain_x100.clone();
+            let thread_ns = ns_level.clone();
+            let thread_tx = tx.clone();
+
+            cpal_thread = Some(std::thread::spawn(move || {
+                let host = cpal::default_host();
+                let Some(device) = host.default_input_device() else {
+                    return;
+                };
+
+                let candidates: Vec<cpal::StreamConfig> = {
+                    let mut v = vec![
+                        cpal::StreamConfig {
+                            channels: 1,
+                            sample_rate: AUDIO_SAMPLE_RATE,
+                            buffer_size: cpal::BufferSize::Default,
+                        },
+                        cpal::StreamConfig {
+                            channels: 2,
+                            sample_rate: AUDIO_SAMPLE_RATE,
+                            buffer_size: cpal::BufferSize::Default,
+                        },
+                    ];
+                    if let Ok(def) = device.default_input_config() {
+                        v.push(def.into());
+                    }
+                    v
+                };
+
+                let mut opened_stream = None;
+                for cfg in candidates {
+                    let in_channels = usize::from(cfg.channels).max(1);
+                    let in_rate = cfg.sample_rate.max(1);
+
+                    let stop_on_muted = thread_mic_on.clone();
+                    let gain_ref = thread_gain.clone();
+                    let ns_ref = thread_ns.clone();
+                    let tx_cb = thread_tx.clone();
+                    let mut dsp = MicDspProcessor::new();
+
+                    if let Ok(stream) = device.build_input_stream(
+                        cfg,
+                        move |data: &[f32], _| {
+                            let muted = !stop_on_muted.load(Ordering::Relaxed);
+                            let vol = gain_ref.load(Ordering::Relaxed) as u8;
+                            let ns = ns_ref.load(Ordering::Relaxed);
+                            dsp.process_interleaved(
+                                data,
+                                in_channels,
+                                in_rate,
+                                muted,
+                                vol,
+                                ns,
+                                &tx_cb,
+                            );
+                        },
+                        |err| tracing::warn!(error = %err, "mic input stream error"),
+                        None,
+                    ) && stream.play().is_ok()
+                    {
+                        tracing::info!(
+                            channels = in_channels,
+                            rate = in_rate,
+                            "microphone backend: cpal (510 kbps Opus, studio auto-leveler)"
+                        );
+                        opened_stream = Some(stream);
+                        break;
+                    }
+                }
+
+                let Some(stream) = opened_stream else {
+                    tracing::warn!("failed to open any microphone input stream");
+                    return;
+                };
+                while !thread_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                drop(stream);
+            }));
+        }
 
         let task_stop = stop.clone();
         let task = tokio::spawn(async move {
@@ -1246,11 +1399,14 @@ mod live {
 
         Ok(StopHandle {
             stop,
+            wake_slot: None,
             track_sid: Some(pub_res.sid()),
             task: Some(task),
-            thread: Some(thread),
+            thread: cpal_thread,
+            aux_thread: None,
             pw_video: None,
             pw_audio: None,
+            pw_mic: pw_mic_handle,
             portal_close: None,
         })
     }
@@ -1351,106 +1507,497 @@ mod live {
 
         Ok(StopHandle {
             stop,
+            wake_slot: None,
             track_sid: Some(pub_res.sid()),
             task: Some(task),
             thread: None,
+            aux_thread: None,
             pw_video: None,
             pw_audio: Some(pw_audio),
+            pw_mic: None,
             portal_close: None,
         })
     }
 
+    fn compute_target_dims(src_w: u32, src_h: u32, preset: ScreenQualityPreset) -> (u32, u32) {
+        let spec = preset.spec();
+        match (spec.width, spec.height) {
+            (Some(tw), Some(th)) if src_w > tw || src_h > th => {
+                let scale =
+                    (f64::from(tw) / f64::from(src_w)).min(f64::from(th) / f64::from(src_h));
+                let dw = (((f64::from(src_w) * scale) as u32) & !1).max(64);
+                let dh = (((f64::from(src_h) * scale) as u32) & !1).max(64);
+                (dw, dh)
+            }
+            _ => ((src_w & !1).max(64), (src_h & !1).max(64)),
+        }
+    }
+
+    fn preset_min_bitrate_kbps(preset: ScreenQualityPreset) -> u32 {
+        match preset {
+            ScreenQualityPreset::Low => 1_000,
+            ScreenQualityPreset::Medium => 3_000,
+            ScreenQualityPreset::High => 6_000,
+            ScreenQualityPreset::Original => 10_000,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn push_captured_bgra_frame(
+    fn update_local_screen_preview(
         w: u32,
         h: u32,
         stride: u32,
         data: &[u8],
-        src_for_cb: &NativeVideoSource,
         frames_for_cb: &SharedVideoFrames,
-        active_preset: &Arc<Mutex<ScreenQualityPreset>>,
-        capture_started: Instant,
+        preset: ScreenQualityPreset,
+        encoder_tag: &str,
         last_preview: &mut Instant,
     ) {
-        if w == 0 || h == 0 || stride == 0 {
-            return;
-        }
-        let preset = active_preset
-            .lock()
-            .map(|p| *p)
-            .unwrap_or(ScreenQualityPreset::High);
-        let spec = preset.spec();
-
-        let mut i420 = I420Buffer::new(w, h);
-        let (sy, su, sv) = i420.strides();
-        let (dy, du, dv) = i420.data_mut();
-        yuv_helper::argb_to_i420(data, stride, dy, sy, du, su, dv, sv, w as i32, h as i32);
-
-        let final_buf = match (spec.width, spec.height) {
-            (Some(tw), Some(th)) if w > tw || h > th => {
-                let scale = (f64::from(tw) / f64::from(w)).min(f64::from(th) / f64::from(h));
-                let sw = (((f64::from(w) * scale) as i32) & !1).max(2);
-                let sh = (((f64::from(h) * scale) as i32) & !1).max(2);
-                i420.scale(sw, sh)
-            }
-            _ => i420,
-        };
-
-        let ts_us = capture_started.elapsed().as_micros() as i64;
-        src_for_cb.capture_frame(&VideoFrame {
-            rotation: VideoRotation::VideoRotation0,
-            timestamp_us: ts_us,
-            frame_metadata: None,
-            buffer: final_buf,
-        });
-
         // Update local preview at ~30 FPS downscaled to max 1280x720 so 4K 120 FPS capture never
         // burns GPU texture upload bandwidth on the local preview tile.
-        if last_preview.elapsed() >= Duration::from_millis(33) {
-            *last_preview = Instant::now();
-            let (pw, ph) = if w > 1280 || h > 720 {
-                let scale = (1280.0 / f64::from(w)).min(720.0 / f64::from(h));
-                (
-                    ((f64::from(w) * scale) as u32).max(2),
-                    ((f64::from(h) * scale) as u32).max(2),
-                )
-            } else {
-                (w, h)
-            };
-            let mut bgra = vec![0u8; (pw as usize) * (ph as usize) * 4];
-            let stride_usize = stride as usize;
-            for py in 0..(ph as usize) {
-                let sy = (py * (h as usize)) / (ph as usize);
-                let src_row = sy * stride_usize;
-                let dst_row = py * (pw as usize) * 4;
-                for px in 0..(pw as usize) {
-                    let sx = (px * (w as usize)) / (pw as usize);
-                    let si = src_row + sx * 4;
-                    let di = dst_row + px * 4;
-                    if si + 3 < data.len() {
-                        bgra[di] = data[si];
-                        bgra[di + 1] = data[si + 1];
-                        bgra[di + 2] = data[si + 2];
-                        bgra[di + 3] = 255;
-                    }
+        if last_preview.elapsed() < Duration::from_millis(33) {
+            return;
+        }
+        *last_preview = Instant::now();
+        let (pw, ph) = if w > 1280 || h > 720 {
+            let scale = (1280.0 / f64::from(w)).min(720.0 / f64::from(h));
+            (
+                ((f64::from(w) * scale) as u32).max(2),
+                ((f64::from(h) * scale) as u32).max(2),
+            )
+        } else {
+            (w, h)
+        };
+        let mut bgra = vec![0u8; (pw as usize) * (ph as usize) * 4];
+        let stride_usize = stride as usize;
+        for py in 0..(ph as usize) {
+            let sy = (py * (h as usize)) / (ph as usize);
+            let src_row = sy * stride_usize;
+            let dst_row = py * (pw as usize) * 4;
+            for px in 0..(pw as usize) {
+                let sx = (px * (w as usize)) / (pw as usize);
+                let si = src_row + sx * 4;
+                let di = dst_row + px * 4;
+                if si + 3 < data.len() {
+                    bgra[di] = data[si];
+                    bgra[di + 1] = data[si + 1];
+                    bgra[di + 2] = data[si + 2];
+                    bgra[di + 3] = 255;
                 }
             }
-            let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut map) = frames_for_cb.lock() {
-                map.insert(
-                    "local:screen".to_string(),
-                    VideoTileFrame {
-                        id: "local:screen".to_string(),
-                        label: format!("You (Screen · {})", preset.id()),
-                        is_screen: true,
-                        width: pw,
-                        height: ph,
-                        bgra,
-                        seq,
-                    },
-                );
+        }
+        let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = frames_for_cb.lock() {
+            map.insert(
+                "local:screen".to_string(),
+                VideoTileFrame {
+                    id: "local:screen".to_string(),
+                    label: format!("You (Screen · {} · {encoder_tag})", preset.id()),
+                    is_screen: true,
+                    width: pw,
+                    height: ph,
+                    bgra,
+                    seq,
+                },
+            );
+        }
+    }
+
+    struct RawCapturedFrame {
+        width: u32,
+        height: u32,
+        stride: u32,
+        bgra: Vec<u8>,
+        timestamp_us: i64,
+    }
+
+    type FrameSlot = Arc<(Mutex<Option<RawCapturedFrame>>, Condvar)>;
+
+    #[derive(Clone)]
+    enum ScreenFrameSink {
+        #[cfg(target_os = "linux")]
+        PreEncoded {
+            slot: FrameSlot,
+            tag: &'static str,
+        },
+        Vp9Software {
+            source: NativeVideoSource,
+        },
+    }
+
+    impl ScreenFrameSink {
+        fn encoder_tag(&self) -> &'static str {
+            match self {
+                #[cfg(target_os = "linux")]
+                Self::PreEncoded { tag, .. } => tag,
+                Self::Vp9Software { .. } => "VP9",
             }
         }
+
+        #[allow(clippy::too_many_arguments)]
+        fn push_bgra(
+            &self,
+            w: u32,
+            h: u32,
+            stride: u32,
+            data: &[u8],
+            frames_for_cb: &SharedVideoFrames,
+            active_preset: &Arc<Mutex<ScreenQualityPreset>>,
+            capture_started: Instant,
+            last_sent: &mut Instant,
+            last_preview: &mut Instant,
+        ) {
+            if w < 2 || h < 2 || stride < w * 4 {
+                return;
+            }
+            let preset = active_preset
+                .lock()
+                .map(|p| *p)
+                .unwrap_or(ScreenQualityPreset::High);
+            let spec = preset.spec();
+
+            update_local_screen_preview(
+                w,
+                h,
+                stride,
+                data,
+                frames_for_cb,
+                preset,
+                self.encoder_tag(),
+                last_preview,
+            );
+
+            // Respect preset FPS ceiling (e.g. 30 / 60 / 120 FPS; Original sends up to 144 FPS).
+            if let Some(max_fps) = spec.fps {
+                let min_interval = Duration::from_micros(1_000_000 / u64::from(max_fps.max(15)));
+                if last_sent.elapsed() + Duration::from_micros(500) < min_interval {
+                    return;
+                }
+            }
+            *last_sent = Instant::now();
+
+            let ts_us = capture_started.elapsed().as_micros() as i64;
+            match self {
+                #[cfg(target_os = "linux")]
+                Self::PreEncoded { slot, .. } => {
+                    let row_bytes = (w as usize) * 4;
+                    let total = row_bytes * (h as usize);
+                    let stride_usize = stride as usize;
+                    if data.len() < stride_usize * (h as usize) {
+                        return;
+                    }
+                    let packed = if stride_usize == row_bytes {
+                        data[..total].to_vec()
+                    } else {
+                        let mut buf = vec![0u8; total];
+                        for y in 0..(h as usize) {
+                            let s = y * stride_usize;
+                            let d = y * row_bytes;
+                            buf[d..d + row_bytes].copy_from_slice(&data[s..s + row_bytes]);
+                        }
+                        buf
+                    };
+                    let (lock, cv) = &**slot;
+                    if let Ok(mut guard) = lock.lock() {
+                        *guard = Some(RawCapturedFrame {
+                            width: w,
+                            height: h,
+                            stride: w * 4,
+                            bgra: packed,
+                            timestamp_us: ts_us,
+                        });
+                        cv.notify_one();
+                    }
+                }
+                Self::Vp9Software { source } => {
+                    let mut i420 = I420Buffer::new(w, h);
+                    let (sy, su, sv) = i420.strides();
+                    let (dy, du, dv) = i420.data_mut();
+                    yuv_helper::argb_to_i420(
+                        data, stride, dy, sy, du, su, dv, sv, w as i32, h as i32,
+                    );
+
+                    let (dw, dh) = compute_target_dims(w, h, preset);
+                    let final_buf = if dw < w || dh < h {
+                        i420.scale(dw as i32, dh as i32)
+                    } else {
+                        i420
+                    };
+
+                    source.capture_frame(&VideoFrame {
+                        rotation: VideoRotation::VideoRotation0,
+                        timestamp_us: ts_us,
+                        frame_metadata: None,
+                        buffer: final_buf,
+                    });
+                }
+            }
+        }
+    }
+
+    struct PublishedScreenTrack {
+        track_sid: TrackSid,
+        sink: ScreenFrameSink,
+        stop: Arc<AtomicBool>,
+        wake_slot: Option<FrameSlot>,
+        enc_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_hw_encoder_worker(
+        cand: HwEncoderCandidate,
+        source: NativeVideoSource,
+        slot: FrameSlot,
+        active_preset: Arc<Mutex<ScreenQualityPreset>>,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        let enc_codec = match cand.codec {
+            HwCodec::Av1 => EncodedVideoCodec::AV1,
+            HwCodec::H264 => EncodedVideoCodec::H264,
+        };
+
+        std::thread::Builder::new()
+            .name("seika-screen-hwenc".to_string())
+            .spawn(move || {
+                let mut session: Option<HwEncoderSession> = None;
+                let mut last_rc_update = Instant::now() - Duration::from_secs(1);
+
+                loop {
+                    let raw = {
+                        let (lock, cv) = &*slot;
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while guard.is_none() && !stop.load(Ordering::Relaxed) {
+                            match cv.wait_timeout(guard, Duration::from_millis(100)) {
+                                Ok((g, _)) => guard = g,
+                                Err(_) => return,
+                            }
+                        }
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        guard.take()
+                    };
+
+                    let Some(frame) = raw else {
+                        continue;
+                    };
+
+                    let preset = active_preset
+                        .lock()
+                        .map(|p| *p)
+                        .unwrap_or(ScreenQualityPreset::High);
+                    let spec = preset.spec();
+                    let target_fps = spec.fps.unwrap_or(120).clamp(15, 144);
+                    let (dst_w, dst_h) = compute_target_dims(frame.width, frame.height, preset);
+
+                    let need_reopen = match &session {
+                        None => true,
+                        Some(s) => {
+                            s.src_dims() != (frame.width, frame.height)
+                                || s.dst_dims() != (dst_w, dst_h)
+                                || s.fps() != target_fps
+                        }
+                    };
+
+                    if need_reopen {
+                        session = None;
+                        session = HwEncoderSession::open_candidate(
+                            cand,
+                            frame.width,
+                            frame.height,
+                            dst_w,
+                            dst_h,
+                            target_fps,
+                            spec.bitrate_kbps,
+                        );
+                        if session.is_none() {
+                            tracing::warn!(
+                                encoder = cand.element,
+                                src_w = frame.width,
+                                src_h = frame.height,
+                                dst_w,
+                                dst_h,
+                                "failed to reopen hardware GPU encoder pipeline"
+                            );
+                            continue;
+                        }
+                        let _ = source.take_keyframe_request();
+                    }
+
+                    let Some(sess) = session.as_mut() else {
+                        continue;
+                    };
+
+                    if source.take_keyframe_request() {
+                        sess.force_keyframe();
+                    }
+
+                    if let Some(rc) = source.take_rate_control_request() {
+                        let floor = preset_min_bitrate_kbps(preset);
+                        let target_kbps =
+                            ((rc.target_bitrate_bps / 1000) as u32).clamp(floor, spec.bitrate_kbps);
+                        let cur = sess.bitrate_kbps();
+                        if last_rc_update.elapsed() >= Duration::from_millis(500)
+                            && target_kbps.abs_diff(cur).saturating_mul(10) >= cur
+                        {
+                            sess.set_bitrate_kbps(target_kbps);
+                            last_rc_update = Instant::now();
+                        }
+                    }
+
+                    let packets = sess.encode_bgrx(&frame.bgra, frame.stride, false);
+                    for pkt in packets {
+                        let frame_type = if pkt.is_keyframe {
+                            EncodedFrameType::Key
+                        } else {
+                            EncodedFrameType::Delta
+                        };
+                        let encoded = EncodedVideoFrame {
+                            codec: enc_codec,
+                            payload: &pkt.data,
+                            timestamp_us: frame.timestamp_us,
+                            frame_type,
+                            resolution: VideoResolution {
+                                width: dst_w,
+                                height: dst_h,
+                            },
+                            frame_metadata: None,
+                        };
+                        let _ = source.capture_encoded_frame(&encoded);
+                    }
+                }
+            })
+            .expect("failed to spawn screen encoder thread")
+    }
+
+    async fn publish_screen_track(
+        room: &Arc<Room>,
+        init_w: u32,
+        init_h: u32,
+        initial_preset: ScreenQualityPreset,
+        active_preset: Arc<Mutex<ScreenQualityPreset>>,
+    ) -> Result<PublishedScreenTrack, String> {
+        let spec = initial_preset.spec();
+        let target_fps = spec.fps.unwrap_or(120).clamp(15, 144);
+        let (probe_w, probe_h) = compute_target_dims(init_w, init_h, initial_preset);
+
+        #[cfg(target_os = "linux")]
+        let hw_cand = {
+            let bitrate = spec.bitrate_kbps;
+            tokio::task::spawn_blocking(move || {
+                HwEncoderSession::probe_best(probe_w, probe_h, target_fps, bitrate)
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+
+        #[cfg(target_os = "linux")]
+        if let Some(cand) = hw_cand {
+            let source = NativeVideoSource::new_encoded(VideoResolution {
+                width: probe_w,
+                height: probe_h,
+            });
+            let track = LocalVideoTrack::create_video_track(
+                "screen-share",
+                RtcVideoSource::Native(source.clone()),
+            );
+            let lk_codec = match cand.codec {
+                HwCodec::Av1 => VideoCodec::AV1,
+                HwCodec::H264 => VideoCodec::H264,
+            };
+            let publish_opts = TrackPublishOptions {
+                source: TrackSource::Screenshare,
+                video_codec: lk_codec,
+                video_encoder: VideoEncoderBackend::PreEncoded,
+                simulcast: false,
+                fec: FecProtection::adaptive(),
+                video_encoding: Some(VideoEncoding {
+                    max_bitrate: u64::from(spec.bitrate_kbps) * 1000,
+                    max_framerate: f64::from(target_fps),
+                }),
+                degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
+                ..Default::default()
+            };
+
+            let pub_res = room
+                .local_participant()
+                .publish_track(LocalTrack::Video(track), publish_opts)
+                .await
+                .map_err(|e| format!("failed to publish GPU screen track: {e}"))?;
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let slot: FrameSlot = Arc::new((Mutex::new(None), Condvar::new()));
+            let enc_thread =
+                spawn_hw_encoder_worker(cand, source, slot.clone(), active_preset, stop.clone());
+
+            let tag: &'static str = match cand.codec {
+                HwCodec::Av1 => "GPU AV1",
+                HwCodec::H264 => "GPU H.264",
+            };
+            tracing::info!(
+                encoder = cand.element,
+                codec = cand.codec.name(),
+                "screen share published using hardware GPU PreEncoded passthrough"
+            );
+
+            return Ok(PublishedScreenTrack {
+                track_sid: pub_res.sid(),
+                sink: ScreenFrameSink::PreEncoded {
+                    slot: slot.clone(),
+                    tag,
+                },
+                stop,
+                wake_slot: Some(slot),
+                enc_thread: Some(enc_thread),
+            });
+        }
+
+        // Automatic fallback: multi-threaded libvpx VP9 (screen-content tuned, instant SetRates,
+        // adaptive FEC — never uses webrtc-sys's broken VA-API H.264 wrapper).
+        tracing::info!(
+            "no verified hardware GPU encoder found; using multi-threaded VP9 screen encoder"
+        );
+        let source = NativeVideoSource::new(
+            VideoResolution {
+                width: probe_w,
+                height: probe_h,
+            },
+            true,
+        );
+        let track = LocalVideoTrack::create_video_track(
+            "screen-share",
+            RtcVideoSource::Native(source.clone()),
+        );
+        let publish_opts = TrackPublishOptions {
+            source: TrackSource::Screenshare,
+            video_codec: VideoCodec::VP9,
+            video_encoder: VideoEncoderBackend::Software,
+            simulcast: false,
+            fec: FecProtection::adaptive(),
+            video_encoding: Some(VideoEncoding {
+                max_bitrate: u64::from(spec.bitrate_kbps) * 1000,
+                max_framerate: f64::from(target_fps),
+            }),
+            degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
+            ..Default::default()
+        };
+
+        let pub_res = room
+            .local_participant()
+            .publish_track(LocalTrack::Video(track), publish_opts)
+            .await
+            .map_err(|e| format!("failed to publish VP9 screen track: {e}"))?;
+
+        Ok(PublishedScreenTrack {
+            track_sid: pub_res.sid(),
+            sink: ScreenFrameSink::Vp9Software { source },
+            stop: Arc::new(AtomicBool::new(false)),
+            wake_slot: None,
+            enc_thread: None,
+        })
     }
 
     async fn start_screen_publisher(
@@ -1536,63 +2083,53 @@ mod live {
         let spec = req.preset.spec();
         let target_fps = spec.fps.unwrap_or(120).clamp(15, 144);
 
-        let source = NativeVideoSource::new(
-            VideoResolution {
-                width: init_w,
-                height: init_h,
-            },
-            true,
-        );
-        let track = LocalVideoTrack::create_video_track(
-            "screen-share",
-            RtcVideoSource::Native(source.clone()),
-        );
+        let published =
+            match publish_screen_track(&room, init_w, init_h, req.preset, active_preset.clone())
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = session.close().await;
+                    return Err(e);
+                }
+            };
 
-        let publish_opts = TrackPublishOptions {
-            source: TrackSource::Screenshare,
-            video_codec: VideoCodec::H264,
-            video_encoder: VideoEncoderBackend::Hardware,
-            simulcast: false,
-            fec: FecProtection::DISABLED,
-            video_encoding: Some(VideoEncoding {
-                max_bitrate: u64::from(spec.bitrate_kbps) * 1000,
-                max_framerate: f64::from(target_fps),
-            }),
-            degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
-            ..Default::default()
-        };
-
-        let pub_res = room
-            .local_participant()
-            .publish_track(LocalTrack::Video(track), publish_opts)
-            .await
-            .map_err(|e| format!("failed to publish screen track: {e}"))?;
-
-        let src_for_cb = source.clone();
+        let sink_for_cb = published.sink.clone();
         let frames_for_cb = frames.clone();
         let preset_for_cb = active_preset.clone();
         let capture_started = Instant::now();
+        let mut last_sent = Instant::now() - Duration::from_secs(1);
         let mut last_preview = Instant::now() - Duration::from_secs(1);
 
         let pw_video =
             match PwVideoStream::start(pw_fd, node_id, target_fps, move |w, h, stride, bgra| {
-                push_captured_bgra_frame(
+                sink_for_cb.push_bgra(
                     w,
                     h,
                     stride,
                     bgra,
-                    &src_for_cb,
                     &frames_for_cb,
                     &preset_for_cb,
                     capture_started,
+                    &mut last_sent,
                     &mut last_preview,
                 );
             }) {
                 Ok(v) => v,
                 Err(e) => {
+                    published.stop.store(true, Ordering::Relaxed);
+                    if let Some(slot) = &published.wake_slot {
+                        slot.1.notify_all();
+                    }
+                    if let Some(th) = published.enc_thread {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = th.join();
+                        })
+                        .await;
+                    }
                     let _ = room
                         .local_participant()
-                        .unpublish_track(&pub_res.sid())
+                        .unpublish_track(&published.track_sid)
                         .await;
                     let _ = session.close().await;
                     return Err(e);
@@ -1614,12 +2151,15 @@ mod live {
 
         Ok((
             StopHandle {
-                stop: Arc::new(AtomicBool::new(false)),
-                track_sid: Some(pub_res.sid()),
+                stop: published.stop,
+                wake_slot: published.wake_slot,
+                track_sid: Some(published.track_sid),
                 task: None,
-                thread: None,
+                thread: published.enc_thread,
+                aux_thread: None,
                 pw_video: Some(pw_video),
                 pw_audio: None,
+                pw_mic: None,
                 portal_close: Some(close_tx),
             },
             detected_title,
@@ -1637,45 +2177,17 @@ mod live {
         let init_w = spec.width.unwrap_or(1920);
         let init_h = spec.height.unwrap_or(1080);
 
-        let source = NativeVideoSource::new(
-            VideoResolution {
-                width: init_w,
-                height: init_h,
-            },
-            true,
-        );
-        let track = LocalVideoTrack::create_video_track(
-            "screen-share",
-            RtcVideoSource::Native(source.clone()),
-        );
+        let published =
+            publish_screen_track(&room, init_w, init_h, req.preset, active_preset.clone()).await?;
 
-        let publish_opts = TrackPublishOptions {
-            source: TrackSource::Screenshare,
-            video_codec: VideoCodec::H264,
-            video_encoder: VideoEncoderBackend::Hardware,
-            simulcast: false,
-            fec: FecProtection::DISABLED,
-            video_encoding: Some(VideoEncoding {
-                max_bitrate: u64::from(spec.bitrate_kbps) * 1000,
-                max_framerate: f64::from(target_fps),
-            }),
-            degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
-            ..Default::default()
-        };
-
-        let pub_res = room
-            .local_participant()
-            .publish_track(LocalTrack::Video(track), publish_opts)
-            .await
-            .map_err(|e| format!("failed to publish screen track: {e}"))?;
-
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = published.stop.clone();
         let thread_stop = stop.clone();
         let (init_tx, init_rx) = oneshot::channel::<Result<(), String>>();
         let mode = req.mode;
         let wanted_id = req.source_id;
+        let sink_for_cb = published.sink.clone();
 
-        let thread = std::thread::spawn(move || {
+        let cap_thread = std::thread::spawn(move || {
             let source_type = match mode {
                 ScreenShareMode::Screen => DesktopCaptureSourceType::Screen,
                 ScreenShareMode::Window => DesktopCaptureSourceType::Window,
@@ -1696,10 +2208,10 @@ mod live {
                 sources.into_iter().next()
             };
 
-            let src_for_cb = source.clone();
             let frames_for_cb = frames.clone();
             let preset_for_cb = active_preset.clone();
             let capture_started = Instant::now();
+            let mut last_sent = Instant::now() - Duration::from_secs(1);
             let mut last_preview = Instant::now() - Duration::from_secs(1);
 
             capturer.start_capture(selected_source, move |res| {
@@ -1711,15 +2223,15 @@ mod live {
                 if w <= 0 || h <= 0 {
                     return;
                 }
-                push_captured_bgra_frame(
+                sink_for_cb.push_bgra(
                     w as u32,
                     h as u32,
                     frame.stride(),
                     frame.data(),
-                    &src_for_cb,
                     &frames_for_cb,
                     &preset_for_cb,
                     capture_started,
+                    &mut last_sent,
                     &mut last_preview,
                 );
             });
@@ -1738,24 +2250,47 @@ mod live {
         match init_rx.await {
             Ok(Ok(())) => Ok(StopHandle {
                 stop,
-                track_sid: Some(pub_res.sid()),
+                wake_slot: published.wake_slot,
+                track_sid: Some(published.track_sid),
                 task: None,
-                thread: Some(thread),
+                thread: Some(cap_thread),
+                aux_thread: published.enc_thread,
                 pw_video: None,
                 pw_audio: None,
+                pw_mic: None,
                 portal_close: None,
             }),
             Ok(Err(e)) => {
+                stop.store(true, Ordering::Relaxed);
+                if let Some(slot) = &published.wake_slot {
+                    slot.1.notify_all();
+                }
+                if let Some(th) = published.enc_thread {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = th.join();
+                    })
+                    .await;
+                }
                 let _ = room
                     .local_participant()
-                    .unpublish_track(&pub_res.sid())
+                    .unpublish_track(&published.track_sid)
                     .await;
                 Err(e)
             }
             Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                if let Some(slot) = &published.wake_slot {
+                    slot.1.notify_all();
+                }
+                if let Some(th) = published.enc_thread {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = th.join();
+                    })
+                    .await;
+                }
                 let _ = room
                     .local_participant()
-                    .unpublish_track(&pub_res.sid())
+                    .unpublish_track(&published.track_sid)
                     .await;
                 Err("Screen capture thread exited unexpectedly".to_string())
             }
@@ -1778,9 +2313,10 @@ mod live {
 
         let publish_opts = TrackPublishOptions {
             source: TrackSource::Camera,
-            video_codec: VideoCodec::H264,
-            video_encoder: VideoEncoderBackend::Hardware,
+            video_codec: VideoCodec::VP9,
+            video_encoder: VideoEncoderBackend::Software,
             simulcast: false,
+            fec: FecProtection::adaptive(),
             video_encoding: Some(VideoEncoding {
                 max_bitrate: 4_000_000,
                 max_framerate: 60.0,
@@ -1926,11 +2462,14 @@ mod live {
         match init_rx.await {
             Ok(Ok(())) => Ok(StopHandle {
                 stop,
+                wake_slot: None,
                 track_sid: Some(pub_res.sid()),
                 task: None,
                 thread: Some(thread),
+                aux_thread: None,
                 pw_video: None,
                 pw_audio: None,
+                pw_mic: None,
                 portal_close: None,
             }),
             Ok(Err(e)) => {
@@ -2042,16 +2581,14 @@ mod stub {
 
         pub fn set_mic_volume(&mut self, _percent: u8) {}
 
+        pub fn set_call_volume(&mut self, _percent: u16) {}
+
         pub fn set_noise_suppression_level(&mut self, _level: u8) {}
 
         pub fn set_screen_preset_live(&mut self, preset: ScreenQualityPreset) {
             if let Ok(mut s) = self.snapshot.lock() {
                 s.active_preset = preset;
             }
-        }
-
-        pub async fn set_audio_bitrate(&mut self, _bitrate_kbps: u32) -> Result<(), String> {
-            Ok(())
         }
 
         pub async fn set_cam_enabled(&mut self, enabled: bool) -> Result<(), String> {

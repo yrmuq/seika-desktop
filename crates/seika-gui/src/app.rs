@@ -337,23 +337,20 @@ impl SeikaApp {
         };
         config.noise_suppression_level = ns_level;
         config.noise_suppression = ns_level > 0;
-        let audio_bitrate = if config.audio_bitrate_kbps > 0 {
-            config.audio_bitrate_kbps
-        } else if config.studio_audio {
-            510
-        } else {
-            128
-        };
-        config.audio_bitrate_kbps = audio_bitrate;
+        config.audio_bitrate_kbps = 510;
+        config.studio_audio = true;
         let mic_vol = config.mic_volume.min(200);
         config.mic_volume = mic_vol;
+        let call_vol = config.call_volume.min(250);
+        config.call_volume = call_vol;
         let sidebar_width = config.sidebar_width.clamp(220.0, 520.0);
         config.sidebar_width = sidebar_width;
         let audio = AudioSettings {
-            bitrate_kbps: audio_bitrate,
+            bitrate_kbps: 510,
             noise_suppression: ns_level > 0,
             noise_suppression_level: ns_level,
             mic_volume_percent: mic_vol,
+            call_volume_percent: call_vol,
             ..AudioSettings::default()
         };
         let server_url_input = config.server_url.clone();
@@ -941,16 +938,16 @@ impl SeikaApp {
         }
     }
 
-    pub(crate) fn set_audio_bitrate(&mut self, bitrate_kbps: u32) {
-        self.config.audio_bitrate_kbps = bitrate_kbps;
-        self.config.studio_audio = bitrate_kbps >= 256;
-        self.audio.bitrate_kbps = bitrate_kbps;
+    pub(crate) fn set_call_volume(&mut self, percent: u16) {
+        let clamped = percent.min(250);
+        self.config.call_volume = clamped;
+        self.audio.call_volume_percent = clamped;
         let _ = self.config.save();
         if let Some(session_arc) = self.live_session.clone() {
             self.rt.spawn(async move {
                 let mut guard = session_arc.lock().await;
                 if let Some(session) = guard.as_mut() {
-                    let _ = session.set_audio_bitrate(bitrate_kbps).await;
+                    session.set_call_volume(clamped);
                 }
             });
         }

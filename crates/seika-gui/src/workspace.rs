@@ -1239,32 +1239,72 @@ impl SeikaApp {
             );
         }
 
-        let mut audio_quality_row = div().flex().items_center().gap(px(4.0)).child(
-            div()
-                .text_xs()
-                .text_color(rgb(0x9fb0c2))
-                .pr(px(2.0))
-                .child(self.i18n.t(85).to_string()),
-        );
-        for (kbps, label) in [(64u32, "64k"), (128, "128k"), (256, "256k"), (510, "510k")] {
-            let active = self.audio.bitrate_kbps == kbps;
-            audio_quality_row = audio_quality_row.child(
+        let call_vol = self.audio.call_volume_percent.min(250);
+        let call_volume_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
                 div()
-                    .id(SharedString::from(format!("stage-audio-{kbps}")))
+                    .text_xs()
+                    .text_color(rgb(0x9fb0c2))
+                    .pr(px(2.0))
+                    .child(self.i18n.t(85).to_string()),
+            )
+            .child(
+                div()
+                    .id("stage-call-vol-down")
                     .px(px(8.0))
                     .py(px(5.0))
                     .rounded(px(6.0))
-                    .bg(if active { pal.accent } else { rgb(0x202c3a) })
+                    .bg(rgb(0x202c3a))
                     .text_color(rgb(0xffffff))
                     .text_xs()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_audio_bitrate(kbps);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = this.audio.call_volume_percent.saturating_sub(25);
+                        this.set_call_volume(next);
                         cx.notify();
                     }))
-                    .child(label),
+                    .child("-"),
+            )
+            .child(
+                div()
+                    .id("stage-call-vol-reset")
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if call_vol == 100 {
+                        rgb(0x202c3a)
+                    } else {
+                        pal.accent
+                    })
+                    .text_color(rgb(0xffffff))
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_call_volume(100);
+                        cx.notify();
+                    }))
+                    .child(format!("{call_vol}%")),
+            )
+            .child(
+                div()
+                    .id("stage-call-vol-up")
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x202c3a))
+                    .text_color(rgb(0xffffff))
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let next = (this.audio.call_volume_percent + 25).min(250);
+                        this.set_call_volume(next);
+                        cx.notify();
+                    }))
+                    .child("+"),
             );
-        }
 
         let controls = div()
             .flex()
@@ -1350,7 +1390,7 @@ impl SeikaApp {
                     }),
             )
             .child(presets_row)
-            .child(audio_quality_row)
+            .child(call_volume_row)
             .child(
                 div()
                     .id("stage-btn-hangup")

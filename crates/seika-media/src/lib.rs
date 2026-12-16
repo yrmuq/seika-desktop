@@ -1,3 +1,5 @@
+pub mod audio_dsp;
+pub mod gst_hw_enc;
 pub mod pipewire;
 pub mod rtc;
 
@@ -167,10 +169,16 @@ pub struct AudioSettings {
     pub noise_suppression_level: u8,
     #[serde(default = "default_mic_volume_percent")]
     pub mic_volume_percent: u8,
+    #[serde(default = "default_call_volume_percent")]
+    pub call_volume_percent: u16,
     pub pipewire_app_audio_capture: bool,
 }
 
 fn default_mic_volume_percent() -> u8 {
+    100
+}
+
+fn default_call_volume_percent() -> u16 {
     100
 }
 
@@ -183,6 +191,7 @@ impl Default for AudioSettings {
             noise_suppression: false,
             noise_suppression_level: 0,
             mic_volume_percent: 100,
+            call_volume_percent: 100,
             pipewire_app_audio_capture: true,
         }
     }

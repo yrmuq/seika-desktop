@@ -43,6 +43,8 @@ pub struct AppConfig {
     pub noise_suppression_level: u8,
     #[serde(default = "default_mic_volume")]
     pub mic_volume: u8,
+    #[serde(default = "default_call_volume")]
+    pub call_volume: u16,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default)]
@@ -77,6 +79,10 @@ fn default_mic_volume() -> u8 {
     100
 }
 
+fn default_call_volume() -> u16 {
+    100
+}
+
 fn default_sidebar_width() -> f32 {
     312.0
 }
@@ -93,6 +99,7 @@ impl Default for AppConfig {
             noise_suppression: false,
             noise_suppression_level: 0,
             mic_volume: default_mic_volume(),
+            call_volume: default_call_volume(),
             sidebar_width: default_sidebar_width(),
             accent_color: None,
             bubble_out_color: None,

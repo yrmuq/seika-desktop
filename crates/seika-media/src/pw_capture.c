@@ -28,6 +28,10 @@ typedef void (*seika_pw_audio_cb)(const float *interleaved_f32,
                                   uint32_t channels,
                                   void *userdata);
 
+typedef uint32_t (*seika_pw_playout_cb)(float *interleaved_f32,
+                                        uint32_t max_frames,
+                                        void *userdata);
+
 typedef void (*seika_pw_app_cb)(uint32_t node_id,
                                 const char *serial,
                                 uint32_t pid,
@@ -1183,4 +1187,328 @@ void seika_pw_stop_audio(SeikaPwAudio *a) {
     }
     g_pw.pw_thread_loop_destroy(a->loop);
     free(a);
+}
+
+/* =========================================================================
+ * Native PipeWire Microphone Capture (48 kHz Stereo F32, Communication role)
+ * ========================================================================= */
+
+typedef struct SeikaPwMic {
+    struct pw_thread_loop *loop;
+    struct pw_context *context;
+    struct pw_core *core;
+    struct pw_stream *stream;
+    struct spa_hook stream_listener;
+
+    seika_pw_audio_cb cb;
+    void *userdata;
+} SeikaPwMic;
+
+static void on_mic_process(void *data) {
+    SeikaPwMic *m = (SeikaPwMic *)data;
+    struct pw_buffer *b = g_pw.pw_stream_dequeue_buffer(m->stream);
+    if (!b) {
+        return;
+    }
+
+    if (b->buffer && b->buffer->n_datas > 0) {
+        struct spa_data *d = &b->buffer->datas[0];
+        if (d->data && d->chunk && d->chunk->size >= sizeof(float) * 2) {
+            const float *samples = (const float *)((const uint8_t *)d->data + d->chunk->offset);
+            uint32_t frames = d->chunk->size / (uint32_t)(sizeof(float) * 2);
+            if (frames > 0 && m->cb) {
+                m->cb(samples, frames, 2, m->userdata);
+            }
+        }
+    }
+
+    g_pw.pw_stream_queue_buffer(m->stream, b);
+}
+
+static const struct pw_stream_events k_mic_stream_events = {
+    .version = PW_VERSION_STREAM_EVENTS,
+    .process = on_mic_process,
+};
+
+SeikaPwMic *seika_pw_start_mic(seika_pw_audio_cb cb, void *userdata) {
+    if (!ensure_pw() || !cb) {
+        return NULL;
+    }
+
+    SeikaPwMic *m = (SeikaPwMic *)calloc(1, sizeof(SeikaPwMic));
+    if (!m) {
+        return NULL;
+    }
+    m->cb = cb;
+    m->userdata = userdata;
+
+    m->loop = g_pw.pw_thread_loop_new("seika-pw-mic", NULL);
+    if (!m->loop) {
+        free(m);
+        return NULL;
+    }
+    if (g_pw.pw_thread_loop_start(m->loop) < 0) {
+        g_pw.pw_thread_loop_destroy(m->loop);
+        free(m);
+        return NULL;
+    }
+
+    g_pw.pw_thread_loop_lock(m->loop);
+
+    m->context = g_pw.pw_context_new(g_pw.pw_thread_loop_get_loop(m->loop), NULL, 0);
+    if (!m->context) {
+        goto fail_locked;
+    }
+    m->core = g_pw.pw_context_connect(m->context, NULL, 0);
+    if (!m->core) {
+        goto fail_locked;
+    }
+
+    struct pw_properties *props = g_pw.pw_properties_new(NULL);
+    if (!props) {
+        goto fail_locked;
+    }
+    g_pw.pw_properties_set(props, "media.type", "Audio");
+    g_pw.pw_properties_set(props, "media.category", "Capture");
+    g_pw.pw_properties_set(props, "media.role", "Communication");
+    g_pw.pw_properties_set(props, "application.name", "Seika");
+    g_pw.pw_properties_set(props, "node.name", "seika-mic");
+    g_pw.pw_properties_set(props, "node.description", "Seika Microphone");
+    g_pw.pw_properties_set(props, "node.latency", "480/48000");
+
+    m->stream = g_pw.pw_stream_new(m->core, "Seika Microphone", props);
+    if (!m->stream) {
+        goto fail_locked;
+    }
+    g_pw.pw_stream_add_listener(m->stream, &m->stream_listener, &k_mic_stream_events, m);
+
+    uint8_t pod_buf[512];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+    struct spa_audio_info_raw audio_info;
+    memset(&audio_info, 0, sizeof(audio_info));
+    audio_info.format = SPA_AUDIO_FORMAT_F32;
+    audio_info.rate = 48000;
+    audio_info.channels = 2;
+    audio_info.position[0] = SPA_AUDIO_CHANNEL_FL;
+    audio_info.position[1] = SPA_AUDIO_CHANNEL_FR;
+
+    const struct spa_pod *params[1];
+    params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &audio_info);
+
+    int rc = g_pw.pw_stream_connect(
+        m->stream,
+        PW_DIRECTION_INPUT,
+        PW_ID_ANY,
+        (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
+                               PW_STREAM_FLAG_RT_PROCESS),
+        params,
+        1);
+    if (rc < 0) {
+        goto fail_locked;
+    }
+
+    g_pw.pw_thread_loop_unlock(m->loop);
+    return m;
+
+fail_locked:
+    if (m->stream) {
+        g_pw.pw_stream_destroy(m->stream);
+    }
+    if (m->core) {
+        g_pw.pw_core_disconnect(m->core);
+    }
+    if (m->context) {
+        g_pw.pw_context_destroy(m->context);
+    }
+    g_pw.pw_thread_loop_unlock(m->loop);
+    g_pw.pw_thread_loop_stop(m->loop);
+    g_pw.pw_thread_loop_destroy(m->loop);
+    free(m);
+    return NULL;
+}
+
+void seika_pw_stop_mic(SeikaPwMic *m) {
+    if (!m) {
+        return;
+    }
+    g_pw.pw_thread_loop_stop(m->loop);
+    if (m->stream) {
+        g_pw.pw_stream_destroy(m->stream);
+    }
+    if (m->core) {
+        g_pw.pw_core_disconnect(m->core);
+    }
+    if (m->context) {
+        g_pw.pw_context_destroy(m->context);
+    }
+    g_pw.pw_thread_loop_destroy(m->loop);
+    free(m);
+}
+
+/* =========================================================================
+ * Native PipeWire Audio Playout (48 kHz Stereo F32, Communication role)
+ * ========================================================================= */
+
+typedef struct SeikaPwPlayout {
+    struct pw_thread_loop *loop;
+    struct pw_context *context;
+    struct pw_core *core;
+    struct pw_stream *stream;
+    struct spa_hook stream_listener;
+
+    seika_pw_playout_cb cb;
+    void *userdata;
+} SeikaPwPlayout;
+
+static void on_playout_process(void *data) {
+    SeikaPwPlayout *p = (SeikaPwPlayout *)data;
+    struct pw_buffer *b = g_pw.pw_stream_dequeue_buffer(p->stream);
+    if (!b) {
+        return;
+    }
+
+    if (b->buffer && b->buffer->n_datas > 0) {
+        struct spa_data *d = &b->buffer->datas[0];
+        if (d->data && d->chunk) {
+            uint32_t stride = (uint32_t)(sizeof(float) * 2);
+            uint32_t max_frames = d->maxsize / stride;
+            uint32_t want = max_frames > 480 ? 480 : max_frames;
+            if (b->requested > 0 && b->requested <= (uint64_t)max_frames) {
+                want = (uint32_t)b->requested;
+            }
+            float *dst = (float *)d->data;
+            uint32_t written = 0;
+            if (want > 0 && p->cb) {
+                written = p->cb(dst, want, p->userdata);
+                if (written > want) {
+                    written = want;
+                }
+            }
+            d->chunk->offset = 0;
+            d->chunk->stride = (int32_t)stride;
+            d->chunk->size = written * stride;
+        }
+    }
+
+    g_pw.pw_stream_queue_buffer(p->stream, b);
+}
+
+static const struct pw_stream_events k_playout_stream_events = {
+    .version = PW_VERSION_STREAM_EVENTS,
+    .process = on_playout_process,
+};
+
+SeikaPwPlayout *seika_pw_start_playout(seika_pw_playout_cb cb, void *userdata) {
+    if (!ensure_pw() || !cb) {
+        return NULL;
+    }
+
+    SeikaPwPlayout *p = (SeikaPwPlayout *)calloc(1, sizeof(SeikaPwPlayout));
+    if (!p) {
+        return NULL;
+    }
+    p->cb = cb;
+    p->userdata = userdata;
+
+    p->loop = g_pw.pw_thread_loop_new("seika-pw-playout", NULL);
+    if (!p->loop) {
+        free(p);
+        return NULL;
+    }
+    if (g_pw.pw_thread_loop_start(p->loop) < 0) {
+        g_pw.pw_thread_loop_destroy(p->loop);
+        free(p);
+        return NULL;
+    }
+
+    g_pw.pw_thread_loop_lock(p->loop);
+
+    p->context = g_pw.pw_context_new(g_pw.pw_thread_loop_get_loop(p->loop), NULL, 0);
+    if (!p->context) {
+        goto fail_locked;
+    }
+    p->core = g_pw.pw_context_connect(p->context, NULL, 0);
+    if (!p->core) {
+        goto fail_locked;
+    }
+
+    struct pw_properties *props = g_pw.pw_properties_new(NULL);
+    if (!props) {
+        goto fail_locked;
+    }
+    g_pw.pw_properties_set(props, "media.type", "Audio");
+    g_pw.pw_properties_set(props, "media.category", "Playback");
+    g_pw.pw_properties_set(props, "media.role", "Communication");
+    g_pw.pw_properties_set(props, "application.name", "Seika");
+    g_pw.pw_properties_set(props, "node.name", "seika-playback");
+    g_pw.pw_properties_set(props, "node.description", "Seika Call Audio");
+    g_pw.pw_properties_set(props, "node.latency", "480/48000");
+
+    p->stream = g_pw.pw_stream_new(p->core, "Seika Call Audio", props);
+    if (!p->stream) {
+        goto fail_locked;
+    }
+    g_pw.pw_stream_add_listener(p->stream, &p->stream_listener, &k_playout_stream_events, p);
+
+    uint8_t pod_buf[512];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+    struct spa_audio_info_raw audio_info;
+    memset(&audio_info, 0, sizeof(audio_info));
+    audio_info.format = SPA_AUDIO_FORMAT_F32;
+    audio_info.rate = 48000;
+    audio_info.channels = 2;
+    audio_info.position[0] = SPA_AUDIO_CHANNEL_FL;
+    audio_info.position[1] = SPA_AUDIO_CHANNEL_FR;
+
+    const struct spa_pod *params[1];
+    params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &audio_info);
+
+    int rc = g_pw.pw_stream_connect(
+        p->stream,
+        PW_DIRECTION_OUTPUT,
+        PW_ID_ANY,
+        (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
+                               PW_STREAM_FLAG_RT_PROCESS),
+        params,
+        1);
+    if (rc < 0) {
+        goto fail_locked;
+    }
+
+    g_pw.pw_thread_loop_unlock(p->loop);
+    return p;
+
+fail_locked:
+    if (p->stream) {
+        g_pw.pw_stream_destroy(p->stream);
+    }
+    if (p->core) {
+        g_pw.pw_core_disconnect(p->core);
+    }
+    if (p->context) {
+        g_pw.pw_context_destroy(p->context);
+    }
+    g_pw.pw_thread_loop_unlock(p->loop);
+    g_pw.pw_thread_loop_stop(p->loop);
+    g_pw.pw_thread_loop_destroy(p->loop);
+    free(p);
+    return NULL;
+}
+
+void seika_pw_stop_playout(SeikaPwPlayout *p) {
+    if (!p) {
+        return;
+    }
+    g_pw.pw_thread_loop_stop(p->loop);
+    if (p->stream) {
+        g_pw.pw_stream_destroy(p->stream);
+    }
+    if (p->core) {
+        g_pw.pw_core_disconnect(p->core);
+    }
+    if (p->context) {
+        g_pw.pw_context_destroy(p->context);
+    }
+    g_pw.pw_thread_loop_destroy(p->loop);
+    free(p);
 }

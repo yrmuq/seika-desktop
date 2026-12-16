@@ -15,8 +15,19 @@ mod imp {
         _private: [u8; 0],
     }
 
+    #[repr(C)]
+    struct SeikaPwMic {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct SeikaPwPlayout {
+        _private: [u8; 0],
+    }
+
     type VideoCb = unsafe extern "C" fn(u32, u32, u32, *const u8, *mut c_void);
     type AudioCb = unsafe extern "C" fn(*const f32, u32, u32, *mut c_void);
+    type PlayoutCb = unsafe extern "C" fn(*mut f32, u32, *mut c_void) -> u32;
     type AppCb = unsafe extern "C" fn(
         u32,
         *const c_char,
@@ -51,6 +62,12 @@ mod imp {
             userdata: *mut c_void,
         ) -> *mut SeikaPwAudio;
         fn seika_pw_stop_audio(a: *mut SeikaPwAudio);
+
+        fn seika_pw_start_mic(cb: AudioCb, userdata: *mut c_void) -> *mut SeikaPwMic;
+        fn seika_pw_stop_mic(m: *mut SeikaPwMic);
+
+        fn seika_pw_start_playout(cb: PlayoutCb, userdata: *mut c_void) -> *mut SeikaPwPlayout;
+        fn seika_pw_stop_playout(p: *mut SeikaPwPlayout);
     }
 
     pub fn is_available() -> bool {
@@ -59,6 +76,7 @@ mod imp {
 
     type BoxedVideoHandler = Box<dyn FnMut(u32, u32, u32, &[u8]) + Send + 'static>;
     type BoxedAudioHandler = Box<dyn FnMut(&[f32], u32, u32) + Send + 'static>;
+    type BoxedPlayoutHandler = Box<dyn FnMut(&mut [f32], u32) -> u32 + Send + 'static>;
 
     unsafe extern "C" fn video_trampoline(
         width: u32,
@@ -89,6 +107,20 @@ mod imp {
         let slice = unsafe { std::slice::from_raw_parts(samples, len) };
         let handler = unsafe { &mut *(userdata as *mut BoxedAudioHandler) };
         handler(slice, frames, channels);
+    }
+
+    unsafe extern "C" fn playout_trampoline(
+        out: *mut f32,
+        max_frames: u32,
+        userdata: *mut c_void,
+    ) -> u32 {
+        if out.is_null() || userdata.is_null() || max_frames == 0 {
+            return 0;
+        }
+        let len = (max_frames as usize).saturating_mul(2);
+        let slice = unsafe { std::slice::from_raw_parts_mut(out, len) };
+        let handler = unsafe { &mut *(userdata as *mut BoxedPlayoutHandler) };
+        handler(slice, max_frames).min(max_frames)
     }
 
     unsafe extern "C" fn app_list_trampoline(
@@ -264,6 +296,87 @@ mod imp {
         }
     }
 
+    pub struct PwMicStream {
+        raw: *mut SeikaPwMic,
+        handler: *mut BoxedAudioHandler,
+    }
+
+    unsafe impl Send for PwMicStream {}
+
+    impl PwMicStream {
+        pub fn start<F>(handler: F) -> Result<Self, String>
+        where
+            F: FnMut(&[f32], u32, u32) + Send + 'static,
+        {
+            if !is_available() {
+                return Err("libpipewire-0.3.so.0 is not available on this system".to_string());
+            }
+            let boxed: Box<BoxedAudioHandler> = Box::new(Box::new(handler));
+            let handler_ptr = Box::into_raw(boxed);
+            let raw = unsafe { seika_pw_start_mic(audio_trampoline, handler_ptr as *mut c_void) };
+            if raw.is_null() {
+                unsafe {
+                    drop(Box::from_raw(handler_ptr));
+                }
+                return Err("Failed to start PipeWire microphone capture stream".to_string());
+            }
+            Ok(Self {
+                raw,
+                handler: handler_ptr,
+            })
+        }
+    }
+
+    impl Drop for PwMicStream {
+        fn drop(&mut self) {
+            unsafe {
+                seika_pw_stop_mic(self.raw);
+                drop(Box::from_raw(self.handler));
+            }
+        }
+    }
+
+    pub struct PwPlayoutStream {
+        raw: *mut SeikaPwPlayout,
+        handler: *mut BoxedPlayoutHandler,
+    }
+
+    unsafe impl Send for PwPlayoutStream {}
+
+    impl PwPlayoutStream {
+        pub fn start<F>(handler: F) -> Result<Self, String>
+        where
+            F: FnMut(&mut [f32], u32) -> u32 + Send + 'static,
+        {
+            if !is_available() {
+                return Err("libpipewire-0.3.so.0 is not available on this system".to_string());
+            }
+            let boxed: Box<BoxedPlayoutHandler> = Box::new(Box::new(handler));
+            let handler_ptr = Box::into_raw(boxed);
+            let raw =
+                unsafe { seika_pw_start_playout(playout_trampoline, handler_ptr as *mut c_void) };
+            if raw.is_null() {
+                unsafe {
+                    drop(Box::from_raw(handler_ptr));
+                }
+                return Err("Failed to start PipeWire audio playout stream".to_string());
+            }
+            Ok(Self {
+                raw,
+                handler: handler_ptr,
+            })
+        }
+    }
+
+    impl Drop for PwPlayoutStream {
+        fn drop(&mut self) {
+            unsafe {
+                seika_pw_stop_playout(self.raw);
+                drop(Box::from_raw(self.handler));
+            }
+        }
+    }
+
     pub fn list_audio_apps() -> Vec<AudioAppInfo> {
         if !is_available() {
             return Vec::new();
@@ -351,10 +464,34 @@ mod imp {
         }
     }
 
+    pub struct PwMicStream;
+
+    impl PwMicStream {
+        pub fn start<F>(_handler: F) -> Result<Self, String>
+        where
+            F: FnMut(&[f32], u32, u32) + Send + 'static,
+        {
+            Err("PipeWire mic capture is not compiled into this build".to_string())
+        }
+    }
+
+    pub struct PwPlayoutStream;
+
+    impl PwPlayoutStream {
+        pub fn start<F>(_handler: F) -> Result<Self, String>
+        where
+            F: FnMut(&mut [f32], u32) -> u32 + Send + 'static,
+        {
+            Err("PipeWire audio playout is not compiled into this build".to_string())
+        }
+    }
+
     pub fn list_audio_apps() -> Vec<AudioAppInfo> {
         Vec::new()
     }
 }
 
 #[allow(unused_imports)]
-pub use imp::{PwAudioStream, PwVideoStream, is_available, list_audio_apps};
+pub use imp::{
+    PwAudioStream, PwMicStream, PwPlayoutStream, PwVideoStream, is_available, list_audio_apps,
+};
