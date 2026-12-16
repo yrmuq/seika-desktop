@@ -21,8 +21,11 @@ use seika_core::models::{
     AuthChallenge, AuthSession, BotInfo, CallJoinInfo, ChatMessage, ChatSummary, GroupVote,
     ServerMeta, UserInfo, WsEvent,
 };
-use seika_media::rtc::{CallSnapshot, LiveCallSession};
-use seika_media::{AudioSettings, ScreenQualityPreset};
+use seika_media::rtc::{
+    AudioAppInfo, CallSnapshot, CaptureSourceInfo, LiveCallSession, ScreenAudioTarget,
+    ScreenShareMode, ScreenShareRequest, SharedVideoFrames, list_audio_apps, list_capture_sources,
+};
+use seika_media::{AudioSettings, DisplayBackend, ScreenQualityPreset, detect_display_backend};
 use smallvec::smallvec;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -103,6 +106,7 @@ pub(crate) enum ActiveModal {
     BotProfile,
     Settings,
     Profile,
+    ScreenShare,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,10 +302,23 @@ pub struct SeikaApp {
 
     // Live WebRTC call & GPU video rendering state
     pub(crate) active_call: Option<CallJoinInfo>,
-    pub(crate) live_session: Option<LiveCallSession>,
+    pub(crate) live_session: Option<Arc<tokio::sync::Mutex<Option<LiveCallSession>>>>,
+    call_snapshot_shared: Option<Arc<std::sync::Mutex<CallSnapshot>>>,
+    call_frames_shared: Option<SharedVideoFrames>,
     pub(crate) call_snapshot: CallSnapshot,
     pub(crate) video_tiles: HashMap<String, RenderedVideoTile>,
     retired_images: Vec<Arc<RenderImage>>,
+
+    // Screen share picker & async capture state
+    pub(crate) screen_share_mode: ScreenShareMode,
+    pub(crate) screen_share_audio: bool,
+    pub(crate) screen_audio_target: ScreenAudioTarget,
+    pub(crate) screen_audio_dropdown_open: bool,
+    pub(crate) screen_sources: Vec<CaptureSourceInfo>,
+    pub(crate) selected_screen_source_id: Option<u64>,
+    pub(crate) audio_apps: Vec<AudioAppInfo>,
+    pub(crate) pending_screen_rx: Option<oneshot::Receiver<Result<(), String>>>,
+    pending_sources_rx: Option<oneshot::Receiver<(Vec<CaptureSourceInfo>, Vec<AudioAppInfo>)>>,
 }
 
 impl SeikaApp {
@@ -459,9 +476,20 @@ impl SeikaApp {
             show_owner_leave_prompt: false,
             active_call: None,
             live_session: None,
+            call_snapshot_shared: None,
+            call_frames_shared: None,
             call_snapshot: CallSnapshot::default(),
             video_tiles: HashMap::new(),
             retired_images: Vec::new(),
+            screen_share_mode: ScreenShareMode::Screen,
+            screen_share_audio: true,
+            screen_audio_target: ScreenAudioTarget::Auto,
+            screen_audio_dropdown_open: false,
+            screen_sources: Vec::new(),
+            selected_screen_source_id: None,
+            audio_apps: Vec::new(),
+            pending_screen_rx: None,
+            pending_sources_rx: None,
         };
         let mut app = app_init;
         app.try_restore_session();
@@ -616,7 +644,10 @@ impl SeikaApp {
                         CallConnectResult::Connected { call, session } => {
                             let session = *session;
                             self.call_snapshot = session.snapshot();
-                            self.live_session = Some(session);
+                            self.call_snapshot_shared = Some(session.shared_snapshot());
+                            self.call_frames_shared = Some(session.shared_frames());
+                            self.live_session =
+                                Some(Arc::new(tokio::sync::Mutex::new(Some(session))));
                             self.active_call = Some(*call);
                             self.incoming_call = None;
                             self.error_banner = None;
@@ -641,6 +672,51 @@ impl SeikaApp {
             }
         }
 
+        // -0.5. Poll async screen/audio source discovery & screen-share start result
+        if let Some(rx) = self.pending_sources_rx.as_mut() {
+            match rx.try_recv() {
+                Ok((sources, apps)) => {
+                    self.pending_sources_rx = None;
+                    self.screen_sources = sources;
+                    if !self
+                        .selected_screen_source_id
+                        .map(|id| self.screen_sources.iter().any(|s| s.id == id))
+                        .unwrap_or(false)
+                    {
+                        self.selected_screen_source_id = self.screen_sources.first().map(|s| s.id);
+                    }
+                    self.audio_apps = apps;
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Closed) => {
+                    self.pending_sources_rx = None;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(rx) = self.pending_screen_rx.as_mut() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.pending_screen_rx = None;
+                    if let Err(e) = res
+                        && !e.to_ascii_lowercase().contains("cancel")
+                    {
+                        self.error_banner = Some(
+                            self.i18n
+                                .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
+                        );
+                    }
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Closed) => {
+                    self.pending_screen_rx = None;
+                    changed = true;
+                }
+            }
+        }
+
         // 0. Keep access token fresh during long sessions
         if self.session.is_some() {
             self.maybe_refresh_access_token();
@@ -658,19 +734,32 @@ impl SeikaApp {
             self.apply_ws_event(ev);
         }
 
-        // 2. Refresh live LiveKit snapshot and video/screen frames
-        if let Some(session) = &self.live_session {
-            let snap = session.snapshot();
+        // 2. Refresh live LiveKit snapshot and video/screen frames (lock-free from async tasks)
+        if let Some(snap_arc) = &self.call_snapshot_shared {
+            let snap = snap_arc.lock().map(|s| s.clone()).unwrap_or_default();
             if snap.connected != self.call_snapshot.connected
                 || snap.participants.len() != self.call_snapshot.participants.len()
                 || snap.status_text != self.call_snapshot.status_text
                 || snap.error_text != self.call_snapshot.error_text
+                || snap.screen_sharing != self.call_snapshot.screen_sharing
+                || snap.screen_audio_enabled != self.call_snapshot.screen_audio_enabled
+                || snap.cam_enabled != self.call_snapshot.cam_enabled
+                || snap.mic_enabled != self.call_snapshot.mic_enabled
+                || snap.active_preset != self.call_snapshot.active_preset
             {
                 changed = true;
             }
             self.call_snapshot = snap;
-
-            let latest = session.latest_frames();
+        }
+        if let Some(frames_arc) = &self.call_frames_shared {
+            let latest = frames_arc
+                .lock()
+                .map(|m| {
+                    let mut list: Vec<_> = m.values().cloned().collect();
+                    list.sort_by(|a, b| b.is_screen.cmp(&a.is_screen).then(a.id.cmp(&b.id)));
+                    list
+                })
+                .unwrap_or_default();
             let active_ids: Vec<String> = latest.iter().map(|f| f.id.clone()).collect();
             let stale_keys: Vec<String> = self
                 .video_tiles
@@ -833,17 +922,13 @@ impl SeikaApp {
         self.screen_preset = preset;
         self.config.screen_preset = preset.id().to_string();
         let _ = self.config.save();
-        if self.call_snapshot.screen_sharing
-            && let Some(session) = self.live_session.as_mut()
-        {
-            if let Err(e) = self.rt.block_on(session.set_screen_sharing(true, preset)) {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
-                );
-            } else {
-                self.call_snapshot = session.snapshot();
-            }
+        if let Some(session_arc) = self.live_session.clone() {
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.as_mut() {
+                    session.set_screen_preset_live(preset);
+                }
+            });
         }
     }
 
@@ -852,13 +937,13 @@ impl SeikaApp {
         self.config.studio_audio = bitrate_kbps >= 256;
         self.audio.bitrate_kbps = bitrate_kbps;
         let _ = self.config.save();
-        if let Some(session) = self.live_session.as_mut()
-            && let Err(e) = self.rt.block_on(session.set_audio_bitrate(bitrate_kbps))
-        {
-            self.error_banner = Some(
-                self.i18n
-                    .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
-            );
+        if let Some(session_arc) = self.live_session.clone() {
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.as_mut() {
+                    let _ = session.set_audio_bitrate(bitrate_kbps).await;
+                }
+            });
         }
     }
 
@@ -868,8 +953,13 @@ impl SeikaApp {
         self.config.noise_suppression = clamped > 0;
         self.audio.noise_suppression_level = clamped;
         self.audio.noise_suppression = clamped > 0;
-        if let Some(session) = self.live_session.as_mut() {
-            session.set_noise_suppression_level(clamped);
+        if let Some(session_arc) = self.live_session.clone() {
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.as_mut() {
+                    session.set_noise_suppression_level(clamped);
+                }
+            });
         }
     }
 
@@ -877,8 +967,13 @@ impl SeikaApp {
         let clamped = percent.min(200);
         self.config.mic_volume = clamped;
         self.audio.mic_volume_percent = clamped;
-        if let Some(session) = self.live_session.as_mut() {
-            session.set_mic_volume(clamped);
+        if let Some(session_arc) = self.live_session.clone() {
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.as_mut() {
+                    session.set_mic_volume(clamped);
+                }
+            });
         }
     }
 
@@ -2439,6 +2534,7 @@ impl SeikaApp {
     pub(crate) fn close_modal(&mut self) {
         self.active_modal = None;
         self.open_settings_dropdown = None;
+        self.screen_audio_dropdown_open = false;
         self.color_picker_target = None;
         self.dragging_color = None;
         self.editing_inline = None;
@@ -2791,13 +2887,24 @@ impl SeikaApp {
 
     pub(crate) fn leave_active_call(&mut self) {
         self.pending_call_rx = None;
-        if let Some(session) = self.live_session.take() {
-            self.rt.spawn(session.disconnect());
+        self.pending_screen_rx = None;
+        self.call_snapshot_shared = None;
+        self.call_frames_shared = None;
+        if let Some(session_arc) = self.live_session.take() {
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.take() {
+                    session.disconnect().await;
+                }
+            });
         }
         for (_, tile) in self.video_tiles.drain() {
             self.retired_images.push(tile.image);
         }
         self.call_snapshot = CallSnapshot::default();
+        if self.active_modal == Some(ActiveModal::ScreenShare) {
+            self.close_modal();
+        }
         if let (Some(client), Some(call)) = (self.client.clone(), self.active_call.take()) {
             self.rt.spawn(async move {
                 let _ = client.leave_call(call.chat_id).await;
@@ -2806,39 +2913,121 @@ impl SeikaApp {
     }
 
     pub(crate) fn toggle_mic(&mut self) {
-        if let Some(session) = &self.live_session {
+        if let Some(session_arc) = self.live_session.clone() {
             let next = !self.call_snapshot.mic_enabled;
-            session.set_mic_enabled(next);
-            self.call_snapshot = session.snapshot();
+            self.call_snapshot.mic_enabled = next;
+            self.rt.spawn(async move {
+                let guard = session_arc.lock().await;
+                if let Some(session) = guard.as_ref() {
+                    session.set_mic_enabled(next);
+                }
+            });
         }
     }
 
     pub(crate) fn toggle_cam(&mut self) {
-        if let Some(session) = self.live_session.as_mut() {
+        if let Some(session_arc) = self.live_session.clone() {
             let next = !self.call_snapshot.cam_enabled;
-            if let Err(e) = self.rt.block_on(session.set_cam_enabled(next)) {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
-                );
-            }
-            self.call_snapshot = session.snapshot();
+            let (tx, rx) = oneshot::channel();
+            self.pending_screen_rx = Some(rx);
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                let res = if let Some(session) = guard.as_mut() {
+                    session.set_cam_enabled(next).await
+                } else {
+                    Ok(())
+                };
+                let _ = tx.send(res);
+            });
         }
     }
 
-    pub(crate) fn toggle_screen_share(&mut self) {
-        if let Some(session) = self.live_session.as_mut() {
-            let next = !self.call_snapshot.screen_sharing;
-            if let Err(e) = self
-                .rt
-                .block_on(session.set_screen_sharing(next, self.screen_preset))
-            {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
-                );
+    pub(crate) fn is_wayland_session(&self) -> bool {
+        detect_display_backend() == DisplayBackend::Wayland
+    }
+
+    pub(crate) fn open_screen_share_modal(&mut self) {
+        self.plus_menu_open = false;
+        self.screen_audio_dropdown_open = false;
+        self.active_modal = Some(ActiveModal::ScreenShare);
+        self.refresh_screen_share_sources();
+    }
+
+    pub(crate) fn set_screen_share_mode(&mut self, mode: ScreenShareMode) {
+        if self.screen_share_mode != mode {
+            self.screen_share_mode = mode;
+            self.selected_screen_source_id = None;
+            self.screen_audio_dropdown_open = false;
+            if mode == ScreenShareMode::Screen {
+                self.screen_audio_target = ScreenAudioTarget::System;
+            } else {
+                self.screen_audio_target = ScreenAudioTarget::Auto;
             }
-            self.call_snapshot = session.snapshot();
+            self.refresh_screen_share_sources();
+        }
+    }
+
+    pub(crate) fn refresh_screen_share_sources(&mut self) {
+        let mode = self.screen_share_mode;
+        let (tx, rx) = oneshot::channel();
+        self.pending_sources_rx = Some(rx);
+        self.rt.spawn_blocking(move || {
+            let sources = list_capture_sources(mode);
+            let apps = list_audio_apps();
+            let _ = tx.send((sources, apps));
+        });
+    }
+
+    pub(crate) fn confirm_start_screen_share(&mut self) {
+        let Some(session_arc) = self.live_session.clone() else {
+            return;
+        };
+        let selected_source = self
+            .selected_screen_source_id
+            .and_then(|id| self.screen_sources.iter().find(|s| s.id == id))
+            .cloned();
+        let req = ScreenShareRequest {
+            mode: self.screen_share_mode,
+            source_id: selected_source.as_ref().map(|s| s.id),
+            source_title: selected_source.as_ref().map(|s| s.title.clone()),
+            source_pid: selected_source.as_ref().and_then(|s| s.pid),
+            preset: self.screen_preset,
+            capture_audio: self.screen_share_audio,
+            audio_target: if self.screen_share_mode == ScreenShareMode::Screen {
+                ScreenAudioTarget::System
+            } else {
+                self.screen_audio_target.clone()
+            },
+        };
+        self.close_modal();
+        let (tx, rx) = oneshot::channel();
+        self.pending_screen_rx = Some(rx);
+        self.rt.spawn(async move {
+            let mut guard = session_arc.lock().await;
+            let res = if let Some(session) = guard.as_mut() {
+                session.start_screen_sharing(req).await
+            } else {
+                Err("Call session ended".to_string())
+            };
+            let _ = tx.send(res);
+        });
+    }
+
+    pub(crate) fn toggle_screen_share(&mut self) {
+        if self.live_session.is_none() {
+            return;
+        }
+        if self.call_snapshot.screen_sharing {
+            if let Some(session_arc) = self.live_session.clone() {
+                self.rt.spawn(async move {
+                    let mut guard = session_arc.lock().await;
+                    if let Some(session) = guard.as_mut() {
+                        session.stop_screen_sharing().await;
+                    }
+                });
+            }
+        } else {
+            self.open_screen_share_modal();
         }
     }
 

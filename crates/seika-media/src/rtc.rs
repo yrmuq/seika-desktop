@@ -3,6 +3,55 @@ use std::sync::{Arc, Mutex};
 
 use crate::ScreenQualityPreset;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenShareMode {
+    Screen,
+    Window,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureSourceInfo {
+    pub id: u64,
+    pub title: String,
+    pub mode: ScreenShareMode,
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioAppInfo {
+    pub node_id: u32,
+    pub serial: String,
+    pub pid: u32,
+    pub app_name: String,
+    pub binary: String,
+    pub media_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenAudioTarget {
+    /// Capture all desktop audio except Seika itself.
+    System,
+    /// Capture audio only from a specific app / window.
+    App {
+        pid: Option<u32>,
+        serial: Option<String>,
+        app_name: Option<String>,
+    },
+    /// Automatic: Screen -> System; Window -> match window PID or PipeWire title.
+    Auto,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenShareRequest {
+    pub mode: ScreenShareMode,
+    pub source_id: Option<u64>,
+    pub source_title: Option<String>,
+    pub source_pid: Option<u32>,
+    pub preset: ScreenQualityPreset,
+    pub capture_audio: bool,
+    pub audio_target: ScreenAudioTarget,
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoTileFrame {
     pub id: String,
@@ -33,6 +82,8 @@ pub struct CallSnapshot {
     pub mic_enabled: bool,
     pub cam_enabled: bool,
     pub screen_sharing: bool,
+    pub screen_audio_enabled: bool,
+    pub screen_mode: ScreenShareMode,
     pub active_preset: ScreenQualityPreset,
     pub status_text: String,
     pub error_text: Option<String>,
@@ -48,6 +99,8 @@ impl Default for CallSnapshot {
             mic_enabled: true,
             cam_enabled: false,
             screen_sharing: false,
+            screen_audio_enabled: false,
+            screen_mode: ScreenShareMode::Screen,
             active_preset: ScreenQualityPreset::High,
             status_text: "Idle".to_string(),
             error_text: None,
@@ -61,10 +114,16 @@ pub type SharedVideoFrames = Arc<Mutex<HashMap<String, VideoTileFrame>>>;
 mod live {
     use std::borrow::Cow;
     use std::collections::{HashMap, VecDeque};
+    use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use ashpd::desktop::PersistMode;
+    use ashpd::desktop::screencast::{
+        CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+        StartCastOptions,
+    };
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -83,8 +142,8 @@ mod live {
     };
     use livekit::webrtc::native::yuv_helper;
     use livekit::webrtc::prelude::{
-        AudioFrame, AudioSourceOptions, I420Buffer, RtcAudioSource, RtcVideoSource,
-        VideoFormatType, VideoFrame, VideoResolution, VideoRotation,
+        AudioFrame, AudioSourceOptions, I420Buffer, RtcAudioSource, RtcVideoSource, VideoFrame,
+        VideoResolution, VideoRotation,
     };
     use livekit::webrtc::video_source::native::NativeVideoSource;
     use livekit::webrtc::video_stream::native::NativeVideoStream;
@@ -96,26 +155,41 @@ mod live {
     use v4l::video::Capture;
     use v4l::{Device as V4lDevice, FourCC};
 
-    use super::{CallParticipantInfo, CallSnapshot, SharedVideoFrames, VideoTileFrame};
+    use super::{
+        AudioAppInfo, CallParticipantInfo, CallSnapshot, CaptureSourceInfo, ScreenAudioTarget,
+        ScreenShareMode, ScreenShareRequest, SharedVideoFrames, VideoTileFrame,
+    };
+    use crate::pipewire::{self, PwAudioStream, PwVideoStream};
     use crate::{AudioSettings, DisplayBackend, ScreenQualityPreset, detect_display_backend};
 
     const AUDIO_SAMPLE_RATE: u32 = 48_000;
     const AUDIO_CHANNELS: u32 = 2;
     const MIC_CHANNELS: u32 = 1;
-    const MAX_MIXER_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize) * (AUDIO_CHANNELS as usize) / 2;
+    const MAX_TRACK_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize) * (AUDIO_CHANNELS as usize) / 2;
 
     static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    type SharedAudioMixer = Arc<Mutex<HashMap<String, VecDeque<i16>>>>;
 
     struct StopHandle {
         stop: Arc<AtomicBool>,
         track_sid: Option<TrackSid>,
         task: Option<JoinHandle<()>>,
         thread: Option<std::thread::JoinHandle<()>>,
+        pw_video: Option<PwVideoStream>,
+        pw_audio: Option<PwAudioStream>,
+        portal_close: Option<oneshot::Sender<()>>,
     }
 
     impl StopHandle {
         async fn shutdown(mut self, room: &Room) {
             self.stop.store(true, Ordering::Relaxed);
+            // Stop PipeWire loops first so callbacks cannot fire into aborted tasks.
+            drop(self.pw_video.take());
+            drop(self.pw_audio.take());
+            if let Some(close_tx) = self.portal_close.take() {
+                let _ = close_tx.send(());
+            }
             if let Some(task) = self.task.take() {
                 task.abort();
                 let _ = task.await;
@@ -132,6 +206,67 @@ mod live {
         }
     }
 
+    pub fn list_capture_sources(mode: ScreenShareMode) -> Vec<CaptureSourceInfo> {
+        if detect_display_backend() == DisplayBackend::Wayland {
+            return Vec::new();
+        }
+        let source_type = match mode {
+            ScreenShareMode::Screen => DesktopCaptureSourceType::Screen,
+            ScreenShareMode::Window => DesktopCaptureSourceType::Window,
+        };
+        let mut dc_opts = DesktopCapturerOptions::new(source_type);
+        dc_opts.set_include_cursor(true);
+        let Some(capturer) = DesktopCapturer::new(dc_opts) else {
+            return Vec::new();
+        };
+
+        capturer
+            .get_source_list()
+            .into_iter()
+            .enumerate()
+            .map(|(idx, src)| {
+                let id = src.id();
+                let raw_title = src.title();
+                let title = if raw_title.trim().is_empty() {
+                    match mode {
+                        ScreenShareMode::Screen => format!("Display {}", idx + 1),
+                        ScreenShareMode::Window => format!("Window {id}"),
+                    }
+                } else {
+                    raw_title
+                };
+                let pid = if mode == ScreenShareMode::Window {
+                    query_x11_window_pid(id)
+                } else {
+                    None
+                };
+                CaptureSourceInfo {
+                    id,
+                    title,
+                    mode,
+                    pid,
+                }
+            })
+            .collect()
+    }
+
+    pub fn list_audio_apps() -> Vec<AudioAppInfo> {
+        pipewire::list_audio_apps()
+    }
+
+    fn query_x11_window_pid(window_id: u64) -> Option<u32> {
+        let out = Command::new("xprop")
+            .args(["-id", &window_id.to_string(), "_NET_WM_PID"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let rhs = text.split('=').nth(1)?.trim();
+        rhs.parse::<u32>().ok().filter(|&pid| pid > 0)
+    }
+
     pub struct LiveCallSession {
         room: Arc<Room>,
         room_events_task: JoinHandle<()>,
@@ -143,6 +278,8 @@ mod live {
         mic_handle: Option<StopHandle>,
         cam_handle: Option<StopHandle>,
         screen_handle: Option<StopHandle>,
+        screen_audio_handle: Option<StopHandle>,
+        active_screen_preset: Arc<Mutex<ScreenQualityPreset>>,
         frames: SharedVideoFrames,
         snapshot: Arc<Mutex<CallSnapshot>>,
         playout_thread: Option<std::thread::JoinHandle<()>>,
@@ -194,6 +331,8 @@ mod live {
                 mic_enabled: true,
                 cam_enabled: false,
                 screen_sharing: false,
+                screen_audio_enabled: false,
+                screen_mode: ScreenShareMode::Screen,
                 active_preset: initial_preset,
                 status_text: if e2ee_active {
                     "Connected (E2EE active)".to_string()
@@ -204,14 +343,13 @@ mod live {
             }));
 
             let audio_stop = Arc::new(AtomicBool::new(false));
-            let mixer_buf: Arc<Mutex<VecDeque<i16>>> =
-                Arc::new(Mutex::new(VecDeque::with_capacity(MAX_MIXER_SAMPLES)));
+            let mixer_tracks: SharedAudioMixer = Arc::new(Mutex::new(HashMap::new()));
 
-            let playout_thread = start_audio_playout(mixer_buf.clone(), audio_stop.clone());
+            let playout_thread = start_audio_playout(mixer_tracks.clone(), audio_stop.clone());
 
             let ev_frames = frames.clone();
             let ev_snapshot = snapshot.clone();
-            let ev_mixer = mixer_buf.clone();
+            let ev_mixer = mixer_tracks.clone();
             let ev_audio_stop = audio_stop.clone();
 
             let room_events_task = tokio::spawn(async move {
@@ -238,11 +376,15 @@ mod live {
                         }
                         RoomEvent::ParticipantDisconnected(p) => {
                             let id = p.identity().0.clone();
+                            let prefix = format!("{id}:");
                             if let Ok(mut s) = ev_snapshot.lock() {
                                 s.participants.retain(|x| x.identity != id);
                             }
                             if let Ok(mut f) = ev_frames.lock() {
-                                f.retain(|k, _| !k.starts_with(&format!("{id}:")));
+                                f.retain(|k, _| !k.starts_with(&prefix));
+                            }
+                            if let Ok(mut m) = ev_mixer.lock() {
+                                m.retain(|k, _| !k.starts_with(&prefix));
                             }
                         }
                         RoomEvent::TrackSubscribed {
@@ -259,6 +401,7 @@ mod live {
                             let source = publication.source();
                             match track {
                                 RemoteTrack::Audio(audio_track) => {
+                                    let track_key = format!("{pid}:{}", publication.sid());
                                     if let Ok(mut s) = ev_snapshot.lock() {
                                         if let Some(entry) =
                                             s.participants.iter_mut().find(|x| x.identity == pid)
@@ -286,14 +429,22 @@ mod live {
                                             if stop_flag.load(Ordering::Relaxed) {
                                                 break;
                                             }
-                                            if let Ok(mut q) = mixer.lock() {
+                                            if let Ok(mut map) = mixer.lock() {
+                                                let q = map
+                                                    .entry(track_key.clone())
+                                                    .or_insert_with(|| {
+                                                        VecDeque::with_capacity(MAX_TRACK_SAMPLES)
+                                                    });
                                                 for &sample in frame.data.iter() {
-                                                    if q.len() >= MAX_MIXER_SAMPLES {
+                                                    if q.len() >= MAX_TRACK_SAMPLES {
                                                         q.pop_front();
                                                     }
                                                     q.push_back(sample);
                                                 }
                                             }
+                                        }
+                                        if let Ok(mut map) = mixer.lock() {
+                                            map.remove(&track_key);
                                         }
                                     });
                                 }
@@ -318,7 +469,7 @@ mod live {
                                             });
                                         }
                                     }
-                                    let tile_id = format!(
+                                    let key = format!(
                                         "{pid}:{}",
                                         if is_screen { "screen" } else { "cam" }
                                     );
@@ -332,26 +483,33 @@ mod live {
                                     let frames_ref = ev_frames.clone();
                                     tokio::spawn(async move {
                                         while let Some(frame) = stream.next().await {
-                                            let w = frame.buffer.width();
-                                            let h = frame.buffer.height();
+                                            let i420 = frame.buffer.to_i420();
+                                            let w = i420.width();
+                                            let h = i420.height();
                                             if w == 0 || h == 0 {
                                                 continue;
                                             }
-                                            let stride = w * 4;
-                                            let mut bgra = vec![0u8; (stride * h) as usize];
-                                            frame.buffer.to_argb(
-                                                VideoFormatType::BGRA,
+                                            let (y, u, v) = i420.data();
+                                            let (sy, su, sv) = i420.strides();
+                                            let mut bgra = vec![0u8; (w * h * 4) as usize];
+                                            yuv_helper::i420_to_argb(
+                                                y,
+                                                sy,
+                                                u,
+                                                su,
+                                                v,
+                                                sv,
                                                 &mut bgra,
-                                                stride,
+                                                w * 4,
                                                 w as i32,
                                                 h as i32,
                                             );
                                             let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
                                             if let Ok(mut map) = frames_ref.lock() {
                                                 map.insert(
-                                                    tile_id.clone(),
+                                                    key.clone(),
                                                     VideoTileFrame {
-                                                        id: tile_id.clone(),
+                                                        id: key.clone(),
                                                         label: label.clone(),
                                                         is_screen,
                                                         width: w,
@@ -361,6 +519,9 @@ mod live {
                                                     },
                                                 );
                                             }
+                                        }
+                                        if let Ok(mut map) = frames_ref.lock() {
+                                            map.remove(&key);
                                         }
                                     });
                                 }
@@ -372,18 +533,34 @@ mod live {
                             ..
                         } => {
                             let pid = participant.identity().0.clone();
-                            let is_screen =
-                                matches!(publication.source(), TrackSource::Screenshare);
-                            let tile_id =
-                                format!("{pid}:{}", if is_screen { "screen" } else { "cam" });
-                            if let Ok(mut map) = ev_frames.lock() {
-                                map.remove(&tile_id);
+                            let source = publication.source();
+                            let audio_key = format!("{pid}:{}", publication.sid());
+                            if let Ok(mut m) = ev_mixer.lock() {
+                                m.remove(&audio_key);
+                            }
+                            if let Ok(mut f) = ev_frames.lock() {
+                                if matches!(source, TrackSource::Screenshare) {
+                                    f.remove(&format!("{pid}:screen"));
+                                } else if matches!(source, TrackSource::Camera) {
+                                    f.remove(&format!("{pid}:cam"));
+                                }
+                            }
+                            if let Ok(mut s) = ev_snapshot.lock()
+                                && let Some(entry) =
+                                    s.participants.iter_mut().find(|x| x.identity == pid)
+                            {
+                                match source {
+                                    TrackSource::Screenshare => entry.has_screen = false,
+                                    TrackSource::Camera => entry.has_video = false,
+                                    TrackSource::Microphone => entry.has_audio = false,
+                                    _ => {}
+                                }
                             }
                         }
-                        RoomEvent::Disconnected { reason } => {
+                        RoomEvent::Disconnected { .. } => {
                             if let Ok(mut s) = ev_snapshot.lock() {
                                 s.connected = false;
-                                s.status_text = format!("Disconnected ({reason:?})");
+                                s.status_text = "Disconnected".to_string();
                             }
                             break;
                         }
@@ -391,6 +568,27 @@ mod live {
                     }
                 }
             });
+
+            // Populate already-present participants
+            for (_, p) in room.remote_participants() {
+                let id = p.identity().0.clone();
+                let name = if p.name().is_empty() {
+                    id.clone()
+                } else {
+                    p.name()
+                };
+                if let Ok(mut s) = snapshot.lock()
+                    && !s.participants.iter().any(|x| x.identity == id)
+                {
+                    s.participants.push(CallParticipantInfo {
+                        identity: id,
+                        name,
+                        has_audio: false,
+                        has_video: false,
+                        has_screen: false,
+                    });
+                }
+            }
 
             let mic_enabled = Arc::new(AtomicBool::new(true));
             let mic_gain_x100 = Arc::new(AtomicU32::new(u32::from(
@@ -407,10 +605,9 @@ mod live {
             .await
             {
                 Ok(h) => Some(h),
-                Err(e) => {
-                    tracing::warn!(error = %e, "microphone unavailable, continuing listen-only");
+                Err(err) => {
                     if let Ok(mut s) = snapshot.lock() {
-                        s.error_text = Some(format!("SEIKA-DESK-4004: {e}"));
+                        s.error_text = Some(err);
                     }
                     None
                 }
@@ -427,6 +624,8 @@ mod live {
                 mic_handle,
                 cam_handle: None,
                 screen_handle: None,
+                screen_audio_handle: None,
+                active_screen_preset: Arc::new(Mutex::new(initial_preset)),
                 frames,
                 snapshot,
                 playout_thread: Some(playout_thread),
@@ -437,12 +636,19 @@ mod live {
             self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
         }
 
+        pub fn shared_snapshot(&self) -> Arc<Mutex<CallSnapshot>> {
+            self.snapshot.clone()
+        }
+
+        pub fn shared_frames(&self) -> SharedVideoFrames {
+            self.frames.clone()
+        }
+
         pub fn latest_frames(&self) -> Vec<VideoTileFrame> {
             self.frames
                 .lock()
                 .map(|m| {
                     let mut list: Vec<VideoTileFrame> = m.values().cloned().collect();
-                    // Sort screens first, then by id for deterministic layout
                     list.sort_by(|a, b| b.is_screen.cmp(&a.is_screen).then(a.id.cmp(&b.id)));
                     list
                 })
@@ -468,6 +674,15 @@ mod live {
             self.audio_settings.noise_suppression_level = clamped;
             self.audio_settings.noise_suppression = clamped > 0;
             self.ns_level.store(clamped, Ordering::Relaxed);
+        }
+
+        pub fn set_screen_preset_live(&mut self, preset: ScreenQualityPreset) {
+            if let Ok(mut p) = self.active_screen_preset.lock() {
+                *p = preset;
+            }
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.active_preset = preset;
+            }
         }
 
         pub async fn set_audio_bitrate(&mut self, bitrate_kbps: u32) -> Result<(), String> {
@@ -514,36 +729,75 @@ mod live {
             Ok(())
         }
 
-        pub async fn set_screen_sharing(
-            &mut self,
-            enabled: bool,
-            preset: ScreenQualityPreset,
-        ) -> Result<(), String> {
+        pub async fn stop_screen_sharing(&mut self) {
+            if let Some(h) = self.screen_audio_handle.take() {
+                h.shutdown(&self.room).await;
+            }
             if let Some(h) = self.screen_handle.take() {
                 h.shutdown(&self.room).await;
             }
             if let Ok(mut f) = self.frames.lock() {
                 f.remove("local:screen");
             }
-            if !enabled {
-                if let Ok(mut s) = self.snapshot.lock() {
-                    s.screen_sharing = false;
-                }
-                return Ok(());
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.screen_sharing = false;
+                s.screen_audio_enabled = false;
+            }
+        }
+
+        pub async fn start_screen_sharing(
+            &mut self,
+            req: ScreenShareRequest,
+        ) -> Result<(), String> {
+            self.stop_screen_sharing().await;
+            if let Ok(mut p) = self.active_screen_preset.lock() {
+                *p = req.preset;
             }
 
-            let handle =
-                start_screen_publisher(self.room.clone(), self.frames.clone(), preset).await?;
-            self.screen_handle = Some(handle);
+            let (video_handle, detected_title) = start_screen_publisher(
+                self.room.clone(),
+                self.frames.clone(),
+                &req,
+                self.active_screen_preset.clone(),
+            )
+            .await?;
+
+            let mut audio_active = false;
+            let mut audio_warning: Option<String> = None;
+            if req.capture_audio {
+                match start_screen_audio_publisher(
+                    self.room.clone(),
+                    &req,
+                    detected_title.as_deref(),
+                )
+                .await
+                {
+                    Ok(ah) => {
+                        self.screen_audio_handle = Some(ah);
+                        audio_active = true;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "screen audio capture unavailable");
+                        audio_warning = Some(e);
+                    }
+                }
+            }
+
+            self.screen_handle = Some(video_handle);
             if let Ok(mut s) = self.snapshot.lock() {
                 s.screen_sharing = true;
-                s.active_preset = preset;
-                s.error_text = None;
+                s.screen_audio_enabled = audio_active;
+                s.screen_mode = req.mode;
+                s.active_preset = req.preset;
+                s.error_text = audio_warning;
             }
             Ok(())
         }
 
         pub async fn disconnect(mut self) {
+            if let Some(h) = self.screen_audio_handle.take() {
+                h.shutdown(&self.room).await;
+            }
             if let Some(h) = self.screen_handle.take() {
                 h.shutdown(&self.room).await;
             }
@@ -566,7 +820,7 @@ mod live {
     }
 
     fn start_audio_playout(
-        mixer: Arc<Mutex<VecDeque<i16>>>,
+        mixer: SharedAudioMixer,
         stop: Arc<AtomicBool>,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
@@ -583,9 +837,15 @@ mod live {
             let stream = device.build_output_stream(
                 config,
                 move |data: &mut [f32], _| {
-                    if let Ok(mut q) = mixer.lock() {
+                    if let Ok(mut tracks) = mixer.lock() {
                         for out in data.iter_mut() {
-                            *out = q.pop_front().map(|s| f32::from(s) / 32768.0).unwrap_or(0.0);
+                            let mut acc: i32 = 0;
+                            for q in tracks.values_mut() {
+                                if let Some(sample) = q.pop_front() {
+                                    acc += i32::from(sample);
+                                }
+                            }
+                            *out = (acc.clamp(-32768, 32767) as f32) / 32768.0;
                         }
                     } else {
                         data.fill(0.0);
@@ -622,8 +882,6 @@ mod live {
             noise_suppression: ns_on,
         };
 
-        // Use 48 kHz mono for mic capture to prevent livekit-rust stereo SDP munging
-        // from causing libwebrtc BUNDLE payload-type 111 collisions in multi-peer calls.
         let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, MIC_CHANNELS, 200);
         let track = LocalAudioTrack::create_audio_track(
             "microphone",
@@ -753,15 +1011,367 @@ mod live {
             track_sid: Some(pub_res.sid()),
             task: Some(task),
             thread: Some(thread),
+            pw_video: None,
+            pw_audio: None,
+            portal_close: None,
         })
+    }
+
+    async fn start_screen_audio_publisher(
+        room: Arc<Room>,
+        req: &ScreenShareRequest,
+        detected_video_title: Option<&str>,
+    ) -> Result<StopHandle, String> {
+        if !pipewire::is_available() {
+            return Err("PipeWire audio capture unavailable".to_string());
+        }
+
+        let src_opts = AudioSourceOptions {
+            echo_cancellation: false,
+            auto_gain_control: false,
+            noise_suppression: false,
+        };
+        let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 200);
+        let track = LocalAudioTrack::create_audio_track(
+            "screen-audio",
+            RtcAudioSource::Native(source.clone()),
+        );
+
+        let chunk_samples = (AUDIO_SAMPLE_RATE / 100) as usize * (AUDIO_CHANNELS as usize);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+        let mut accum: Vec<i16> = Vec::with_capacity(chunk_samples * 2);
+
+        let audio_cb = move |samples: &[f32], _frames: u32, _channels: u32| {
+            for &s in samples {
+                accum.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+                if accum.len() >= chunk_samples {
+                    let packet: Vec<i16> = accum.drain(..chunk_samples).collect();
+                    let _ = tx.try_send(packet);
+                }
+            }
+        };
+
+        let pw_audio = match (&req.mode, &req.audio_target) {
+            (_, ScreenAudioTarget::System) | (ScreenShareMode::Screen, ScreenAudioTarget::Auto) => {
+                PwAudioStream::start_system_excluding_self(audio_cb)?
+            }
+            (
+                _,
+                ScreenAudioTarget::App {
+                    pid,
+                    serial,
+                    app_name,
+                },
+            ) => PwAudioStream::start_app(*pid, serial.as_deref(), app_name.as_deref(), audio_cb)?,
+            (ScreenShareMode::Window, ScreenAudioTarget::Auto) => {
+                let candidate_title = detected_video_title
+                    .filter(|s| !s.trim().is_empty())
+                    .or(req.source_title.as_deref());
+                if req.source_pid.is_some() || candidate_title.is_some() {
+                    PwAudioStream::start_app(req.source_pid, None, candidate_title, audio_cb)?
+                } else {
+                    // Wayland portal hid the window title/PID; fall back to system audio (excl. Seika)
+                    // rather than silent capture.
+                    PwAudioStream::start_system_excluding_self(audio_cb)?
+                }
+            }
+        };
+
+        let publish_opts = TrackPublishOptions {
+            source: TrackSource::ScreenshareAudio,
+            audio_encoding: Some(AudioEncoding {
+                max_bitrate: 256_000,
+            }),
+            dtx: false,
+            red: true,
+            ..Default::default()
+        };
+
+        let pub_res = room
+            .local_participant()
+            .publish_track(LocalTrack::Audio(track), publish_opts)
+            .await
+            .map_err(|e| format!("failed to publish screen audio: {e}"))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let task_stop = stop.clone();
+        let task = tokio::spawn(async move {
+            let samples_per_channel = AUDIO_SAMPLE_RATE / 100;
+            while let Some(pcm) = rx.recv().await {
+                if task_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let frame = AudioFrame {
+                    data: Cow::Owned(pcm),
+                    sample_rate: AUDIO_SAMPLE_RATE,
+                    num_channels: AUDIO_CHANNELS,
+                    samples_per_channel,
+                };
+                let _ = source.capture_frame(&frame).await;
+            }
+        });
+
+        Ok(StopHandle {
+            stop,
+            track_sid: Some(pub_res.sid()),
+            task: Some(task),
+            thread: None,
+            pw_video: None,
+            pw_audio: Some(pw_audio),
+            portal_close: None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_captured_bgra_frame(
+        w: u32,
+        h: u32,
+        stride: u32,
+        data: &[u8],
+        src_for_cb: &NativeVideoSource,
+        frames_for_cb: &SharedVideoFrames,
+        active_preset: &Arc<Mutex<ScreenQualityPreset>>,
+        last_preview: &mut Instant,
+    ) {
+        if w == 0 || h == 0 || stride == 0 {
+            return;
+        }
+        let preset = active_preset
+            .lock()
+            .map(|p| *p)
+            .unwrap_or(ScreenQualityPreset::High);
+        let spec = preset.spec();
+
+        let mut i420 = I420Buffer::new(w, h);
+        let (sy, su, sv) = i420.strides();
+        let (dy, du, dv) = i420.data_mut();
+        yuv_helper::argb_to_i420(data, stride, dy, sy, du, su, dv, sv, w as i32, h as i32);
+
+        let final_buf = match (spec.width, spec.height) {
+            (Some(tw), Some(th)) if w > tw || h > th => {
+                let scale = (f64::from(tw) / f64::from(w)).min(f64::from(th) / f64::from(h));
+                let sw = (((f64::from(w) * scale) as i32) & !1).max(2);
+                let sh = (((f64::from(h) * scale) as i32) & !1).max(2);
+                i420.scale(sw, sh)
+            }
+            _ => i420,
+        };
+
+        src_for_cb.capture_frame(&VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 0,
+            frame_metadata: None,
+            buffer: final_buf,
+        });
+
+        // Update local preview at ~30 FPS so UI stays crisp without extra allocation
+        if last_preview.elapsed() >= Duration::from_millis(33) {
+            *last_preview = Instant::now();
+            let row_bytes = (w * 4) as usize;
+            let mut bgra = Vec::with_capacity(row_bytes * (h as usize));
+            for y in 0..(h as usize) {
+                let start = y * (stride as usize);
+                if start + row_bytes <= data.len() {
+                    bgra.extend_from_slice(&data[start..start + row_bytes]);
+                }
+            }
+            if bgra.len() == row_bytes * (h as usize) {
+                let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut map) = frames_for_cb.lock() {
+                    map.insert(
+                        "local:screen".to_string(),
+                        VideoTileFrame {
+                            id: "local:screen".to_string(),
+                            label: format!("You (Screen · {})", preset.id()),
+                            is_screen: true,
+                            width: w,
+                            height: h,
+                            bgra,
+                            seq,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     async fn start_screen_publisher(
         room: Arc<Room>,
         frames: SharedVideoFrames,
-        preset: ScreenQualityPreset,
+        req: &ScreenShareRequest,
+        active_preset: Arc<Mutex<ScreenQualityPreset>>,
+    ) -> Result<(StopHandle, Option<String>), String> {
+        let display = detect_display_backend();
+        if display == DisplayBackend::Wayland {
+            return start_wayland_screen_publisher(room, frames, req, active_preset).await;
+        }
+        let handle = start_x11_screen_publisher(room, frames, req, active_preset).await?;
+        Ok((handle, req.source_title.clone()))
+    }
+
+    async fn start_wayland_screen_publisher(
+        room: Arc<Room>,
+        frames: SharedVideoFrames,
+        req: &ScreenShareRequest,
+        active_preset: Arc<Mutex<ScreenQualityPreset>>,
+    ) -> Result<(StopHandle, Option<String>), String> {
+        if !pipewire::is_available() {
+            return Err(
+                "PipeWire (libpipewire-0.3.so.0) is required for Wayland screen sharing"
+                    .to_string(),
+            );
+        }
+
+        // 1. Open XDG Desktop Portal ScreenCast session and let the user pick monitor/window
+        // BEFORE publishing any LiveKit track (so cancelling leaves the room clean).
+        let proxy = Screencast::new()
+            .await
+            .map_err(|e| format!("XDG ScreenCast portal unavailable: {e}"))?;
+        let session = proxy
+            .create_session(Default::default())
+            .await
+            .map_err(|e| format!("Failed to create portal session: {e}"))?;
+
+        let portal_sources = match req.mode {
+            ScreenShareMode::Screen => SourceType::MONITOR,
+            ScreenShareMode::Window => SourceType::WINDOW,
+        };
+        proxy
+            .select_sources(
+                &session,
+                SelectSourcesOptions::default()
+                    .set_cursor_mode(CursorMode::EMBEDDED)
+                    .set_sources(portal_sources)
+                    .set_multiple(false)
+                    .set_persist_mode(PersistMode::DoNot),
+            )
+            .await
+            .map_err(|e| format!("Portal select_sources failed: {e}"))?
+            .response()
+            .map_err(|e| format!("Portal select_sources rejected: {e}"))?;
+
+        let start_resp = proxy
+            .start(&session, None, StartCastOptions::default())
+            .await
+            .map_err(|e| format!("Portal start failed: {e}"))?
+            .response()
+            .map_err(|e| format!("Screen share cancelled: {e}"))?;
+
+        let Some(pw_stream_info) = start_resp.streams().first() else {
+            let _ = session.close().await;
+            return Err("No screen or window was selected".to_string());
+        };
+        let node_id = pw_stream_info.pipe_wire_node_id();
+        let (init_w, init_h) = pw_stream_info
+            .size()
+            .map(|(w, h)| (w.max(320) as u32, h.max(240) as u32))
+            .unwrap_or_else(|| {
+                let s = req.preset.spec();
+                (s.width.unwrap_or(1920), s.height.unwrap_or(1080))
+            });
+
+        let pw_fd = proxy
+            .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
+            .await
+            .map_err(|e| format!("Failed to open PipeWire remote fd: {e}"))?;
+
+        let spec = req.preset.spec();
+        let target_fps = spec.fps.unwrap_or(120).clamp(15, 144);
+
+        let source = NativeVideoSource::new(
+            VideoResolution {
+                width: init_w,
+                height: init_h,
+            },
+            true,
+        );
+        let track = LocalVideoTrack::create_video_track(
+            "screen-share",
+            RtcVideoSource::Native(source.clone()),
+        );
+
+        let publish_opts = TrackPublishOptions {
+            source: TrackSource::Screenshare,
+            video_codec: VideoCodec::AV1,
+            simulcast: false,
+            fec: FecProtection::adaptive(),
+            video_encoding: Some(VideoEncoding {
+                max_bitrate: u64::from(spec.bitrate_kbps) * 1000,
+                max_framerate: f64::from(target_fps),
+            }),
+            degradation_preference: Some(DegradationPreference::MaintainFramerate),
+            ..Default::default()
+        };
+
+        let pub_res = room
+            .local_participant()
+            .publish_track(LocalTrack::Video(track), publish_opts)
+            .await
+            .map_err(|e| format!("failed to publish screen track: {e}"))?;
+
+        let src_for_cb = source.clone();
+        let frames_for_cb = frames.clone();
+        let preset_for_cb = active_preset.clone();
+        let mut last_preview = Instant::now() - Duration::from_secs(1);
+
+        let pw_video =
+            match PwVideoStream::start(pw_fd, node_id, target_fps, move |w, h, stride, bgra| {
+                push_captured_bgra_frame(
+                    w,
+                    h,
+                    stride,
+                    bgra,
+                    &src_for_cb,
+                    &frames_for_cb,
+                    &preset_for_cb,
+                    &mut last_preview,
+                );
+            }) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = room
+                        .local_participant()
+                        .unpublish_track(&pub_res.sid())
+                        .await;
+                    let _ = session.close().await;
+                    return Err(e);
+                }
+            };
+
+        // Brief wait so PipeWire registry can report the window title (for auto per-window audio).
+        if req.mode == ScreenShareMode::Window {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let detected_title = pw_video.node_title();
+
+        // Keep the XDG Desktop Portal session alive until `portal_close` fires on shutdown.
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = close_rx.await;
+            let _ = session.close().await;
+        });
+
+        Ok((
+            StopHandle {
+                stop: Arc::new(AtomicBool::new(false)),
+                track_sid: Some(pub_res.sid()),
+                task: None,
+                thread: None,
+                pw_video: Some(pw_video),
+                pw_audio: None,
+                portal_close: Some(close_tx),
+            },
+            detected_title,
+        ))
+    }
+
+    async fn start_x11_screen_publisher(
+        room: Arc<Room>,
+        frames: SharedVideoFrames,
+        req: &ScreenShareRequest,
+        active_preset: Arc<Mutex<ScreenQualityPreset>>,
     ) -> Result<StopHandle, String> {
-        let spec = preset.spec();
+        let spec = req.preset.spec();
         let target_fps = spec.fps.unwrap_or(120).clamp(15, 144);
         let init_w = spec.width.unwrap_or(1920);
         let init_h = spec.height.unwrap_or(1080);
@@ -800,12 +1410,13 @@ mod live {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let (init_tx, init_rx) = oneshot::channel::<Result<(), String>>();
-        let display = detect_display_backend();
+        let mode = req.mode;
+        let wanted_id = req.source_id;
 
         let thread = std::thread::spawn(move || {
-            let source_type = match display {
-                DisplayBackend::Wayland => DesktopCaptureSourceType::Generic,
-                DisplayBackend::X11 | DisplayBackend::Headless => DesktopCaptureSourceType::Screen,
+            let source_type = match mode {
+                ScreenShareMode::Screen => DesktopCaptureSourceType::Screen,
+                ScreenShareMode::Window => DesktopCaptureSourceType::Window,
             };
             let mut dc_opts = DesktopCapturerOptions::new(source_type);
             dc_opts.set_include_cursor(true);
@@ -816,16 +1427,16 @@ mod live {
                 return;
             };
 
-            let selected_source = if display == DisplayBackend::Wayland {
-                None
+            let sources = capturer.get_source_list();
+            let selected_source = if let Some(target_id) = wanted_id {
+                sources.into_iter().find(|s| s.id() == target_id)
             } else {
-                capturer.get_source_list().into_iter().next()
+                sources.into_iter().next()
             };
 
             let src_for_cb = source.clone();
             let frames_for_cb = frames.clone();
-            let target_w = spec.width;
-            let target_h = spec.height;
+            let preset_for_cb = active_preset.clone();
             let mut last_preview = Instant::now() - Duration::from_secs(1);
 
             capturer.start_capture(selected_source, move |res| {
@@ -837,63 +1448,16 @@ mod live {
                 if w <= 0 || h <= 0 {
                     return;
                 }
-                let uw = w as u32;
-                let uh = h as u32;
-                let data = frame.data();
-                let stride = frame.stride();
-
-                let mut i420 = I420Buffer::new(uw, uh);
-                let (sy, su, sv) = i420.strides();
-                let (dy, du, dv) = i420.data_mut();
-                yuv_helper::argb_to_i420(data, stride, dy, sy, du, su, dv, sv, w, h);
-
-                let final_buf = match (target_w, target_h) {
-                    (Some(tw), Some(th)) if uw > tw || uh > th => {
-                        let scale =
-                            (f64::from(tw) / f64::from(uw)).min(f64::from(th) / f64::from(uh));
-                        let sw = (((f64::from(uw) * scale) as i32) & !1).max(2);
-                        let sh = (((f64::from(uh) * scale) as i32) & !1).max(2);
-                        i420.scale(sw, sh)
-                    }
-                    _ => i420,
-                };
-
-                src_for_cb.capture_frame(&VideoFrame {
-                    rotation: VideoRotation::VideoRotation0,
-                    timestamp_us: 0,
-                    frame_metadata: None,
-                    buffer: final_buf,
-                });
-
-                // Update local preview at ~30 FPS so UI stays crisp without extra allocation
-                if last_preview.elapsed() >= Duration::from_millis(33) {
-                    last_preview = Instant::now();
-                    let row_bytes = (uw * 4) as usize;
-                    let mut bgra = Vec::with_capacity(row_bytes * (uh as usize));
-                    for y in 0..(uh as usize) {
-                        let start = y * (stride as usize);
-                        if start + row_bytes <= data.len() {
-                            bgra.extend_from_slice(&data[start..start + row_bytes]);
-                        }
-                    }
-                    if bgra.len() == row_bytes * (uh as usize) {
-                        let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
-                        if let Ok(mut map) = frames_for_cb.lock() {
-                            map.insert(
-                                "local:screen".to_string(),
-                                VideoTileFrame {
-                                    id: "local:screen".to_string(),
-                                    label: format!("You (Screen · {})", preset.id()),
-                                    is_screen: true,
-                                    width: uw,
-                                    height: uh,
-                                    bgra,
-                                    seq,
-                                },
-                            );
-                        }
-                    }
-                }
+                push_captured_bgra_frame(
+                    w as u32,
+                    h as u32,
+                    frame.stride(),
+                    frame.data(),
+                    &src_for_cb,
+                    &frames_for_cb,
+                    &preset_for_cb,
+                    &mut last_preview,
+                );
             });
 
             let _ = init_tx.send(Ok(()));
@@ -913,6 +1477,9 @@ mod live {
                 track_sid: Some(pub_res.sid()),
                 task: None,
                 thread: Some(thread),
+                pw_video: None,
+                pw_audio: None,
+                portal_close: None,
             }),
             Ok(Err(e)) => {
                 let _ = room
@@ -1096,6 +1663,9 @@ mod live {
                 track_sid: Some(pub_res.sid()),
                 task: None,
                 thread: Some(thread),
+                pw_video: None,
+                pw_audio: None,
+                portal_close: None,
             }),
             Ok(Err(e)) => {
                 let _ = room
@@ -1142,11 +1712,26 @@ mod live {
 
 #[cfg(not(feature = "livekit-rtc"))]
 mod stub {
-    use super::{CallSnapshot, VideoTileFrame};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use super::{
+        AudioAppInfo, CallSnapshot, CaptureSourceInfo, ScreenShareMode, ScreenShareRequest,
+        SharedVideoFrames, VideoTileFrame,
+    };
     use crate::{AudioSettings, ScreenQualityPreset};
 
+    pub fn list_capture_sources(_mode: ScreenShareMode) -> Vec<CaptureSourceInfo> {
+        Vec::new()
+    }
+
+    pub fn list_audio_apps() -> Vec<AudioAppInfo> {
+        Vec::new()
+    }
+
     pub struct LiveCallSession {
-        snapshot: CallSnapshot,
+        snapshot: Arc<Mutex<CallSnapshot>>,
+        frames: SharedVideoFrames,
     }
 
     impl LiveCallSession {
@@ -1159,19 +1744,28 @@ mod stub {
             initial_preset: ScreenQualityPreset,
         ) -> Result<Self, String> {
             Ok(Self {
-                snapshot: CallSnapshot {
+                snapshot: Arc::new(Mutex::new(CallSnapshot {
                     connected: true,
                     room_name: room_name.to_string(),
                     e2ee_active: true,
                     active_preset: initial_preset,
                     status_text: "Connected (stub build without livekit-rtc)".to_string(),
                     ..CallSnapshot::default()
-                },
+                })),
+                frames: Arc::new(Mutex::new(HashMap::new())),
             })
         }
 
         pub fn snapshot(&self) -> CallSnapshot {
+            self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
+        }
+
+        pub fn shared_snapshot(&self) -> Arc<Mutex<CallSnapshot>> {
             self.snapshot.clone()
+        }
+
+        pub fn shared_frames(&self) -> SharedVideoFrames {
+            self.frames.clone()
         }
 
         pub fn latest_frames(&self) -> Vec<VideoTileFrame> {
@@ -1184,22 +1778,40 @@ mod stub {
 
         pub fn set_noise_suppression_level(&mut self, _level: u8) {}
 
+        pub fn set_screen_preset_live(&mut self, preset: ScreenQualityPreset) {
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.active_preset = preset;
+            }
+        }
+
         pub async fn set_audio_bitrate(&mut self, _bitrate_kbps: u32) -> Result<(), String> {
             Ok(())
         }
 
         pub async fn set_cam_enabled(&mut self, enabled: bool) -> Result<(), String> {
-            self.snapshot.cam_enabled = enabled;
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.cam_enabled = enabled;
+            }
             Ok(())
         }
 
-        pub async fn set_screen_sharing(
+        pub async fn stop_screen_sharing(&mut self) {
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.screen_sharing = false;
+                s.screen_audio_enabled = false;
+            }
+        }
+
+        pub async fn start_screen_sharing(
             &mut self,
-            enabled: bool,
-            preset: ScreenQualityPreset,
+            req: ScreenShareRequest,
         ) -> Result<(), String> {
-            self.snapshot.screen_sharing = enabled;
-            self.snapshot.active_preset = preset;
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.screen_sharing = true;
+                s.screen_audio_enabled = req.capture_audio;
+                s.screen_mode = req.mode;
+                s.active_preset = req.preset;
+            }
             Ok(())
         }
 
@@ -1208,6 +1820,6 @@ mod stub {
 }
 
 #[cfg(feature = "livekit-rtc")]
-pub use live::LiveCallSession;
+pub use live::{LiveCallSession, list_audio_apps, list_capture_sources};
 #[cfg(not(feature = "livekit-rtc"))]
-pub use stub::LiveCallSession;
+pub use stub::{LiveCallSession, list_audio_apps, list_capture_sources};

@@ -12,6 +12,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 cpal = "0.18"

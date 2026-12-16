@@ -281,6 +281,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "serde",
+ "serde_repr",
+ "tokio",
  "zbus 6.6.0",
 ]
 
@@ -5855,11 +5857,14 @@ dependencies = [
 name = "seika-media"
 version = "0.1.0"
 dependencies = [
+ "ashpd 0.14.3",
  "base64 0.22.1",
+ "cc",
  "cpal",
  "futures-util",
  "image",
  "livekit",
+ "pkg-config",
  "serde",
  "tokio",
  "tracing",

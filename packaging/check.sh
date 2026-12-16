@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-if ! command -v clang++ >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1 || ! pkg-config --exists xkbcommon-x11 fontconfig libxcb alsa glib-2.0 libva xcomposite xdamage xfixes xrandr gbm libdrm; then
+if ! command -v clang++ >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1 || ! pkg-config --exists xkbcommon-x11 fontconfig libxcb alsa glib-2.0 libva libpipewire-0.3 xcomposite xdamage xfixes xrandr gbm libdrm; then
     sh shared-ci/desktop/install.sh clang cmake g++ pkg-config \
-        libasound2-dev libglib2.0-dev libdrm-dev libgbm-dev libva-dev \
+        libasound2-dev libglib2.0-dev libdrm-dev libgbm-dev libva-dev libpipewire-0.3-dev \
         libvulkan-dev libfontconfig1-dev libfreetype-dev \
         libxkbcommon-dev libxkbcommon-x11-dev \
         libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \

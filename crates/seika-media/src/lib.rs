@@ -1,3 +1,4 @@
+pub mod pipewire;
 pub mod rtc;
 
 use std::fs;

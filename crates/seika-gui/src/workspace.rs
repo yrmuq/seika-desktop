@@ -9,6 +9,7 @@ use gpui::{
 use seika_core::config::{LanguagePref, ThemePref};
 use seika_core::models::{ChatSummary, GroupVote};
 use seika_media::ScreenQualityPreset;
+use seika_media::rtc::{ScreenAudioTarget, ScreenShareMode};
 
 use crate::app::{
     ActiveField, ActiveModal, ColorTarget, ConfirmAction, InlineEditField, RenderedVideoTile,
@@ -1078,6 +1079,18 @@ impl SeikaApp {
                                 .text_xs()
                                 .child("E2EE"),
                         )
+                    })
+                    .when(self.call_snapshot.screen_audio_enabled, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(pal.accent)
+                                .text_color(pal.accent_text)
+                                .text_xs()
+                                .child(self.i18n.t(85).to_string()),
+                        )
                     }),
             )
             .child(
@@ -1111,12 +1124,19 @@ impl SeikaApp {
             .gap(px(10.0));
 
         if tiles.is_empty() {
-            if self.call_snapshot.participants.is_empty() {
+            if self.pending_screen_rx.is_some() {
                 video_area = video_area.child(
                     div()
                         .text_sm()
-                        .text_color(rgb(0x8fa3b8))
-                        .child("Audio connected — toggle Webcam or Screen to stream"),
+                        .text_color(rgb(0xa8a8b2))
+                        .child(self.i18n.t(118).to_string()),
+                );
+            } else if self.call_snapshot.participants.is_empty() {
+                video_area = video_area.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xa8a8b2))
+                        .child(self.call_snapshot.status_text.clone()),
                 );
             } else {
                 for p in &self.call_snapshot.participants {
@@ -1634,6 +1654,7 @@ impl SeikaApp {
             ActiveModal::BotProfile => self.i18n.t(88).to_string(),
             ActiveModal::Settings => self.i18n.t(18).to_string(),
             ActiveModal::Profile => self.i18n.t(82).to_string(),
+            ActiveModal::ScreenShare => self.i18n.t(106).to_string(),
         };
 
         let body = match modal {
@@ -1644,10 +1665,13 @@ impl SeikaApp {
             ActiveModal::BotProfile => self.render_modal_bot_profile(pal, cx).into_any_element(),
             ActiveModal::Settings => self.render_modal_settings(pal, cx).into_any_element(),
             ActiveModal::Profile => self.render_modal_profile(pal, cx).into_any_element(),
+            ActiveModal::ScreenShare => self.render_modal_screen_share(pal, cx).into_any_element(),
         };
 
         let card_width = if modal == ActiveModal::Settings {
             px(620.0)
+        } else if modal == ActiveModal::ScreenShare {
+            px(480.0)
         } else {
             px(520.0)
         };
@@ -3119,6 +3143,381 @@ impl SeikaApp {
                 }),
             )
             .child(card)
+    }
+
+    fn render_modal_screen_share(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_screen = self.screen_share_mode == ScreenShareMode::Screen;
+        let is_wayland = self.is_wayland_session();
+
+        let mode_row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("screen-mode-screen")
+                    .flex_1()
+                    .h(px(38.0))
+                    .rounded(px(8.0))
+                    .bg(if is_screen {
+                        pal.accent
+                    } else {
+                        pal.surface_alt
+                    })
+                    .border_1()
+                    .border_color(if is_screen { pal.accent } else { pal.border })
+                    .text_sm()
+                    .text_color(if is_screen { pal.accent_text } else { pal.text })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_screen_share_mode(ScreenShareMode::Screen);
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(107).to_string()),
+            )
+            .child(
+                div()
+                    .id("screen-mode-window")
+                    .flex_1()
+                    .h(px(38.0))
+                    .rounded(px(8.0))
+                    .bg(if !is_screen {
+                        pal.accent
+                    } else {
+                        pal.surface_alt
+                    })
+                    .border_1()
+                    .border_color(if !is_screen { pal.accent } else { pal.border })
+                    .text_sm()
+                    .text_color(if !is_screen {
+                        pal.accent_text
+                    } else {
+                        pal.text
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_screen_share_mode(ScreenShareMode::Window);
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(108).to_string()),
+            );
+
+        let mut quality_pills = div().flex().items_center().gap(px(6.0));
+        for (preset, label) in [
+            (ScreenQualityPreset::Low, "720p".to_string()),
+            (ScreenQualityPreset::Medium, "1080p".to_string()),
+            (ScreenQualityPreset::High, "1440p".to_string()),
+            (ScreenQualityPreset::Original, self.i18n.t(86).to_string()),
+        ] {
+            let active = self.screen_preset == preset;
+            quality_pills = quality_pills.child(
+                div()
+                    .id(SharedString::from(format!("modal-preset-{}", preset.id())))
+                    .flex_1()
+                    .h(px(34.0))
+                    .rounded(px(8.0))
+                    .bg(if active { pal.accent } else { pal.surface_alt })
+                    .border_1()
+                    .border_color(if active { pal.accent } else { pal.border })
+                    .text_xs()
+                    .text_color(if active { pal.accent_text } else { pal.text })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_screen_preset(preset);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        let audio_toggle =
+            div()
+                .id("screen-audio-toggle")
+                .w(px(44.0))
+                .h(px(24.0))
+                .rounded(px(12.0))
+                .bg(if self.screen_share_audio {
+                    pal.accent
+                } else {
+                    pal.surface_alt
+                })
+                .border_1()
+                .border_color(if self.screen_share_audio {
+                    pal.accent
+                } else {
+                    pal.border
+                })
+                .p(px(2.0))
+                .flex()
+                .items_center()
+                .justify_start()
+                .when(self.screen_share_audio, |el| el.justify_end())
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.screen_share_audio = !this.screen_share_audio;
+                    if !this.screen_share_audio {
+                        this.screen_audio_dropdown_open = false;
+                    }
+                    cx.notify();
+                }))
+                .child(div().w(px(18.0)).h(px(18.0)).rounded(px(9.0)).bg(
+                    if self.screen_share_audio {
+                        pal.accent_text
+                    } else {
+                        pal.muted
+                    },
+                ));
+
+        let audio_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(pal.text)
+                    .child(self.i18n.t(110).to_string()),
+            )
+            .child(audio_toggle);
+
+        let mut content = div().flex().flex_col().gap(px(14.0)).child(mode_row);
+
+        // X11 source picker list (Wayland uses native XDG Desktop Portal picker on Start)
+        if !is_wayland {
+            let mut src_list = div()
+                .id("screen-sources-list")
+                .max_h(px(170.0))
+                .overflow_y_scroll()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(pal.border)
+                .bg(pal.surface_alt)
+                .p(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+
+            for src in &self.screen_sources {
+                let sid = src.id;
+                let selected = self.selected_screen_source_id == Some(sid);
+                src_list = src_list.child(
+                    div()
+                        .id(SharedString::from(format!("screen-src-{sid}")))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(if selected { pal.accent } else { pal.surface })
+                        .text_sm()
+                        .text_color(if selected { pal.accent_text } else { pal.text })
+                        .truncate()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_screen_source_id = Some(sid);
+                            cx.notify();
+                        }))
+                        .child(src.title.clone()),
+                );
+            }
+
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(self.i18n.t(116).to_string()),
+                    )
+                    .child(src_list),
+            );
+        }
+
+        content = content
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child(self.i18n.t(109).to_string()),
+                    )
+                    .child(quality_pills),
+            )
+            .child(audio_row);
+
+        // Per-window audio app selector when sharing a Window with Audio enabled
+        if self.screen_share_audio && !is_screen {
+            let current_audio_label = match &self.screen_audio_target {
+                ScreenAudioTarget::Auto => self.i18n.t(112).to_string(),
+                ScreenAudioTarget::System => self.i18n.t(113).to_string(),
+                ScreenAudioTarget::App { app_name, .. } => app_name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.i18n.t(112).to_string()),
+            };
+
+            let mut audio_box = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child(self.i18n.t(111).to_string()),
+                )
+                .child(
+                    div()
+                        .id("screen-audio-target-btn")
+                        .h(px(36.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface_alt)
+                        .border_1()
+                        .border_color(if self.screen_audio_dropdown_open {
+                            pal.accent
+                        } else {
+                            pal.border
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_sm()
+                        .text_color(pal.text)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.screen_audio_dropdown_open = !this.screen_audio_dropdown_open;
+                            cx.notify();
+                        }))
+                        .child(div().truncate().child(current_audio_label))
+                        .child(div().text_xs().text_color(pal.muted).child("▾")),
+                );
+
+            if self.screen_audio_dropdown_open {
+                let mut list = div()
+                    .id("screen-audio-target-list")
+                    .max_h(px(150.0))
+                    .overflow_y_scroll()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .p(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+
+                let auto_sel = self.screen_audio_target == ScreenAudioTarget::Auto;
+                list = list.child(
+                    div()
+                        .id("screen-audio-opt-auto")
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if auto_sel { pal.accent } else { pal.surface })
+                        .hover(|s| s.bg(if auto_sel { pal.accent } else { pal.item_hover }))
+                        .text_sm()
+                        .text_color(if auto_sel { pal.accent_text } else { pal.text })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.screen_audio_target = ScreenAudioTarget::Auto;
+                            this.screen_audio_dropdown_open = false;
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(112).to_string()),
+                );
+
+                let sys_sel = self.screen_audio_target == ScreenAudioTarget::System;
+                list = list.child(
+                    div()
+                        .id("screen-audio-opt-system")
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if sys_sel { pal.accent } else { pal.surface })
+                        .hover(|s| s.bg(if sys_sel { pal.accent } else { pal.item_hover }))
+                        .text_sm()
+                        .text_color(if sys_sel { pal.accent_text } else { pal.text })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.screen_audio_target = ScreenAudioTarget::System;
+                            this.screen_audio_dropdown_open = false;
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(113).to_string()),
+                );
+
+                for (idx, app) in self.audio_apps.iter().enumerate() {
+                    let target = ScreenAudioTarget::App {
+                        pid: if app.pid > 0 { Some(app.pid) } else { None },
+                        serial: if app.serial.is_empty() {
+                            None
+                        } else {
+                            Some(app.serial.clone())
+                        },
+                        app_name: Some(app.app_name.clone()),
+                    };
+                    let sel = self.screen_audio_target == target;
+                    let label = app.app_name.clone();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("screen-audio-opt-app-{idx}")))
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(if sel { pal.accent } else { pal.surface })
+                            .hover(|s| s.bg(if sel { pal.accent } else { pal.item_hover }))
+                            .text_sm()
+                            .text_color(if sel { pal.accent_text } else { pal.text })
+                            .truncate()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.screen_audio_target = target.clone();
+                                this.screen_audio_dropdown_open = false;
+                                cx.notify();
+                            }))
+                            .child(label),
+                    );
+                }
+
+                audio_box = audio_box.child(list);
+            }
+
+            content = content.child(audio_box);
+        }
+
+        let start_btn = div()
+            .id("btn-start-screen-share")
+            .h(px(40.0))
+            .rounded(px(10.0))
+            .bg(pal.accent)
+            .text_sm()
+            .text_color(pal.accent_text)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.confirm_start_screen_share();
+                cx.notify();
+            }))
+            .child(self.i18n.t(114).to_string());
+
+        content.child(start_btn)
     }
 
     fn render_modal_settings(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
