@@ -941,7 +941,8 @@ mod live {
             match PwPlayoutStream::start(move |out: &mut [f32], max_frames: u32| -> u32 {
                 let frames = max_frames as usize;
                 let Ok(mut tracks) = pw_mixer.lock() else {
-                    out[..(frames * 2).min(out.len())].fill(0.0);
+                    let end = (frames * 2).min(out.len());
+                    out[..end].fill(0.0);
                     return max_frames;
                 };
                 let vol = playback_gain(pw_vol.load(Ordering::Relaxed) as u16);
@@ -1802,7 +1803,7 @@ mod live {
                     };
 
                     if need_reopen {
-                        session = None;
+                        drop(session.take());
                         session = HwEncoderSession::open_candidate(
                             cand,
                             frame.width,
