@@ -142,8 +142,8 @@ mod live {
     };
     use livekit::webrtc::native::yuv_helper;
     use livekit::webrtc::prelude::{
-        AudioFrame, AudioSourceOptions, I420Buffer, RtcAudioSource, RtcVideoSource, VideoFrame,
-        VideoResolution, VideoRotation,
+        AudioFrame, AudioSourceOptions, I420Buffer, RtcAudioSource, RtcVideoSource, VideoBuffer,
+        VideoFrame, VideoResolution, VideoRotation,
     };
     use livekit::webrtc::video_source::native::NativeVideoSource;
     use livekit::webrtc::video_stream::native::NativeVideoStream;
