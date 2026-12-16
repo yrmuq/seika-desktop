@@ -27,7 +27,121 @@ impl SeikaApp {
             .flex()
             .bg(pal.bg)
             .child(self.render_sidebar(pal, cx))
+            .child(
+                div()
+                    .id("sidebar-resize-handle")
+                    .w(px(4.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .cursor_col_resize()
+                    .bg(if self.resizing_sidebar {
+                        pal.accent
+                    } else {
+                        pal.border
+                    })
+                    .hover(|s| s.bg(pal.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.resizing_sidebar = true;
+                            this.dragging_field = None;
+                            this.dragging_slider = None;
+                            this.plus_menu_open = false;
+                            cx.notify();
+                        }),
+                    ),
+            )
             .child(self.render_main_pane(pal, cx));
+
+        if self.plus_menu_open {
+            let menu_left = (self.sidebar_width - 176.0).max(12.0);
+            root = root.child(
+                div()
+                    .id("plus-menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.plus_menu_open = false;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("plus-dropdown-menu")
+                            .occlude()
+                            .absolute()
+                            .top(px(54.0))
+                            .left(px(menu_left))
+                            .w(px(164.0))
+                            .p(px(6.0))
+                            .rounded(px(10.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.divider)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .id("plus-menu-dm")
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(7.0))
+                                    .hover(|s| s.bg(pal.item_hover))
+                                    .text_sm()
+                                    .text_color(pal.text)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.plus_menu_open = false;
+                                        this.active_modal = Some(ActiveModal::NewDm);
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(79).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("plus-menu-group")
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(7.0))
+                                    .hover(|s| s.bg(pal.item_hover))
+                                    .text_sm()
+                                    .text_color(pal.text)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.plus_menu_open = false;
+                                        this.active_modal = Some(ActiveModal::NewGroup);
+                                        this.select_field_end(ActiveField::GroupName);
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(80).to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("plus-menu-bot")
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .rounded(px(7.0))
+                                    .hover(|s| s.bg(pal.item_hover))
+                                    .text_sm()
+                                    .text_color(pal.text)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_create_bot_modal();
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(81).to_string()),
+                            ),
+                    ),
+            );
+        }
 
         if let Some(modal) = self.active_modal {
             root = root.child(self.render_modal_overlay(modal, pal, cx));
@@ -205,17 +319,26 @@ impl SeikaApp {
                                 pal.text
                             })),
                     )
-                    .child(icon_action_btn(
-                        "btn-top-settings",
-                        "⚙",
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.plus_menu_open = false;
-                            this.open_settings_dropdown = None;
-                            this.active_modal = Some(ActiveModal::Settings);
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .id("btn-top-settings")
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface_alt)
+                            .hover(|s| s.bg(pal.item_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plus_menu_open = false;
+                                this.open_settings_dropdown = None;
+                                this.active_modal = Some(ActiveModal::Settings);
+                                cx.notify();
+                            }))
+                            .child(render_gear_icon(pal.text)),
+                    ),
             );
 
         let search_bar = if self.search_open {
@@ -419,11 +542,10 @@ impl SeikaApp {
 
         let mut sidebar = div()
             .relative()
-            .w(px(312.0))
+            .w(px(self.sidebar_width))
+            .flex_shrink_0()
             .h_full()
             .bg(pal.sidebar)
-            .border_r_1()
-            .border_color(pal.border)
             .flex()
             .flex_col()
             .child(top_bar);
@@ -432,80 +554,6 @@ impl SeikaApp {
             sidebar = sidebar.child(bar);
         }
         sidebar = sidebar.child(list);
-
-        if self.plus_menu_open {
-            sidebar = sidebar.child(
-                div()
-                    .id("plus-dropdown-menu")
-                    .absolute()
-                    .top(px(52.0))
-                    .right(px(44.0))
-                    .w(px(164.0))
-                    .p(px(6.0))
-                    .rounded(px(10.0))
-                    .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.divider)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .id("plus-menu-dm")
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(7.0))
-                            .hover(|s| s.bg(pal.item_hover))
-                            .text_sm()
-                            .text_color(pal.text)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.plus_menu_open = false;
-                                this.active_modal = Some(ActiveModal::NewDm);
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(79).to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("plus-menu-group")
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(7.0))
-                            .hover(|s| s.bg(pal.item_hover))
-                            .text_sm()
-                            .text_color(pal.text)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.plus_menu_open = false;
-                                this.active_modal = Some(ActiveModal::NewGroup);
-                                this.select_field_end(ActiveField::GroupName);
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(80).to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("plus-menu-bot")
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(7.0))
-                            .hover(|s| s.bg(pal.item_hover))
-                            .text_sm()
-                            .text_color(pal.text)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.plus_menu_open = false;
-                                this.active_modal = Some(ActiveModal::Bots);
-                                this.select_field_end(ActiveField::BotName);
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(81).to_string()),
-                    ),
-            );
-        }
 
         sidebar
     }
@@ -531,8 +579,6 @@ impl SeikaApp {
                 } else {
                     "Group"
                 }
-            } else if is_bot {
-                "Bot"
             } else {
                 ""
             })
@@ -563,19 +609,7 @@ impl SeikaApp {
                             .text_color(title_color)
                             .truncate()
                             .child(title.clone()),
-                    )
-                    .when(is_bot, |el| {
-                        el.child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(pal.bot_badge)
-                                .text_color(pal.accent_text)
-                                .text_xs()
-                                .child("BOT"),
-                        )
-                    }),
+                    ),
             );
 
         if has_call {
@@ -654,7 +688,22 @@ impl SeikaApp {
                 window.focus(&this.focus_handle, cx);
                 cx.notify();
             }))
-            .child(render_avatar_circle(&title, 42.0, online, is_bot, pal))
+            .child(
+                if is_bot
+                    && let Some(bot) = chat.bots.first()
+                    && let Some(avatar) = self.bot_avatars.get(&bot.bot_id)
+                {
+                    img(avatar.clone())
+                        .w(px(42.0))
+                        .h(px(42.0))
+                        .rounded(px(21.0))
+                        .object_fit(ObjectFit::Cover)
+                        .flex_shrink_0()
+                        .into_any_element()
+                } else {
+                    render_avatar_circle(&title, 42.0, online, is_bot, pal).into_any_element()
+                },
+            )
             .child(
                 div()
                     .flex_1()
@@ -806,17 +855,14 @@ impl SeikaApp {
                     .items_center()
                     .justify_between()
                     .child(err.clone())
-                    .child(
-                        div()
-                            .id("btn-close-err")
-                            .cursor_pointer()
-                            .px(px(6.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.error_banner = None;
-                                cx.notify();
-                            }))
-                            .child("✕"),
-                    ),
+                    .child(render_close_cross_btn(
+                        "btn-close-err",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.error_banner = None;
+                            cx.notify();
+                        }),
+                    )),
             );
         }
 
@@ -841,6 +887,11 @@ impl SeikaApp {
 
         let title = self.chat_display_title(chat);
         let online = self.chat_is_peer_online(chat);
+        let bot_dm_bot = if chat.is_bot_dm {
+            chat.bots.first()
+        } else {
+            None
+        };
         let subtitle = if chat.kind == "group" {
             let mode = if chat.governance_mode == "communist" {
                 self.i18n.t(16)
@@ -922,6 +973,61 @@ impl SeikaApp {
             );
         }
 
+        let header_avatar = if let Some(bot) = bot_dm_bot
+            && let Some(avatar) = self.bot_avatars.get(&bot.bot_id)
+        {
+            img(avatar.clone())
+                .w(px(38.0))
+                .h(px(38.0))
+                .rounded(px(19.0))
+                .object_fit(ObjectFit::Cover)
+                .flex_shrink_0()
+                .into_any_element()
+        } else {
+            render_avatar_circle(&title, 38.0, online, chat.is_bot_dm, pal).into_any_element()
+        };
+
+        let header_identity = {
+            let mut id_box = div()
+                .id("chat-header-identity")
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .min_w_0()
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .child(header_avatar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_base()
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(title),
+                        )
+                        .when(!subtitle.is_empty(), |el| {
+                            el.child(div().text_xs().text_color(pal.muted).child(subtitle))
+                        }),
+                );
+
+            if let Some(bot) = bot_dm_bot {
+                let bot_id = bot.bot_id;
+                id_box = id_box
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.item_hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_bot_profile(bot_id);
+                        cx.notify();
+                    }));
+            }
+            id_box
+        };
+
         let chat_header = div()
             .h(px(58.0))
             .px(px(16.0))
@@ -932,34 +1038,7 @@ impl SeikaApp {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .min_w_0()
-                    .child(render_avatar_circle(
-                        &title,
-                        38.0,
-                        online,
-                        chat.is_bot_dm,
-                        pal,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .text_color(pal.text)
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(div().text_xs().text_color(pal.muted).child(subtitle)),
-                    ),
-            )
+            .child(header_identity)
             .child(header_actions);
 
         container = container.child(chat_header);
@@ -1411,7 +1490,7 @@ impl SeikaApp {
                             div()
                                 .text_xs()
                                 .text_color(pal.text)
-                                .child(format!("📎 {}", att.filename)),
+                                .child(att.filename.clone()),
                         )
                         .child(
                             div()
@@ -1500,7 +1579,7 @@ impl SeikaApp {
                     .rounded(px(10.0))
                     .bg(pal.surface_alt)
                     .text_color(pal.text)
-                    .text_base()
+                    .text_xl()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1510,7 +1589,7 @@ impl SeikaApp {
                         this.attach_and_send_file();
                         cx.notify();
                     }))
-                    .child("📎"),
+                    .child("+"),
             )
             .child(div().flex_1().min_w_0().child(self.render_compact_input(
                 "input-message-draft",
@@ -1552,7 +1631,8 @@ impl SeikaApp {
             ActiveModal::NewDm => self.i18n.t(13).to_string(),
             ActiveModal::NewGroup => self.i18n.t(14).to_string(),
             ActiveModal::GroupInfo => self.i18n.t(67).to_string(),
-            ActiveModal::Bots => self.i18n.t(17).to_string(),
+            ActiveModal::Bots => self.i18n.t(43).to_string(),
+            ActiveModal::BotProfile => self.i18n.t(88).to_string(),
             ActiveModal::Settings => self.i18n.t(18).to_string(),
             ActiveModal::Profile => self.i18n.t(82).to_string(),
         };
@@ -1562,6 +1642,7 @@ impl SeikaApp {
             ActiveModal::NewGroup => self.render_modal_new_group(pal, cx).into_any_element(),
             ActiveModal::GroupInfo => self.render_modal_group_info(pal, cx).into_any_element(),
             ActiveModal::Bots => self.render_modal_bots(pal, cx).into_any_element(),
+            ActiveModal::BotProfile => self.render_modal_bot_profile(pal, cx).into_any_element(),
             ActiveModal::Settings => self.render_modal_settings(pal, cx).into_any_element(),
             ActiveModal::Profile => self.render_modal_profile(pal, cx).into_any_element(),
         };
@@ -1587,26 +1668,14 @@ impl SeikaApp {
                     .items_center()
                     .justify_between()
                     .child(div().text_lg().text_color(pal.text).child(title))
-                    .child(
-                        div()
-                            .id("btn-modal-close")
-                            .w(px(32.0))
-                            .h(px(32.0))
-                            .rounded(px(8.0))
-                            .bg(pal.surface_alt)
-                            .text_color(pal.text)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_modal = None;
-                                this.open_settings_dropdown = None;
-                                this.show_owner_leave_prompt = false;
-                                cx.notify();
-                            }))
-                            .child("✕"),
-                    ),
+                    .child(render_close_cross_btn(
+                        "btn-modal-close",
+                        pal,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_modal();
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(
                 div()
@@ -1765,7 +1834,7 @@ impl SeikaApp {
                         this.create_new_group();
                         cx.notify();
                     }))
-                    .child(self.i18n.t(14).to_string()),
+                    .child(self.i18n.t(87).to_string()),
             )
     }
 
@@ -2132,10 +2201,55 @@ impl SeikaApp {
             None
         };
 
+        let preview_label = if self.new_bot_name.trim().is_empty() {
+            "B"
+        } else {
+            self.new_bot_name.trim()
+        };
+
         let mut col = div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(if let Some(preview) = &self.new_bot_avatar_preview {
+                        img(preview.clone())
+                            .w(px(56.0))
+                            .h(px(56.0))
+                            .rounded(px(28.0))
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element()
+                    } else {
+                        render_avatar_circle(preview_label, 56.0, false, true, pal)
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .id("modal-bot-pick-avatar")
+                            .px(px(14.0))
+                            .h(px(36.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface_alt)
+                            .hover(|s| s.bg(pal.item_hover))
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_color(pal.text)
+                            .text_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_new_bot_avatar();
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(90).to_string()),
+                    ),
+            )
             .child(self.render_input_box(
                 "modal-bot-name",
                 self.i18n.t(71).to_string(),
@@ -2182,7 +2296,7 @@ impl SeikaApp {
                         this.create_new_bot();
                         cx.notify();
                     }))
-                    .child(self.i18n.t(43).to_string()),
+                    .child(self.i18n.t(87).to_string()),
             );
 
         if let Some(notice) = &self.last_bot_secret_notice {
@@ -2203,72 +2317,281 @@ impl SeikaApp {
             );
         }
 
-        for b in &self.bots {
-            let bid = b.id;
-            let hook = format!("{}{}", self.config.server_url, b.webhook_path);
+        if let Some(hook) = &self.last_created_bot_webhook {
             let hook_copy = hook.clone();
             col = col.child(
                 div()
-                    .p(px(12.0))
-                    .rounded(px(10.0))
+                    .id("modal-bot-created-hook-copy")
+                    .p(px(10.0))
+                    .rounded(px(8.0))
                     .bg(pal.surface_alt)
+                    .text_color(pal.muted)
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(hook_copy.clone()));
+                    }))
+                    .child(hook.clone()),
+            );
+        }
+
+        col
+    }
+
+    fn render_modal_bot_profile(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(bot) = &self.profile_bot else {
+            return div();
+        };
+        let is_owner = self
+            .session
+            .as_ref()
+            .map(|s| s.user.id == bot.owner_id)
+            .unwrap_or(false);
+        let bot_avatar_el = if let Some(avatar) = self.bot_avatars.get(&bot.id) {
+            img(avatar.clone())
+                .w(px(64.0))
+                .h(px(64.0))
+                .rounded(px(32.0))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            render_avatar_circle(&bot.name, 64.0, false, true, pal).into_any_element()
+        };
+
+        if !is_owner {
+            let login_copy = bot.username.clone();
+            return div().flex().flex_col().gap(px(16.0)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(bot_avatar_el)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .text_color(pal.text)
+                                    .child(bot.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("bot-profile-ro-login")
+                                    .text_sm()
+                                    .text_color(pal.muted)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            login_copy.clone(),
+                                        ));
+                                    }))
+                                    .child(format!("@{}", bot.username)),
+                            ),
+                    ),
+            );
+        }
+
+        let login_raw = self.bot_edit_username.trim();
+        let login_err = if !login_raw.is_empty()
+            && (login_raw.len() > 32
+                || !login_raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        {
+            Some("a-z, 0-9, -, _")
+        } else {
+            None
+        };
+
+        let hook_raw = self.bot_edit_webhook.trim();
+        let hook_err = if !hook_raw.is_empty()
+            && !hook_raw.starts_with("https://")
+            && !hook_raw.starts_with("http://")
+        {
+            Some("https://")
+        } else {
+            None
+        };
+
+        let inbound_hook = format!("{}{}", self.config.server_url, bot.webhook_path);
+        let inbound_copy = inbound_hook.clone();
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.0))
+                    .child(bot_avatar_el)
+                    .child(
+                        div()
+                            .id("bot-profile-btn-avatar")
+                            .px(px(14.0))
+                            .h(px(38.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface_alt)
+                            .hover(|s| s.bg(pal.item_hover))
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_color(pal.text)
+                            .text_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.upload_profile_bot_avatar();
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(77).to_string()),
+                    ),
+            )
+            .child(self.render_input_box(
+                "bot-profile-input-name",
+                self.i18n.t(71).to_string(),
+                &self.bot_edit_name,
+                false,
+                ActiveField::BotEditName,
+                pal,
+                cx,
+            ))
+            .child(self.render_input_box_validated(
+                "bot-profile-input-username",
+                self.i18n.t(78).to_string(),
+                login_err,
+                &self.bot_edit_username,
+                false,
+                ActiveField::BotEditUsername,
+                pal,
+                cx,
+            ))
+            .child(self.render_input_box_validated(
+                "bot-profile-input-webhook",
+                self.i18n.t(70).to_string(),
+                hook_err,
+                &self.bot_edit_webhook,
+                false,
+                ActiveField::BotEditWebhookUrl,
+                pal,
+                cx,
+            ))
+            .child(
+                div()
+                    .id("bot-profile-btn-save")
+                    .w_full()
+                    .h(px(42.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent)
+                    .text_color(pal.accent_text)
+                    .text_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.save_bot_profile();
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(83).to_string()),
+            )
+            .child(
+                div()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div().text_sm().text_color(pal.text).child(b.name.clone()),
-                                    )
-                                    .when(!b.username.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(pal.muted)
-                                                .child(format!("@{}", b.username)),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("modal-reroll-{bid}")))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(pal.badge_bg)
-                                    .text_color(pal.text)
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.reroll_bot_token(bid);
-                                        cx.notify();
-                                    }))
-                                    .child(self.i18n.t(44).to_string()),
-                            ),
+                            .text_sm()
+                            .text_color(pal.muted)
+                            .child(self.i18n.t(91).to_string()),
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("modal-hook-copy-{bid}")))
+                            .id("bot-profile-inbound-copy")
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface_alt)
+                            .border_1()
+                            .border_color(pal.border)
                             .text_xs()
                             .text_color(pal.muted)
                             .cursor_pointer()
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(hook_copy.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    inbound_copy.clone(),
+                                ));
                             }))
-                            .child(hook),
+                            .child(inbound_hook),
                     ),
+            )
+            .child(
+                div()
+                    .id("bot-profile-btn-reroll")
+                    .w_full()
+                    .h(px(40.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface_alt)
+                    .hover(|s| s.bg(pal.item_hover))
+                    .border_1()
+                    .border_color(pal.border)
+                    .text_color(pal.text)
+                    .text_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.reroll_profile_bot_token();
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(44).to_string()),
+            );
+
+        if let Some(tok) = &self.bot_profile_token_notice {
+            let tok_copy = tok.clone();
+            col = col.child(
+                div()
+                    .id("bot-profile-token-copy")
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(pal.badge_bg)
+                    .text_color(pal.text)
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(tok_copy.clone()));
+                    }))
+                    .child(tok.clone()),
             );
         }
 
-        col
+        col.child(div().h(px(1.0)).bg(pal.divider)).child(
+            div()
+                .id("bot-profile-btn-delete")
+                .w_full()
+                .h(px(42.0))
+                .rounded(px(8.0))
+                .bg(pal.danger)
+                .text_color(pal.accent_text)
+                .text_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.delete_profile_bot();
+                    cx.notify();
+                }))
+                .child(self.i18n.t(89).to_string()),
+        )
     }
 
     fn render_modal_profile(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2798,27 +3121,87 @@ fn render_search_icon(color: gpui::Rgba) -> impl IntoElement {
     .h(px(16.0))
 }
 
-fn icon_action_btn(
+fn render_gear_icon(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let cx: f32 = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+            let cy: f32 = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+
+            // 8 bold gear teeth around the perimeter
+            for i in 0..8 {
+                let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin_a, cos_a) = angle.sin_cos();
+                let mut pb = PathBuilder::stroke(px(2.8));
+                pb.move_to(point(px(cx + cos_a * 4.0), px(cy + sin_a * 4.0)));
+                pb.line_to(point(px(cx + cos_a * 7.2), px(cy + sin_a * 7.2)));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, color);
+                }
+            }
+
+            // Solid thick gear body ring
+            let ring_r = 5.2f32;
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(px(cx - ring_r), px(cy - ring_r)),
+                    size(px(ring_r * 2.0), px(ring_r * 2.0)),
+                ),
+                px(ring_r),
+                Hsla::transparent_black(),
+                Edges::all(px(2.7)),
+                color,
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+}
+
+fn render_close_cross_btn(
     id: &'static str,
-    label: &'static str,
     pal: Palette,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let color = pal.danger;
     div()
         .id(id)
-        .w(px(30.0))
-        .h(px(30.0))
-        .rounded(px(8.0))
-        .bg(pal.surface_alt)
-        .hover(|s| s.bg(pal.item_hover))
-        .text_color(pal.text)
-        .text_xs()
+        .w(px(28.0))
+        .h(px(28.0))
+        .rounded(px(6.0))
+        .hover(|s| s.bg(pal.surface_alt))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .on_click(on_click)
-        .child(label)
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let x: f32 = bounds.origin.x.into();
+                    let y: f32 = bounds.origin.y.into();
+                    let w: f32 = bounds.size.width.into();
+                    let h: f32 = bounds.size.height.into();
+                    let pad = 2.5f32;
+                    let mut p1 = PathBuilder::stroke(px(2.0));
+                    p1.move_to(point(px(x + pad), px(y + pad)));
+                    p1.line_to(point(px(x + w - pad), px(y + h - pad)));
+                    if let Ok(path) = p1.build() {
+                        window.paint_path(path, color);
+                    }
+                    let mut p2 = PathBuilder::stroke(px(2.0));
+                    p2.move_to(point(px(x + w - pad), px(y + pad)));
+                    p2.line_to(point(px(x + pad), px(y + h - pad)));
+                    if let Ok(path) = p2.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .w(px(14.0))
+            .h(px(14.0)),
+        )
 }
 
 fn render_section_header(

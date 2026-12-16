@@ -58,6 +58,8 @@ pub struct ChatMember {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatBot {
     pub bot_id: Uuid,
+    #[serde(default)]
+    pub username: String,
     pub name: String,
     pub owner_id: Uuid,
     pub avatar_url: Option<String>,
@@ -155,6 +157,8 @@ pub struct BotInfo {
     pub username: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
     pub webhook_path: String,
     pub outbound_webhook_url: Option<String>,
     pub api_token: Option<String>,

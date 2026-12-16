@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,6 +46,9 @@ pub(crate) enum ActiveField {
     BotUsername,
     BotName,
     BotWebhookUrl,
+    BotEditName,
+    BotEditUsername,
+    BotEditWebhookUrl,
     ProfileDisplayName,
 }
 
@@ -54,6 +58,7 @@ pub(crate) enum ActiveModal {
     NewGroup,
     GroupInfo,
     Bots,
+    BotProfile,
     Settings,
     Profile,
 }
@@ -133,12 +138,15 @@ pub struct SeikaApp {
     pub(crate) screen_preset: ScreenQualityPreset,
     pub(crate) active_field: ActiveField,
     input_selections: HashMap<ActiveField, FieldSelection>,
-    dragging_field: Option<ActiveField>,
+    pub(crate) dragging_field: Option<ActiveField>,
     input_geometries: Rc<RefCell<HashMap<ActiveField, InputGeometry>>>,
     pub(crate) dragging_slider: Option<SliderKind>,
     pub(crate) slider_bounds: Rc<RefCell<HashMap<SliderKind, Bounds<Pixels>>>>,
+    pub(crate) sidebar_width: f32,
+    pub(crate) resizing_sidebar: bool,
     pub(crate) app_icon_image: Option<Arc<RenderImage>>,
     pub(crate) my_avatar_image: Option<Arc<RenderImage>>,
+    pub(crate) bot_avatars: HashMap<Uuid, Arc<RenderImage>>,
 
     // Auth & connection state
     auth_step: AuthStep,
@@ -185,6 +193,14 @@ pub struct SeikaApp {
     pub(crate) new_bot_username: String,
     pub(crate) new_bot_name: String,
     pub(crate) new_bot_webhook: String,
+    pub(crate) new_bot_avatar_path: Option<PathBuf>,
+    pub(crate) new_bot_avatar_preview: Option<Arc<RenderImage>>,
+    pub(crate) last_created_bot_webhook: Option<String>,
+    pub(crate) profile_bot: Option<BotInfo>,
+    pub(crate) bot_edit_name: String,
+    pub(crate) bot_edit_username: String,
+    pub(crate) bot_edit_webhook: String,
+    pub(crate) bot_profile_token_notice: Option<String>,
     pub(crate) profile_name_draft: String,
     pub(crate) last_bot_secret_notice: Option<String>,
     pub(crate) show_owner_leave_prompt: bool,
@@ -223,6 +239,8 @@ impl SeikaApp {
         config.audio_bitrate_kbps = audio_bitrate;
         let mic_vol = config.mic_volume.min(200);
         config.mic_volume = mic_vol;
+        let sidebar_width = config.sidebar_width.clamp(220.0, 520.0);
+        config.sidebar_width = sidebar_width;
         let audio = AudioSettings {
             bitrate_kbps: audio_bitrate,
             noise_suppression: ns_level > 0,
@@ -271,8 +289,11 @@ impl SeikaApp {
             input_geometries: Rc::new(RefCell::new(HashMap::new())),
             dragging_slider: None,
             slider_bounds: Rc::new(RefCell::new(HashMap::new())),
+            sidebar_width,
+            resizing_sidebar: false,
             app_icon_image,
             my_avatar_image: None,
+            bot_avatars: HashMap::new(),
             auth_step: AuthStep::Choose,
             server_url_input,
             username_input,
@@ -313,6 +334,14 @@ impl SeikaApp {
             new_bot_username: String::new(),
             new_bot_name: String::new(),
             new_bot_webhook: String::new(),
+            new_bot_avatar_path: None,
+            new_bot_avatar_preview: None,
+            last_created_bot_webhook: None,
+            profile_bot: None,
+            bot_edit_name: String::new(),
+            bot_edit_username: String::new(),
+            bot_edit_webhook: String::new(),
+            bot_profile_token_notice: None,
             profile_name_draft: String::new(),
             last_bot_secret_notice: None,
             show_owner_leave_prompt: false,
@@ -775,6 +804,9 @@ impl SeikaApp {
                     ActiveField::BotName => ActiveField::BotUsername,
                     ActiveField::BotUsername => ActiveField::BotWebhookUrl,
                     ActiveField::BotWebhookUrl => ActiveField::BotName,
+                    ActiveField::BotEditName => ActiveField::BotEditUsername,
+                    ActiveField::BotEditUsername => ActiveField::BotEditWebhookUrl,
+                    ActiveField::BotEditWebhookUrl => ActiveField::BotEditName,
                     other => other,
                 };
                 self.select_field_end(next);
@@ -785,10 +817,9 @@ impl SeikaApp {
                 self.active_field = ActiveField::None;
                 self.dragging_field = None;
                 self.dragging_slider = None;
+                self.resizing_sidebar = false;
                 self.plus_menu_open = false;
-                self.open_settings_dropdown = None;
-                self.active_modal = None;
-                self.show_owner_leave_prompt = false;
+                self.close_modal();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -803,6 +834,10 @@ impl SeikaApp {
                     ActiveField::VoteNameDraft => self.propose_group_name_vote(),
                     ActiveField::BotName => self.select_field_end(ActiveField::BotUsername),
                     ActiveField::BotUsername | ActiveField::BotWebhookUrl => self.create_new_bot(),
+                    ActiveField::BotEditName => self.select_field_end(ActiveField::BotEditUsername),
+                    ActiveField::BotEditUsername | ActiveField::BotEditWebhookUrl => {
+                        self.save_bot_profile()
+                    }
                     ActiveField::ProfileDisplayName => self.save_profile_display_name(),
                     _ => {}
                 }
@@ -827,6 +862,9 @@ impl SeikaApp {
             ActiveField::BotUsername => Some(&self.new_bot_username),
             ActiveField::BotName => Some(&self.new_bot_name),
             ActiveField::BotWebhookUrl => Some(&self.new_bot_webhook),
+            ActiveField::BotEditName => Some(&self.bot_edit_name),
+            ActiveField::BotEditUsername => Some(&self.bot_edit_username),
+            ActiveField::BotEditWebhookUrl => Some(&self.bot_edit_webhook),
             ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
             ActiveField::None => None,
         }
@@ -1099,6 +1137,21 @@ impl SeikaApp {
     }
 
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.resizing_sidebar {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                self.resizing_sidebar = false;
+                let _ = self.config.save();
+                return;
+            }
+            let x: f32 = ev.position.x.into();
+            let clamped = x.clamp(220.0, 520.0);
+            if (clamped - self.sidebar_width).abs() > 0.5 {
+                self.sidebar_width = clamped;
+                self.config.sidebar_width = clamped;
+                cx.notify();
+            }
+            return;
+        }
         if let Some(slider) = self.dragging_slider {
             if ev.pressed_button != Some(MouseButton::Left) {
                 self.dragging_slider = None;
@@ -1135,6 +1188,10 @@ impl SeikaApp {
         if self.dragging_slider.take().is_some() {
             let _ = self.config.save();
         }
+        if self.resizing_sidebar {
+            self.resizing_sidebar = false;
+            let _ = self.config.save();
+        }
     }
 
     fn active_input_ref(&self) -> Option<&str> {
@@ -1151,6 +1208,9 @@ impl SeikaApp {
             ActiveField::BotUsername => Some(&self.new_bot_username),
             ActiveField::BotName => Some(&self.new_bot_name),
             ActiveField::BotWebhookUrl => Some(&self.new_bot_webhook),
+            ActiveField::BotEditName => Some(&self.bot_edit_name),
+            ActiveField::BotEditUsername => Some(&self.bot_edit_username),
+            ActiveField::BotEditWebhookUrl => Some(&self.bot_edit_webhook),
             ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
             ActiveField::None => None,
         }
@@ -1170,6 +1230,9 @@ impl SeikaApp {
             ActiveField::BotUsername => Some(&mut self.new_bot_username),
             ActiveField::BotName => Some(&mut self.new_bot_name),
             ActiveField::BotWebhookUrl => Some(&mut self.new_bot_webhook),
+            ActiveField::BotEditName => Some(&mut self.bot_edit_name),
+            ActiveField::BotEditUsername => Some(&mut self.bot_edit_username),
+            ActiveField::BotEditWebhookUrl => Some(&mut self.bot_edit_webhook),
             ActiveField::ProfileDisplayName => Some(&mut self.profile_name_draft),
             ActiveField::None => None,
         }
@@ -1328,6 +1391,7 @@ impl SeikaApp {
         if self.my_avatar_image.is_none() {
             self.load_my_avatar();
         }
+        self.load_missing_bot_avatars();
         self.refresh_selected_chat();
     }
 
@@ -1674,10 +1738,236 @@ impl SeikaApp {
         }
     }
 
+    pub(crate) fn close_modal(&mut self) {
+        self.active_modal = None;
+        self.open_settings_dropdown = None;
+        self.show_owner_leave_prompt = false;
+        self.last_bot_secret_notice = None;
+        self.last_created_bot_webhook = None;
+        self.bot_profile_token_notice = None;
+        self.new_bot_avatar_path = None;
+        if let Some(old) = self.new_bot_avatar_preview.take() {
+            self.retired_images.push(old);
+        }
+    }
+
+    pub(crate) fn open_create_bot_modal(&mut self) {
+        self.plus_menu_open = false;
+        self.open_settings_dropdown = None;
+        self.last_bot_secret_notice = None;
+        self.last_created_bot_webhook = None;
+        self.new_bot_name.clear();
+        self.new_bot_username.clear();
+        self.new_bot_webhook.clear();
+        self.new_bot_avatar_path = None;
+        if let Some(old) = self.new_bot_avatar_preview.take() {
+            self.retired_images.push(old);
+        }
+        self.active_modal = Some(ActiveModal::Bots);
+        self.select_field_end(ActiveField::BotName);
+    }
+
+    pub(crate) fn pick_new_bot_avatar(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+        else {
+            return;
+        };
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Some(img) = build_any_render_image(&bytes)
+            && let Some(old) = self.new_bot_avatar_preview.replace(img)
+        {
+            self.retired_images.push(old);
+        }
+        self.new_bot_avatar_path = Some(path);
+    }
+
+    pub(crate) fn load_missing_bot_avatars(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let mut to_fetch: Vec<Uuid> = Vec::new();
+        for c in &self.chats {
+            for b in &c.bots {
+                if b.avatar_url.is_some()
+                    && !self.bot_avatars.contains_key(&b.bot_id)
+                    && !to_fetch.contains(&b.bot_id)
+                {
+                    to_fetch.push(b.bot_id);
+                }
+            }
+        }
+        for b in &self.bots {
+            if b.avatar_url.is_some()
+                && !self.bot_avatars.contains_key(&b.id)
+                && !to_fetch.contains(&b.id)
+            {
+                to_fetch.push(b.id);
+            }
+        }
+        for bid in to_fetch {
+            if let Ok(bytes) = self.rt.block_on(client.fetch_bot_avatar(bid))
+                && let Some(img) = build_any_render_image(&bytes)
+            {
+                self.bot_avatars.insert(bid, img);
+            }
+        }
+    }
+
+    pub(crate) fn open_bot_profile(&mut self, bot_id: Uuid) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.plus_menu_open = false;
+        self.open_settings_dropdown = None;
+        self.bot_profile_token_notice = None;
+        self.error_banner = None;
+
+        let info = match self.rt.block_on(client.get_bot(bot_id)) {
+            Ok(b) => Some(b),
+            Err(_) => self.bots.iter().find(|b| b.id == bot_id).cloned(),
+        };
+
+        let Some(bot) = info else {
+            return;
+        };
+        if bot.avatar_url.is_some()
+            && !self.bot_avatars.contains_key(&bot.id)
+            && let Ok(bytes) = self.rt.block_on(client.fetch_bot_avatar(bot.id))
+            && let Some(img) = build_any_render_image(&bytes)
+        {
+            self.bot_avatars.insert(bot.id, img);
+        }
+        self.bot_edit_name = bot.name.clone();
+        self.bot_edit_username = bot.username.clone();
+        self.bot_edit_webhook = bot.outbound_webhook_url.clone().unwrap_or_default();
+        self.profile_bot = Some(bot);
+        self.active_modal = Some(ActiveModal::BotProfile);
+    }
+
+    pub(crate) fn save_bot_profile(&mut self) {
+        let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
+            return;
+        };
+        let name = self.bot_edit_name.trim().to_string();
+        let username = self.bot_edit_username.trim().to_string();
+        let webhook = self.bot_edit_webhook.trim().to_string();
+        if name.is_empty() || username.is_empty() {
+            return;
+        }
+        match self.rt.block_on(client.update_bot(
+            bot.id,
+            Some(&username),
+            Some(&name),
+            Some(&webhook),
+        )) {
+            Ok(updated) => {
+                self.bot_edit_name = updated.name.clone();
+                self.bot_edit_username = updated.username.clone();
+                self.bot_edit_webhook = updated.outbound_webhook_url.clone().unwrap_or_default();
+                self.profile_bot = Some(updated);
+                self.error_banner = None;
+                self.refresh_workspace();
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn upload_profile_bot_avatar(&mut self) {
+        let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+        else {
+            return;
+        };
+        match self.rt.block_on(client.upload_bot_avatar(bot.id, &path)) {
+            Ok(val) => {
+                if let Some(pb) = self.profile_bot.as_mut()
+                    && let Some(url) = val.get("avatar_url").and_then(|v| v.as_str())
+                {
+                    pb.avatar_url = Some(url.to_string());
+                }
+                if let Ok(bytes) = std::fs::read(&path)
+                    && let Some(img) = build_any_render_image(&bytes)
+                    && let Some(old) = self.bot_avatars.insert(bot.id, img)
+                {
+                    self.retired_images.push(old);
+                }
+                self.refresh_workspace();
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn reroll_profile_bot_token(&mut self) {
+        let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
+            return;
+        };
+        match self.rt.block_on(client.reroll_bot_token(bot.id)) {
+            Ok(val) => {
+                if let Some(tok) = val.get("api_token").and_then(|v| v.as_str()) {
+                    self.bot_profile_token_notice = Some(tok.to_string());
+                }
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn delete_profile_bot(&mut self) {
+        let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
+            return;
+        };
+        match self.rt.block_on(client.delete_bot(bot.id)) {
+            Ok(_) => {
+                if let Some(old) = self.bot_avatars.remove(&bot.id) {
+                    self.retired_images.push(old);
+                }
+                if let Some(sel_id) = self.selected_chat_id
+                    && self.chats.iter().any(|c| {
+                        c.id == sel_id && c.is_bot_dm && c.bots.iter().any(|b| b.bot_id == bot.id)
+                    })
+                {
+                    self.selected_chat_id = None;
+                    self.messages.clear();
+                }
+                self.profile_bot = None;
+                self.close_modal();
+                self.refresh_workspace();
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
     pub(crate) fn create_new_bot(&mut self) {
         let Some(client) = self.client.clone() else {
             return;
         };
+        self.last_bot_secret_notice = None;
+        self.last_created_bot_webhook = None;
         let username = self.new_bot_username.trim().to_string();
         let name = self.new_bot_name.trim().to_string();
         if username.is_empty() || name.is_empty() {
@@ -1700,36 +1990,35 @@ impl SeikaApp {
                 Some(webhook.as_str())
             },
         )) {
-            Ok(bot) => {
+            Ok(mut bot) => {
+                if let Some(path) = self.new_bot_avatar_path.take()
+                    && self
+                        .rt
+                        .block_on(client.upload_bot_avatar(bot.id, &path))
+                        .is_ok()
+                {
+                    bot.avatar_url = Some(format!("/api/v1/bots/{}/avatar", bot.id));
+                    if let Some(preview) = self.new_bot_avatar_preview.take()
+                        && let Some(old) = self.bot_avatars.insert(bot.id, preview)
+                    {
+                        self.retired_images.push(old);
+                    }
+                } else if let Some(old) = self.new_bot_avatar_preview.take() {
+                    self.retired_images.push(old);
+                }
+
                 self.last_bot_secret_notice = Some(format!(
                     "Token: {} | HMAC Secret: {}",
                     bot.api_token.clone().unwrap_or_default(),
                     bot.signing_secret.clone().unwrap_or_default()
                 ));
+                self.last_created_bot_webhook =
+                    Some(format!("{}{}", self.config.server_url, bot.webhook_path));
                 self.new_bot_username.clear();
                 self.new_bot_name.clear();
                 self.new_bot_webhook.clear();
                 self.bots.insert(0, bot);
                 self.refresh_workspace();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
-    }
-
-    pub(crate) fn reroll_bot_token(&mut self, bot_id: Uuid) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        match self.rt.block_on(client.reroll_bot_token(bot_id)) {
-            Ok(val) => {
-                if let Some(tok) = val.get("api_token").and_then(|v| v.as_str()) {
-                    self.last_bot_secret_notice = Some(format!("New Token: {tok}"));
-                }
             }
             Err(e) => {
                 self.error_banner = Some(
@@ -1865,11 +2154,12 @@ impl SeikaApp {
         self.session = None;
         self.token_refreshed_at = None;
         self.challenge = None;
-        self.active_modal = None;
+        self.close_modal();
         self.plus_menu_open = false;
         self.search_open = false;
-        self.open_settings_dropdown = None;
         self.dragging_slider = None;
+        self.resizing_sidebar = false;
+        self.profile_bot = None;
         self.profile_name_draft.clear();
         self.call_fullscreen = false;
         self.auth_step = AuthStep::Choose;
@@ -1878,6 +2168,9 @@ impl SeikaApp {
             self.retired_images.push(old);
         }
         if let Some(old) = self.my_avatar_image.take() {
+            self.retired_images.push(old);
+        }
+        for (_, old) in self.bot_avatars.drain() {
             self.retired_images.push(old);
         }
         self.ws_rx = None;

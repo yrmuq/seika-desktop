@@ -507,6 +507,92 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-3001").await
     }
 
+    pub async fn get_bot(&self, bot_id: Uuid) -> ClientResult<BotInfo> {
+        let resp = self
+            .auth_header(self.http.get(self.url(&format!("/api/v1/bots/{bot_id}"))))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn update_bot(
+        &self,
+        bot_id: Uuid,
+        username: Option<&str>,
+        name: Option<&str>,
+        outbound_webhook_url: Option<&str>,
+    ) -> ClientResult<BotInfo> {
+        let resp = self
+            .auth_header(self.http.patch(self.url(&format!("/api/v1/bots/{bot_id}"))))
+            .json(&serde_json::json!({
+                "username": username,
+                "name": name,
+                "outbound_webhook_url": outbound_webhook_url,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn delete_bot(&self, bot_id: Uuid) -> ClientResult<serde_json::Value> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .delete(self.url(&format!("/api/v1/bots/{bot_id}"))),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn upload_bot_avatar(
+        &self,
+        bot_id: Uuid,
+        path: &Path,
+    ) -> ClientResult<serde_json::Value> {
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", format!("read avatar failed: {e}")))?;
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("avatar.png")
+            .to_string();
+        let part = Part::bytes(bytes).file_name(filename);
+        let form = Form::new().part("avatar", part);
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/bots/{bot_id}/avatar")))
+                    .multipart(form),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn fetch_bot_avatar(&self, bot_id: Uuid) -> ClientResult<Vec<u8>> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .get(self.url(&format!("/api/v1/bots/{bot_id}/avatar"))),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(ClientError::new("SEIKA-DESK-3001", "avatar unavailable"));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))
+    }
+
     pub async fn reroll_bot_token(&self, bot_id: Uuid) -> ClientResult<serde_json::Value> {
         let resp = self
             .auth_header(

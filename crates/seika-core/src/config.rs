@@ -43,6 +43,8 @@ pub struct AppConfig {
     pub noise_suppression_level: u8,
     #[serde(default = "default_mic_volume")]
     pub mic_volume: u8,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
     #[serde(default)]
     pub saved_username: String,
     #[serde(default)]
@@ -69,6 +71,10 @@ fn default_mic_volume() -> u8 {
     100
 }
 
+fn default_sidebar_width() -> f32 {
+    312.0
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -81,6 +87,7 @@ impl Default for AppConfig {
             noise_suppression: false,
             noise_suppression_level: 0,
             mic_volume: default_mic_volume(),
+            sidebar_width: default_sidebar_width(),
             saved_username: String::new(),
             refresh_token: None,
         }
