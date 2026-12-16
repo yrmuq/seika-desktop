@@ -481,11 +481,11 @@ mod live {
                                                 let tb = map
                                                     .entry(key_for_task.clone())
                                                     .or_insert_with(AudioTrackBuffer::new);
-                                                for pair in frame.data.chunks_exact(2) {
+                                                for &pair in frame.data.as_chunks::<2>().0 {
                                                     if tb.frames.len() >= MAX_TRACK_FRAMES {
                                                         tb.frames.pop_front();
                                                     }
-                                                    tb.frames.push_back([pair[0], pair[1]]);
+                                                    tb.frames.push_back(pair);
                                                 }
                                                 if !tb.primed
                                                     && tb.frames.len() >= JITTER_PREFILL_FRAMES
