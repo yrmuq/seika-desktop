@@ -190,8 +190,8 @@ enum AuthTaskResult {
 
 enum CallConnectResult {
     Connected {
-        call: CallJoinInfo,
-        session: LiveCallSession,
+        call: Box<CallJoinInfo>,
+        session: Box<LiveCallSession>,
     },
     Err {
         code: &'static str,
@@ -614,9 +614,10 @@ impl SeikaApp {
                     changed = true;
                     match res {
                         CallConnectResult::Connected { call, session } => {
+                            let session = *session;
                             self.call_snapshot = session.snapshot();
                             self.live_session = Some(session);
-                            self.active_call = Some(call);
+                            self.active_call = Some(*call);
                             self.incoming_call = None;
                             self.error_banner = None;
                             self.status_banner = Some(format!(
@@ -2764,7 +2765,10 @@ impl SeikaApp {
                     .await
                     {
                         Ok(session) => {
-                            let _ = tx.send(CallConnectResult::Connected { call, session });
+                            let _ = tx.send(CallConnectResult::Connected {
+                                call: Box::new(call),
+                                session: Box::new(session),
+                            });
                         }
                         Err(e) => {
                             let _ = client.leave_call(chat_id).await;
