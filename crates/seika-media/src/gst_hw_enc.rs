@@ -42,43 +42,56 @@ pub struct H264ParamCache {
 
 impl H264ParamCache {
     pub fn process_access_unit(&mut self, data: Vec<u8>) -> (Vec<u8>, bool) {
-        let mut has_sps = false;
-        let mut has_pps = false;
+        let nals = scan_h264_nals(&data);
         let mut is_idr = false;
-
-        for (start, end, nal_type) in scan_h264_nals(&data) {
-            match nal_type {
+        let mut rebuild = false;
+        let mut params = (false, false);
+        for &(start, end, kind) in &nals {
+            let nal = &data[start..end];
+            rebuild |= nal.starts_with(&[0, 0, 1]) || matches!(kind, 6 | 9);
+            match kind {
                 7 => {
-                    has_sps = true;
+                    params.0 = true;
                     self.sps.clear();
-                    self.sps.extend_from_slice(&data[start..end]);
+                    append_annex_b(&mut self.sps, nal);
                 }
                 8 => {
-                    has_pps = true;
+                    params.1 = true;
                     self.pps.clear();
-                    self.pps.extend_from_slice(&data[start..end]);
+                    append_annex_b(&mut self.pps, nal);
                 }
-                5 => {
-                    is_idr = true;
-                }
+                5 => is_idr = true,
                 _ => {}
             }
         }
-
-        if is_idr && (!has_sps || !has_pps) && !self.sps.is_empty() && !self.pps.is_empty() {
-            let mut out = Vec::with_capacity(self.sps.len() + self.pps.len() + data.len());
-            if !has_sps {
-                out.extend_from_slice(&self.sps);
-            }
-            if !has_pps {
-                out.extend_from_slice(&self.pps);
-            }
-            out.extend_from_slice(&data);
-            return (out, true);
+        let restore =
+            is_idr && !(params.0 && params.1) && !self.sps.is_empty() && !self.pps.is_empty();
+        if !rebuild && !restore {
+            return (data, is_idr);
         }
 
-        (data, is_idr)
+        // Match WebRTC's four-byte Annex B reconstruction for AES-GCM authenticated headers.
+        let mut out = Vec::with_capacity(data.len() + self.sps.len() + self.pps.len() + nals.len());
+        if restore {
+            out.extend_from_slice(&self.sps);
+            out.extend_from_slice(&self.pps);
+        }
+        for (start, end, kind) in nals {
+            // Omit AUD and SEI so encoder metadata cannot overflow WebRTC's u8 header length.
+            if matches!(kind, 6 | 9) || (restore && matches!(kind, 7 | 8)) {
+                continue;
+            }
+            append_annex_b(&mut out, &data[start..end]);
+        }
+        (out, is_idr)
     }
+}
+
+fn append_annex_b(out: &mut Vec<u8>, nal: &[u8]) {
+    if nal.starts_with(&[0, 0, 1]) {
+        out.push(0);
+    }
+    out.extend_from_slice(nal);
 }
 
 /// Scans an Annex-B H.264 buffer and yields `(start_code_offset, nal_end_offset, nal_unit_type)`.
@@ -770,7 +783,7 @@ mod linux_gst {
                 }
             };
 
-            Some(EncodedPacket { data, is_keyframe })
+            (!data.is_empty()).then_some(EncodedPacket { data, is_keyframe })
         }
 
         /// Encodes one BGRx/BGRA frame on the GPU and returns any resulting encoded packets.
@@ -894,6 +907,25 @@ mod tests {
         assert!(kf3);
         let nals: Vec<u8> = scan_h264_nals(&out3).into_iter().map(|t| t.2).collect();
         assert_eq!(nals, vec![7, 8, 5]);
+    }
+
+    #[test]
+    fn encrypted_h264_headers_survive_rtp_reassembly() {
+        let mut cache = H264ParamCache::default();
+        let mixed = vec![
+            0, 0, 1, 9, 16, 0, 0, 0, 1, 0x67, 42, 0, 0, 1, 0x68, 10, 0, 0, 1, 6, 5, 0, 0, 1, 0x65,
+            88,
+        ];
+        let expected = vec![
+            0, 0, 0, 1, 0x67, 42, 0, 0, 0, 1, 0x68, 10, 0, 0, 0, 1, 0x65, 88,
+        ];
+        assert_eq!(cache.process_access_unit(mixed), (expected.clone(), true));
+        let pps_only = vec![0, 0, 0, 1, 0x68, 10, 0, 0, 1, 0x65, 88];
+        assert_eq!(cache.process_access_unit(pps_only), (expected, true));
+        assert_eq!(
+            cache.process_access_unit(vec![0, 0, 1, 0x41, 77]),
+            (vec![0, 0, 0, 1, 0x41, 77], false)
+        );
     }
 
     #[test]
