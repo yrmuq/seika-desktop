@@ -9,8 +9,8 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage,
-    ShapedLine, SharedString, StatefulInteractiveElement, Styled, StyledImage, TextAlign, TextRun,
-    UTF16Selection, Window, canvas, div, fill, img, point, px, size,
+    ScrollHandle, ShapedLine, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    TextAlign, TextRun, UTF16Selection, Window, canvas, div, fill, img, point, px, size,
 };
 use image::{Frame, RgbaImage};
 use seika_core::client::SeikaClient;
@@ -31,13 +31,14 @@ use crate::APP_ICON_PNG;
 use crate::theme::Palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ActiveField {
+pub(crate) enum ActiveField {
     None,
     ServerUrl,
     Username,
     Password,
     InviteCode,
     TotpCode,
+    ChatSearch,
     MessageDraft,
     GroupName,
     VoteNameDraft,
@@ -46,8 +47,10 @@ enum ActiveField {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScreenTab {
-    Chats,
+pub(crate) enum ActiveModal {
+    NewDm,
+    NewGroup,
+    GroupInfo,
     Bots,
     Settings,
 }
@@ -93,32 +96,32 @@ struct InputGeometry {
     masked: bool,
 }
 
-struct RenderedVideoTile {
-    id: String,
-    label: String,
-    is_screen: bool,
-    seq: u64,
-    image: Arc<RenderImage>,
+pub(crate) struct RenderedVideoTile {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) is_screen: bool,
+    pub(crate) seq: u64,
+    pub(crate) image: Arc<RenderImage>,
 }
 
-struct IncomingCallAlert {
-    chat_id: Uuid,
-    caller_name: String,
+pub(crate) struct IncomingCallAlert {
+    pub(crate) chat_id: Uuid,
+    pub(crate) caller_name: String,
 }
 
 pub struct SeikaApp {
-    rt: Arc<Runtime>,
-    focus_handle: FocusHandle,
-    config: AppConfig,
-    i18n: Localizer,
-    media: MediaCapabilities,
-    audio: AudioSettings,
-    screen_preset: ScreenQualityPreset,
-    active_field: ActiveField,
+    pub(crate) rt: Arc<Runtime>,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) config: AppConfig,
+    pub(crate) i18n: Localizer,
+    pub(crate) media: MediaCapabilities,
+    pub(crate) audio: AudioSettings,
+    pub(crate) screen_preset: ScreenQualityPreset,
+    pub(crate) active_field: ActiveField,
     input_selections: HashMap<ActiveField, FieldSelection>,
     dragging_field: Option<ActiveField>,
     input_geometries: Rc<RefCell<HashMap<ActiveField, InputGeometry>>>,
-    app_icon_image: Option<Arc<RenderImage>>,
+    pub(crate) app_icon_image: Option<Arc<RenderImage>>,
 
     // Auth & connection state
     auth_step: AuthStep,
@@ -130,38 +133,44 @@ pub struct SeikaApp {
     server_meta: Option<ServerMeta>,
     challenge: Option<AuthChallenge>,
     totp_qr_image: Option<Arc<RenderImage>>,
-    session: Option<AuthSession>,
-    client: Option<SeikaClient>,
+    pub(crate) session: Option<AuthSession>,
+    pub(crate) client: Option<SeikaClient>,
     ws_rx: Option<UnboundedReceiver<WsEvent>>,
-    status_banner: Option<String>,
-    error_banner: Option<String>,
+    pub(crate) status_banner: Option<String>,
+    pub(crate) error_banner: Option<String>,
 
     // Main workspace state
-    tab: ScreenTab,
-    users: Vec<UserInfo>,
-    chats: Vec<ChatSummary>,
-    selected_chat_id: Option<Uuid>,
-    messages: Vec<ChatMessage>,
-    votes: Vec<GroupVote>,
-    bots: Vec<BotInfo>,
-    incoming_call: Option<IncomingCallAlert>,
+    pub(crate) active_modal: Option<ActiveModal>,
+    pub(crate) chat_search: String,
+    pub(crate) collapse_unread_groups: bool,
+    pub(crate) collapse_groups: bool,
+    pub(crate) collapse_people: bool,
+    pub(crate) collapse_bots: bool,
+    pub(crate) call_fullscreen: bool,
+    pub(crate) messages_scroll_handle: ScrollHandle,
+    pub(crate) users: Vec<UserInfo>,
+    pub(crate) chats: Vec<ChatSummary>,
+    pub(crate) selected_chat_id: Option<Uuid>,
+    pub(crate) messages: Vec<ChatMessage>,
+    pub(crate) votes: Vec<GroupVote>,
+    pub(crate) bots: Vec<BotInfo>,
+    pub(crate) incoming_call: Option<IncomingCallAlert>,
 
     // Drafts & modals
-    message_draft: String,
-    new_group_name: String,
-    new_group_mode: String,
-    vote_name_draft: String,
-    new_bot_name: String,
-    new_bot_webhook: String,
-    last_bot_secret_notice: Option<String>,
-    show_owner_leave_prompt: bool,
-    show_dm_picker: bool,
+    pub(crate) message_draft: String,
+    pub(crate) new_group_name: String,
+    pub(crate) new_group_mode: String,
+    pub(crate) vote_name_draft: String,
+    pub(crate) new_bot_name: String,
+    pub(crate) new_bot_webhook: String,
+    pub(crate) last_bot_secret_notice: Option<String>,
+    pub(crate) show_owner_leave_prompt: bool,
 
     // Live WebRTC call & GPU video rendering state
-    active_call: Option<CallJoinInfo>,
-    live_session: Option<LiveCallSession>,
-    call_snapshot: CallSnapshot,
-    video_tiles: HashMap<String, RenderedVideoTile>,
+    pub(crate) active_call: Option<CallJoinInfo>,
+    pub(crate) live_session: Option<LiveCallSession>,
+    pub(crate) call_snapshot: CallSnapshot,
+    pub(crate) video_tiles: HashMap<String, RenderedVideoTile>,
     retired_images: Vec<Arc<RenderImage>>,
 }
 
@@ -233,7 +242,14 @@ impl SeikaApp {
             ws_rx: None,
             status_banner: None,
             error_banner: None,
-            tab: ScreenTab::Chats,
+            active_modal: None,
+            chat_search: String::new(),
+            collapse_unread_groups: false,
+            collapse_groups: false,
+            collapse_people: false,
+            collapse_bots: false,
+            call_fullscreen: false,
+            messages_scroll_handle: ScrollHandle::new(),
             users: Vec::new(),
             chats: Vec::new(),
             selected_chat_id: None,
@@ -249,7 +265,6 @@ impl SeikaApp {
             new_bot_webhook: String::new(),
             last_bot_secret_notice: None,
             show_owner_leave_prompt: false,
-            show_dm_picker: false,
             active_call: None,
             live_session: None,
             call_snapshot: CallSnapshot::default(),
@@ -334,11 +349,41 @@ impl SeikaApp {
     fn apply_ws_event(&mut self, ev: WsEvent) {
         match ev.event_type.as_str() {
             "message.created" => {
-                if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload)
-                    && self.selected_chat_id == Some(msg.chat_id)
-                    && !self.messages.iter().any(|m| m.id == msg.id)
-                {
-                    self.messages.push(msg);
+                if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
+                    let my_id = self.session.as_ref().map(|s| s.user.id);
+                    let preview = {
+                        let trimmed = msg.content.trim();
+                        if !trimmed.is_empty() {
+                            trimmed.chars().take(80).collect::<String>()
+                        } else if !msg.attachments.is_empty() {
+                            "[File]".to_string()
+                        } else {
+                            String::new()
+                        }
+                    };
+                    let is_mine = msg.sender_user_id.is_some() && msg.sender_user_id == my_id;
+                    let is_open = self.selected_chat_id == Some(msg.chat_id);
+
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.id == msg.chat_id) {
+                        chat.last_message_preview = Some(preview);
+                        chat.last_message_at = Some(msg.created_at);
+                        chat.last_message_from_bot = msg.sender_bot_id.is_some();
+                        if !is_open && !is_mine {
+                            chat.unread_count += 1;
+                        }
+                    } else {
+                        self.refresh_workspace();
+                    }
+
+                    if is_open {
+                        if !self.messages.iter().any(|m| m.id == msg.id) {
+                            self.messages.push(msg.clone());
+                            self.messages_scroll_handle.scroll_to_bottom();
+                        }
+                        if let Some(client) = self.client.clone() {
+                            let _ = self.rt.block_on(client.mark_chat_read(msg.chat_id));
+                        }
+                    }
                 }
             }
             "message.updated" => {
@@ -387,18 +432,18 @@ impl SeikaApp {
         }
     }
 
-    fn set_language(&mut self, pref: LanguagePref) {
+    pub(crate) fn set_language(&mut self, pref: LanguagePref) {
         self.config.language = pref;
         self.i18n = Localizer::load(pref);
         let _ = self.config.save();
     }
 
-    fn set_theme(&mut self, pref: ThemePref) {
+    pub(crate) fn set_theme(&mut self, pref: ThemePref) {
         self.config.theme = pref;
         let _ = self.config.save();
     }
 
-    fn set_screen_preset(&mut self, preset: ScreenQualityPreset) {
+    pub(crate) fn set_screen_preset(&mut self, preset: ScreenQualityPreset) {
         self.screen_preset = preset;
         self.config.screen_preset = preset.id().to_string();
         let _ = self.config.save();
@@ -540,8 +585,8 @@ impl SeikaApp {
             "escape" => {
                 self.active_field = ActiveField::None;
                 self.dragging_field = None;
+                self.active_modal = None;
                 self.show_owner_leave_prompt = false;
-                self.show_dm_picker = false;
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -571,6 +616,7 @@ impl SeikaApp {
             ActiveField::Password => Some(&self.password_input),
             ActiveField::InviteCode => Some(&self.invite_input),
             ActiveField::TotpCode => Some(&self.totp_input),
+            ActiveField::ChatSearch => Some(&self.chat_search),
             ActiveField::MessageDraft => Some(&self.message_draft),
             ActiveField::GroupName => Some(&self.new_group_name),
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
@@ -612,7 +658,7 @@ impl SeikaApp {
         }
     }
 
-    fn select_field_end(&mut self, field: ActiveField) {
+    pub(crate) fn select_field_end(&mut self, field: ActiveField) {
         self.active_field = field;
         let len = self.field_char_len(field);
         self.input_selections
@@ -879,6 +925,7 @@ impl SeikaApp {
             ActiveField::Password => None,
             ActiveField::InviteCode => Some(&self.invite_input),
             ActiveField::TotpCode => Some(&self.totp_input),
+            ActiveField::ChatSearch => Some(&self.chat_search),
             ActiveField::MessageDraft => Some(&self.message_draft),
             ActiveField::GroupName => Some(&self.new_group_name),
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
@@ -895,6 +942,7 @@ impl SeikaApp {
             ActiveField::Password => Some(&mut self.password_input),
             ActiveField::InviteCode => Some(&mut self.invite_input),
             ActiveField::TotpCode => Some(&mut self.totp_input),
+            ActiveField::ChatSearch => Some(&mut self.chat_search),
             ActiveField::MessageDraft => Some(&mut self.message_draft),
             ActiveField::GroupName => Some(&mut self.new_group_name),
             ActiveField::VoteNameDraft => Some(&mut self.vote_name_draft),
@@ -1040,7 +1088,7 @@ impl SeikaApp {
         }
     }
 
-    fn refresh_workspace(&mut self) {
+    pub(crate) fn refresh_workspace(&mut self) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1048,9 +1096,6 @@ impl SeikaApp {
             self.users = users;
         }
         if let Ok(chats) = self.rt.block_on(client.list_chats()) {
-            if self.selected_chat_id.is_none() {
-                self.selected_chat_id = chats.first().map(|c| c.id);
-            }
             self.chats = chats;
         }
         if let Ok(bots) = self.rt.block_on(client.list_bots()) {
@@ -1059,19 +1104,35 @@ impl SeikaApp {
         self.refresh_selected_chat();
     }
 
-    fn refresh_selected_chat(&mut self) {
+    pub(crate) fn select_chat(&mut self, chat_id: Uuid) {
+        self.selected_chat_id = Some(chat_id);
+        self.active_modal = None;
+        self.show_owner_leave_prompt = false;
+        self.error_banner = None;
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+            chat.unread_count = 0;
+        }
+        if let Some(client) = self.client.clone() {
+            let _ = self.rt.block_on(client.mark_chat_read(chat_id));
+        }
+        self.refresh_selected_chat();
+        self.select_field_end(ActiveField::MessageDraft);
+    }
+
+    pub(crate) fn refresh_selected_chat(&mut self) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
         if let Ok(msgs) = self.rt.block_on(client.list_messages(chat_id)) {
             self.messages = msgs;
+            self.messages_scroll_handle.scroll_to_bottom();
         }
         if let Ok(votes) = self.rt.block_on(client.list_votes(chat_id)) {
             self.votes = votes;
         }
     }
 
-    fn send_current_message(&mut self) {
+    pub(crate) fn send_current_message(&mut self) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
@@ -1082,8 +1143,16 @@ impl SeikaApp {
         match self.rt.block_on(client.send_message(chat_id, &text)) {
             Ok(msg) => {
                 self.message_draft.clear();
+                self.input_selections
+                    .insert(ActiveField::MessageDraft, FieldSelection::caret(0));
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                    chat.last_message_preview = Some(text.chars().take(80).collect());
+                    chat.last_message_at = Some(msg.created_at);
+                    chat.unread_count = 0;
+                }
                 if !self.messages.iter().any(|m| m.id == msg.id) {
                     self.messages.push(msg);
+                    self.messages_scroll_handle.scroll_to_bottom();
                 }
             }
             Err(e) => {
@@ -1095,7 +1164,7 @@ impl SeikaApp {
         }
     }
 
-    fn attach_and_send_file(&mut self) {
+    pub(crate) fn attach_and_send_file(&mut self) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
@@ -1137,7 +1206,7 @@ impl SeikaApp {
         }
     }
 
-    fn upload_user_avatar(&mut self) {
+    pub(crate) fn upload_user_avatar(&mut self) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1158,18 +1227,17 @@ impl SeikaApp {
         }
     }
 
-    fn open_or_create_dm(&mut self, peer_user_id: Uuid) {
+    pub(crate) fn open_or_create_dm(&mut self, peer_user_id: Uuid) {
         let Some(client) = self.client.clone() else {
             return;
         };
         match self.rt.block_on(client.create_direct_chat(peer_user_id)) {
             Ok(chat) => {
-                self.show_dm_picker = false;
-                self.selected_chat_id = Some(chat.id);
-                if !self.chats.iter().any(|c| c.id == chat.id) {
+                let id = chat.id;
+                if !self.chats.iter().any(|c| c.id == id) {
                     self.chats.insert(0, chat);
                 }
-                self.refresh_selected_chat();
+                self.select_chat(id);
             }
             Err(e) => {
                 self.error_banner = Some(
@@ -1180,7 +1248,7 @@ impl SeikaApp {
         }
     }
 
-    fn create_new_group(&mut self) {
+    pub(crate) fn create_new_group(&mut self) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1193,10 +1261,10 @@ impl SeikaApp {
             .block_on(client.create_group(&name, &self.new_group_mode, &[]))
         {
             Ok(chat) => {
+                let id = chat.id;
                 self.new_group_name.clear();
-                self.selected_chat_id = Some(chat.id);
                 self.chats.insert(0, chat);
-                self.refresh_selected_chat();
+                self.select_chat(id);
             }
             Err(e) => {
                 self.error_banner = Some(
@@ -1207,7 +1275,35 @@ impl SeikaApp {
         }
     }
 
-    fn propose_group_name_vote(&mut self) {
+    pub(crate) fn add_member_to_selected_group(&mut self, user_id: Uuid) {
+        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        if let Err(e) = self.rt.block_on(client.add_member(chat_id, user_id)) {
+            self.error_banner = Some(
+                self.i18n
+                    .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+            );
+        } else {
+            self.refresh_workspace();
+        }
+    }
+
+    pub(crate) fn add_bot_to_selected_group(&mut self, bot_id: Uuid) {
+        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        if let Err(e) = self.rt.block_on(client.add_bot(chat_id, bot_id)) {
+            self.error_banner = Some(
+                self.i18n
+                    .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+            );
+        } else {
+            self.refresh_workspace();
+        }
+    }
+
+    pub(crate) fn propose_group_name_vote(&mut self) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
@@ -1238,7 +1334,7 @@ impl SeikaApp {
         }
     }
 
-    fn cast_vote_binary(&mut self, vote_id: Uuid, approve: bool) {
+    pub(crate) fn cast_vote_binary(&mut self, vote_id: Uuid, approve: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1252,7 +1348,7 @@ impl SeikaApp {
         }
     }
 
-    fn cast_vote_option(&mut self, vote_id: Uuid, option_id: Uuid) {
+    pub(crate) fn cast_vote_option(&mut self, vote_id: Uuid, option_id: Uuid) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1269,7 +1365,7 @@ impl SeikaApp {
         }
     }
 
-    fn trigger_leave_group(&mut self, action: Option<&str>, successor: Option<Uuid>) {
+    pub(crate) fn trigger_leave_group(&mut self, action: Option<&str>, successor: Option<Uuid>) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
@@ -1279,6 +1375,7 @@ impl SeikaApp {
         {
             Ok(_) => {
                 self.show_owner_leave_prompt = false;
+                self.active_modal = None;
                 self.selected_chat_id = None;
                 self.refresh_workspace();
             }
@@ -1291,7 +1388,7 @@ impl SeikaApp {
         }
     }
 
-    fn create_new_bot(&mut self) {
+    pub(crate) fn create_new_bot(&mut self) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1317,6 +1414,7 @@ impl SeikaApp {
                 self.new_bot_name.clear();
                 self.new_bot_webhook.clear();
                 self.bots.insert(0, bot);
+                self.refresh_workspace();
             }
             Err(e) => {
                 self.error_banner = Some(
@@ -1327,7 +1425,7 @@ impl SeikaApp {
         }
     }
 
-    fn reroll_bot_token(&mut self, bot_id: Uuid) {
+    pub(crate) fn reroll_bot_token(&mut self, bot_id: Uuid) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1346,7 +1444,7 @@ impl SeikaApp {
         }
     }
 
-    fn click_bot_button(&mut self, msg_id: Uuid, action_id: &str) {
+    pub(crate) fn click_bot_button(&mut self, msg_id: Uuid, action_id: &str) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1366,7 +1464,7 @@ impl SeikaApp {
         }
     }
 
-    fn start_or_join_call(&mut self) {
+    pub(crate) fn start_or_join_call(&mut self) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
@@ -1412,7 +1510,7 @@ impl SeikaApp {
         }
     }
 
-    fn leave_active_call(&mut self) {
+    pub(crate) fn leave_active_call(&mut self) {
         if let Some(session) = self.live_session.take() {
             self.rt.block_on(session.disconnect());
         }
@@ -1425,7 +1523,7 @@ impl SeikaApp {
         }
     }
 
-    fn toggle_mic(&mut self) {
+    pub(crate) fn toggle_mic(&mut self) {
         if let Some(session) = &self.live_session {
             let next = !self.call_snapshot.mic_enabled;
             session.set_mic_enabled(next);
@@ -1433,7 +1531,7 @@ impl SeikaApp {
         }
     }
 
-    fn toggle_cam(&mut self) {
+    pub(crate) fn toggle_cam(&mut self) {
         if let Some(session) = self.live_session.as_mut() {
             let next = !self.call_snapshot.cam_enabled;
             if let Err(e) = self.rt.block_on(session.set_cam_enabled(next)) {
@@ -1446,7 +1544,7 @@ impl SeikaApp {
         }
     }
 
-    fn toggle_screen_share(&mut self) {
+    pub(crate) fn toggle_screen_share(&mut self) {
         if let Some(session) = self.live_session.as_mut() {
             let next = !self.call_snapshot.screen_sharing;
             if let Err(e) = self
@@ -1462,10 +1560,12 @@ impl SeikaApp {
         }
     }
 
-    fn sign_out(&mut self) {
+    pub(crate) fn sign_out(&mut self) {
         self.leave_active_call();
         self.session = None;
         self.challenge = None;
+        self.active_modal = None;
+        self.call_fullscreen = false;
         self.auth_step = AuthStep::Choose;
         self.active_field = ActiveField::None;
         if let Some(old) = self.totp_qr_image.take() {
@@ -1482,7 +1582,7 @@ impl SeikaApp {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_input_box(
+    pub(crate) fn render_input_box(
         &self,
         id: &'static str,
         label: String,
@@ -1492,12 +1592,33 @@ impl SeikaApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(div().text_sm().text_color(pal.muted).child(label))
+            .child(self.render_compact_input(id, "", value, masked, field, pal, cx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_compact_input(
+        &self,
+        id: &'static str,
+        placeholder: &str,
+        value: &str,
+        masked: bool,
+        field: ActiveField,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active = self.active_field == field;
+        let is_empty = value.is_empty();
         let shown: SharedString = if masked {
             "•".repeat(value.chars().count()).into()
         } else {
             value.to_string().into()
         };
+        let placeholder_str: SharedString = placeholder.to_string().into();
         let sel = self.field_selection(field);
         let (sel_start_chars, sel_end_chars) = sel.range();
         let to_byte = |c: usize| {
@@ -1512,116 +1633,119 @@ impl SeikaApp {
         let sel_end_byte = to_byte(sel_end_chars);
         let geometries = self.input_geometries.clone();
         let text_color = pal.text;
+        let muted_color = pal.muted;
         let accent_color = pal.accent;
 
         div()
+            .id(id)
+            .w_full()
+            .min_h(px(42.0))
+            .px(px(14.0))
+            .py(px(9.0))
+            .rounded(px(10.0))
+            .bg(pal.surface_alt)
+            .border_2()
+            .border_color(if active { pal.accent } else { pal.border })
+            .cursor_text()
+            .overflow_hidden()
             .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(div().text_sm().text_color(pal.muted).child(label))
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.handle_input_mouse_down(field, ev, window, cx);
+                }),
+            )
             .child(
-                div()
-                    .id(id)
-                    .w_full()
-                    .min_h(px(44.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(pal.bg)
-                    .border_2()
-                    .border_color(if active { pal.accent } else { pal.border })
-                    .cursor_text()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            this.handle_input_mouse_down(field, ev, window, cx);
-                        }),
-                    )
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, cx| {
-                                let style = window.text_style();
-                                let font_size = px(15.0);
-                                let line_height = px(22.0);
-                                let run = TextRun {
-                                    len: shown.len(),
-                                    font: style.font(),
-                                    color: text_color.into(),
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                };
-                                let line = window.text_system().shape_line(
-                                    shown.clone(),
-                                    font_size,
-                                    &[run],
-                                    None,
-                                );
-                                let cursor_x = line.x_for_index(cursor_byte);
-                                let visible_w = (bounds.size.width - px(4.0)).max(px(1.0));
-                                let scroll_x = if cursor_x > visible_w {
-                                    cursor_x - visible_w
-                                } else {
-                                    px(0.0)
-                                };
-                                geometries.borrow_mut().insert(
-                                    field,
-                                    InputGeometry {
-                                        text_origin_x: bounds.origin.x,
-                                        scroll_x,
-                                        line: line.clone(),
-                                        masked,
-                                    },
-                                );
-                                if active && sel_start_byte < sel_end_byte {
-                                    let x0 = (bounds.origin.x - scroll_x
-                                        + line.x_for_index(sel_start_byte))
-                                    .max(bounds.origin.x);
-                                    let x1 = (bounds.origin.x - scroll_x
-                                        + line.x_for_index(sel_end_byte))
-                                    .min(bounds.origin.x + bounds.size.width);
-                                    if x1 > x0 {
-                                        let mut sel_bg: Hsla = accent_color.into();
-                                        sel_bg.a = 0.35;
-                                        let sel_bounds = Bounds::new(
-                                            point(x0, bounds.origin.y + px(1.0)),
-                                            size(
-                                                x1 - x0,
-                                                (bounds.size.height - px(2.0)).max(px(16.0)),
-                                            ),
-                                        );
-                                        window.paint_quad(fill(sel_bounds, sel_bg));
-                                    }
-                                }
-                                let origin = point(
-                                    bounds.origin.x - scroll_x,
-                                    bounds.origin.y + (bounds.size.height - line_height) * 0.5,
-                                );
-                                let _ = line.paint(
-                                    origin,
-                                    line_height,
-                                    TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                                if active {
-                                    let caret_x = bounds.origin.x - scroll_x + cursor_x;
-                                    let caret_bounds = Bounds::new(
-                                        point(caret_x, bounds.origin.y + px(1.0)),
-                                        size(px(2.0), (bounds.size.height - px(2.0)).max(px(16.0))),
-                                    );
-                                    window.paint_quad(fill(caret_bounds, accent_color));
-                                }
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        let style = window.text_style();
+                        let font_size = px(14.5);
+                        let line_height = px(22.0);
+                        let run = TextRun {
+                            len: shown.len(),
+                            font: style.font(),
+                            color: text_color.into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line =
+                            window
+                                .text_system()
+                                .shape_line(shown.clone(), font_size, &[run], None);
+                        let cursor_x = line.x_for_index(cursor_byte);
+                        let visible_w = (bounds.size.width - px(4.0)).max(px(1.0));
+                        let scroll_x = if cursor_x > visible_w {
+                            cursor_x - visible_w
+                        } else {
+                            px(0.0)
+                        };
+                        geometries.borrow_mut().insert(
+                            field,
+                            InputGeometry {
+                                text_origin_x: bounds.origin.x,
+                                scroll_x,
+                                line: line.clone(),
+                                masked,
                             },
-                        )
-                        .w_full()
-                        .h(px(22.0)),
-                    ),
+                        );
+                        let text_y = bounds.origin.y + (bounds.size.height - line_height) * 0.5;
+                        if is_empty && !placeholder_str.is_empty() {
+                            let ph_run = TextRun {
+                                len: placeholder_str.len(),
+                                font: style.font(),
+                                color: muted_color.into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let ph_line = window.text_system().shape_line(
+                                placeholder_str.clone(),
+                                font_size,
+                                &[ph_run],
+                                None,
+                            );
+                            let _ = ph_line.paint(
+                                point(bounds.origin.x, text_y),
+                                line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                        if active && sel_start_byte < sel_end_byte {
+                            let x0 = (bounds.origin.x - scroll_x
+                                + line.x_for_index(sel_start_byte))
+                            .max(bounds.origin.x);
+                            let x1 = (bounds.origin.x - scroll_x + line.x_for_index(sel_end_byte))
+                                .min(bounds.origin.x + bounds.size.width);
+                            if x1 > x0 {
+                                let mut sel_bg: Hsla = accent_color.into();
+                                sel_bg.a = 0.35;
+                                let sel_bounds = Bounds::new(
+                                    point(x0, bounds.origin.y + px(1.0)),
+                                    size(x1 - x0, (bounds.size.height - px(2.0)).max(px(16.0))),
+                                );
+                                window.paint_quad(fill(sel_bounds, sel_bg));
+                            }
+                        }
+                        let origin = point(bounds.origin.x - scroll_x, text_y);
+                        let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                        if active {
+                            let caret_x = bounds.origin.x - scroll_x + cursor_x;
+                            let caret_bounds = Bounds::new(
+                                point(caret_x, bounds.origin.y + px(1.0)),
+                                size(px(2.0), (bounds.size.height - px(2.0)).max(px(16.0))),
+                            );
+                            window.paint_quad(fill(caret_bounds, accent_color));
+                        }
+                    },
+                )
+                .w_full()
+                .h(px(22.0)),
             )
     }
 
@@ -1967,1344 +2091,6 @@ impl SeikaApp {
             .items_center()
             .justify_center()
             .child(card)
-    }
-
-    fn render_workspace(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected_chat = self
-            .selected_chat_id
-            .and_then(|id| self.chats.iter().find(|c| c.id == id));
-
-        let mut brand_row = div().flex().items_center().gap(px(8.0)).pb(px(4.0));
-        if let Some(icon_img) = &self.app_icon_image {
-            brand_row = brand_row.child(
-                img(icon_img.clone())
-                    .w(px(26.0))
-                    .h(px(26.0))
-                    .object_fit(ObjectFit::Contain),
-            );
-        }
-        brand_row = brand_row.child(
-            div()
-                .text_base()
-                .text_color(pal.text)
-                .child(self.i18n.t(1).to_string()),
-        );
-
-        let mut sidebar = div()
-            .w(px(270.0))
-            .h_full()
-            .p(px(12.0))
-            .bg(pal.sidebar)
-            .border_r_1()
-            .border_color(pal.border)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(brand_row)
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("nav-chats")
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(if self.tab == ScreenTab::Chats {
-                                pal.accent
-                            } else {
-                                pal.surface
-                            })
-                            .text_color(if self.tab == ScreenTab::Chats {
-                                pal.accent_text
-                            } else {
-                                pal.text
-                            })
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tab = ScreenTab::Chats;
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(12).to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("nav-bots")
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(if self.tab == ScreenTab::Bots {
-                                pal.accent
-                            } else {
-                                pal.surface
-                            })
-                            .text_color(if self.tab == ScreenTab::Bots {
-                                pal.accent_text
-                            } else {
-                                pal.text
-                            })
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tab = ScreenTab::Bots;
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(17).to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("nav-settings")
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(if self.tab == ScreenTab::Settings {
-                                pal.accent
-                            } else {
-                                pal.surface
-                            })
-                            .text_color(if self.tab == ScreenTab::Settings {
-                                pal.accent_text
-                            } else {
-                                pal.text
-                            })
-                            .text_xs()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tab = ScreenTab::Settings;
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(18).to_string()),
-                    ),
-            )
-            .child(
-                div()
-                    .id("btn-toggle-dm-picker")
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.border)
-                    .text_xs()
-                    .text_color(pal.text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_dm_picker = !this.show_dm_picker;
-                        cx.notify();
-                    }))
-                    .child(format!("+ {}", self.i18n.t(13))),
-            );
-
-        if self.show_dm_picker {
-            let me_id = self.session.as_ref().map(|s| s.user.id);
-            let mut dm_box = div()
-                .p(px(6.0))
-                .rounded(px(6.0))
-                .bg(pal.surface)
-                .border_1()
-                .border_color(pal.accent)
-                .flex()
-                .flex_col()
-                .gap(px(4.0));
-            for (idx, u) in self.users.iter().enumerate() {
-                if Some(u.id) == me_id {
-                    continue;
-                }
-                let uid = u.id;
-                let dot = if u.online { "● " } else { "○ " };
-                dm_box = dm_box.child(
-                    div()
-                        .id(("dm-user", idx))
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(4.0))
-                        .bg(pal.surface_alt)
-                        .text_xs()
-                        .text_color(pal.text)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_or_create_dm(uid);
-                            cx.notify();
-                        }))
-                        .child(format!("{dot}{} (@{})", u.display_name, u.username)),
-                );
-            }
-            sidebar = sidebar.child(dm_box);
-        }
-
-        for (idx, chat) in self.chats.iter().enumerate() {
-            let cid = chat.id;
-            let active = self.selected_chat_id == Some(cid);
-            let title = chat
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("DM {}", &cid.to_string()[..6]));
-            let badge = if chat.governance_mode == "communist" {
-                " [Vote]"
-            } else if chat.kind == "group" {
-                " [Owner]"
-            } else {
-                ""
-            };
-            let call_dot = if chat.active_call_id.is_some() {
-                " [LIVE]"
-            } else {
-                ""
-            };
-            sidebar = sidebar.child(
-                div()
-                    .id(("chat-item", idx))
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(if active { pal.accent } else { pal.surface })
-                    .text_color(if active { pal.accent_text } else { pal.text })
-                    .text_sm()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_chat_id = Some(cid);
-                        this.tab = ScreenTab::Chats;
-                        this.show_owner_leave_prompt = false;
-                        this.refresh_selected_chat();
-                        cx.notify();
-                    }))
-                    .child(format!("{title}{badge}{call_dot}")),
-            );
-        }
-
-        // Create group mini-form at bottom of sidebar
-        sidebar = sidebar.child(
-            div()
-                .mt_auto()
-                .p(px(8.0))
-                .rounded(px(8.0))
-                .bg(pal.surface)
-                .border_1()
-                .border_color(pal.border)
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(self.render_input_box(
-                    "input-group-name",
-                    self.i18n.t(14).to_string(),
-                    &self.new_group_name,
-                    false,
-                    ActiveField::GroupName,
-                    pal,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .id("btn-gov-owner")
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .bg(if self.new_group_mode == "owner" {
-                                    pal.accent
-                                } else {
-                                    pal.surface_alt
-                                })
-                                .text_color(if self.new_group_mode == "owner" {
-                                    pal.accent_text
-                                } else {
-                                    pal.text
-                                })
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.new_group_mode = "owner".to_string();
-                                    cx.notify();
-                                }))
-                                .child("Owner"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-gov-communist")
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .bg(if self.new_group_mode == "communist" {
-                                    pal.accent
-                                } else {
-                                    pal.surface_alt
-                                })
-                                .text_color(if self.new_group_mode == "communist" {
-                                    pal.accent_text
-                                } else {
-                                    pal.text
-                                })
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.new_group_mode = "communist".to_string();
-                                    cx.notify();
-                                }))
-                                .child("Communist"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-create-group")
-                                .ml_auto()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .bg(pal.success)
-                                .text_color(pal.accent_text)
-                                .text_xs()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_new_group();
-                                    cx.notify();
-                                }))
-                                .child("+"),
-                        ),
-                ),
-        );
-
-        let main_pane = match self.tab {
-            ScreenTab::Chats => self
-                .render_chat_pane(selected_chat, pal, cx)
-                .into_any_element(),
-            ScreenTab::Bots => self.render_bots_pane(pal, cx).into_any_element(),
-            ScreenTab::Settings => self.render_settings_pane(pal, cx).into_any_element(),
-        };
-
-        div()
-            .size_full()
-            .flex()
-            .child(sidebar)
-            .child(div().flex_1().h_full().p(px(14.0)).child(main_pane))
-    }
-
-    fn render_chat_pane(
-        &self,
-        selected: Option<&ChatSummary>,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut root = div().size_full().flex().flex_col().gap(px(10.0));
-
-        if let Some(err) = &self.error_banner {
-            root = root.child(
-                div()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(pal.danger)
-                    .text_color(pal.danger)
-                    .text_xs()
-                    .child(err.clone()),
-            );
-        }
-
-        if let Some(ring) = &self.incoming_call {
-            let cid = ring.chat_id;
-            root = root.child(
-                div()
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(pal.success)
-                    .text_color(pal.accent_text)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(format!("Incoming call from {}", ring.caller_name))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("btn-accept-ring")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .bg(pal.bg)
-                                    .text_color(pal.text)
-                                    .text_xs()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.selected_chat_id = Some(cid);
-                                        this.refresh_selected_chat();
-                                        this.start_or_join_call();
-                                        cx.notify();
-                                    }))
-                                    .child(self.i18n.t(20).to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-dismiss-ring")
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .bg(pal.danger)
-                                    .text_color(pal.accent_text)
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.incoming_call = None;
-                                        cx.notify();
-                                    }))
-                                    .child("×"),
-                            ),
-                    ),
-            );
-        }
-
-        // Call & Screen Share Control Bar
-        let mut call_bar = div()
-            .p(px(10.0))
-            .rounded(px(8.0))
-            .bg(pal.surface)
-            .border_1()
-            .border_color(pal.border)
-            .flex()
-            .items_center()
-            .gap(px(8.0));
-
-        if self.active_call.is_some() {
-            call_bar = call_bar
-                .child(
-                    div()
-                        .id("btn-leave-call")
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(pal.danger)
-                        .text_color(pal.accent_text)
-                        .text_xs()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.leave_active_call();
-                            cx.notify();
-                        }))
-                        .child(self.i18n.t(21).to_string()),
-                )
-                .child(
-                    div()
-                        .id("btn-toggle-mic")
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(if self.call_snapshot.mic_enabled {
-                            pal.success
-                        } else {
-                            pal.surface_alt
-                        })
-                        .text_color(if self.call_snapshot.mic_enabled {
-                            pal.accent_text
-                        } else {
-                            pal.text
-                        })
-                        .text_xs()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_mic();
-                            cx.notify();
-                        }))
-                        .child(self.i18n.t(25).to_string()),
-                )
-                .child(
-                    div()
-                        .id("btn-toggle-cam")
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(if self.call_snapshot.cam_enabled {
-                            pal.accent
-                        } else {
-                            pal.surface_alt
-                        })
-                        .text_color(if self.call_snapshot.cam_enabled {
-                            pal.accent_text
-                        } else {
-                            pal.text
-                        })
-                        .text_xs()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_cam();
-                            cx.notify();
-                        }))
-                        .child(self.i18n.t(24).to_string()),
-                )
-                .child(
-                    div()
-                        .id("btn-toggle-screen")
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(if self.call_snapshot.screen_sharing {
-                            pal.accent
-                        } else {
-                            pal.surface_alt
-                        })
-                        .text_color(if self.call_snapshot.screen_sharing {
-                            pal.accent_text
-                        } else {
-                            pal.text
-                        })
-                        .text_xs()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_screen_share();
-                            cx.notify();
-                        }))
-                        .child(if self.call_snapshot.screen_sharing {
-                            self.i18n.t(23).to_string()
-                        } else {
-                            self.i18n.t(22).to_string()
-                        }),
-                );
-        } else {
-            call_bar = call_bar.child(
-                div()
-                    .id("btn-start-call")
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(pal.success)
-                    .text_color(pal.accent_text)
-                    .text_xs()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.start_or_join_call();
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(19).to_string()),
-            );
-        }
-
-        for (preset, label_id) in [
-            (ScreenQualityPreset::Low, 27u32),
-            (ScreenQualityPreset::Medium, 28u32),
-            (ScreenQualityPreset::High, 29u32),
-            (ScreenQualityPreset::Original, 30u32),
-        ] {
-            let active = self.screen_preset == preset;
-            call_bar = call_bar.child(
-                div()
-                    .id(("preset", label_id as usize))
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(5.0))
-                    .bg(if active { pal.accent } else { pal.surface_alt })
-                    .text_color(if active { pal.accent_text } else { pal.text })
-                    .text_xs()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_screen_preset(preset);
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(label_id).to_string()),
-            );
-        }
-
-        if let Some(chat) = selected
-            && chat.kind == "group"
-        {
-            let is_owner = self
-                .session
-                .as_ref()
-                .map(|s| chat.owner_id == Some(s.user.id))
-                .unwrap_or(false);
-            call_bar = call_bar.child(
-                div()
-                    .id("btn-leave-group")
-                    .ml_auto()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(5.0))
-                    .bg(pal.surface_alt)
-                    .border_1()
-                    .border_color(pal.danger)
-                    .text_color(pal.danger)
-                    .text_xs()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if is_owner {
-                            this.show_owner_leave_prompt = true;
-                        } else {
-                            this.trigger_leave_group(None, None);
-                        }
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(40).to_string()),
-            );
-        }
-
-        root = root.child(call_bar);
-
-        // Live GPU Video & Screen-Share Stage
-        if self.active_call.is_some() {
-            let mut stage = div()
-                .p(px(10.0))
-                .rounded(px(10.0))
-                .bg(pal.surface)
-                .border_1()
-                .border_color(pal.accent)
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(pal.muted)
-                        .child(format!(
-                            "{} | Participants: {} | Preset: {}",
-                            self.call_snapshot.status_text,
-                            self.call_snapshot.participants.len() + 1,
-                            self.screen_preset.id()
-                        ))
-                        .child(if self.call_snapshot.e2ee_active {
-                            "E2EE: AES-GCM"
-                        } else {
-                            "DTLS-SRTP"
-                        }),
-                );
-
-            if let Some(call_err) = &self.call_snapshot.error_text {
-                stage = stage.child(
-                    div()
-                        .text_xs()
-                        .text_color(pal.danger)
-                        .child(call_err.clone()),
-                );
-            }
-
-            if !self.video_tiles.is_empty() {
-                let mut tiles_vec: Vec<&RenderedVideoTile> = self.video_tiles.values().collect();
-                tiles_vec.sort_by(|a, b| b.is_screen.cmp(&a.is_screen).then(a.id.cmp(&b.id)));
-
-                let mut grid = div().flex().flex_wrap().gap(px(8.0));
-                for tile in tiles_vec {
-                    let tile_h = if tile.is_screen { px(320.0) } else { px(180.0) };
-                    let tile_w = if tile.is_screen { px(580.0) } else { px(280.0) };
-                    grid = grid.child(
-                        div()
-                            .w(tile_w)
-                            .rounded(px(8.0))
-                            .bg(pal.bg)
-                            .border_1()
-                            .border_color(pal.border)
-                            .p(px(6.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                img(tile.image.clone())
-                                    .w_full()
-                                    .h(tile_h)
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(pal.muted)
-                                    .child(tile.label.clone()),
-                            ),
-                    );
-                }
-                stage = stage.child(grid);
-            }
-
-            root = root.child(stage);
-        }
-
-        // Owner leave decision modal
-        if self.show_owner_leave_prompt
-            && let Some(chat) = selected
-        {
-            let me_id = self.session.as_ref().map(|s| s.user.id);
-            let mut modal = div()
-                .p(px(12.0))
-                .rounded(px(8.0))
-                .bg(pal.surface_alt)
-                .border_1()
-                .border_color(pal.danger)
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(pal.text)
-                        .child(self.i18n.t(41).to_string()),
-                );
-
-            for (idx, member) in chat.members.iter().enumerate() {
-                if Some(member.user_id) == me_id || !member.eligible_owner_successor {
-                    continue;
-                }
-                let target_id = member.user_id;
-                modal = modal.child(
-                    div()
-                        .id(("successor", idx))
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(pal.accent)
-                        .text_color(pal.accent_text)
-                        .text_xs()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.trigger_leave_group(Some("transfer"), Some(target_id));
-                            cx.notify();
-                        }))
-                        .child(format!("Transfer -> {}", member.display_name)),
-                );
-            }
-
-            modal = modal.child(
-                div()
-                    .id("btn-convert-communist")
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.border)
-                    .text_color(pal.text)
-                    .text_xs()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_leave_group(Some("convert_communist"), None);
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(42).to_string()),
-            );
-            root = root.child(modal);
-        }
-
-        // Communist votes panel
-        if let Some(chat) = selected
-            && chat.governance_mode == "communist"
-        {
-            let mut vpanel = div()
-                .p(px(10.0))
-                .rounded(px(8.0))
-                .bg(pal.surface)
-                .border_1()
-                .border_color(pal.border)
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(pal.muted)
-                        .child(self.i18n.t(34).to_string()),
-                )
-                .child(self.render_input_box(
-                    "input-vote-name",
-                    self.i18n.t(35).to_string(),
-                    &self.vote_name_draft,
-                    false,
-                    ActiveField::VoteNameDraft,
-                    pal,
-                    cx,
-                ));
-
-            for (vidx, vote) in self.votes.iter().filter(|v| v.status == "open").enumerate() {
-                let vid = vote.id;
-                let mut row = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .text_xs()
-                    .text_color(pal.text)
-                    .child(format!(
-                        "[{}] yes {}/{}",
-                        vote.kind, vote.yes_votes, vote.required_yes
-                    ));
-                if vote.kind == "change_name" || vote.kind == "change_avatar" {
-                    for (oidx, opt) in vote.options.iter().enumerate() {
-                        let oid = opt.id;
-                        row = row.child(
-                            div()
-                                .id(("vote-opt", vidx * 100 + oidx))
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .bg(pal.badge_bg)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cast_vote_option(vid, oid);
-                                    cx.notify();
-                                }))
-                                .child(format!("{} ({})", opt.label, opt.votes)),
-                        );
-                    }
-                } else {
-                    row = row
-                        .child(
-                            div()
-                                .id(("vote-yes", vidx))
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .bg(pal.success)
-                                .text_color(pal.accent_text)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cast_vote_binary(vid, true);
-                                    cx.notify();
-                                }))
-                                .child(self.i18n.t(38).to_string()),
-                        )
-                        .child(
-                            div()
-                                .id(("vote-no", vidx))
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .bg(pal.danger)
-                                .text_color(pal.accent_text)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cast_vote_binary(vid, false);
-                                    cx.notify();
-                                }))
-                                .child(self.i18n.t(39).to_string()),
-                        );
-                }
-                vpanel = vpanel.child(row);
-            }
-            root = root.child(vpanel);
-        }
-
-        // Messages list with attachments & interactive bot buttons
-        let mut feed = div()
-            .flex_1()
-            .p(px(10.0))
-            .rounded(px(8.0))
-            .bg(pal.surface)
-            .border_1()
-            .border_color(pal.border)
-            .flex()
-            .flex_col()
-            .gap(px(8.0));
-
-        for (midx, msg) in self.messages.iter().enumerate() {
-            let sender = msg
-                .sender_name
-                .clone()
-                .unwrap_or_else(|| "Member".to_string());
-            let mut mbox = div()
-                .p(px(8.0))
-                .rounded(px(6.0))
-                .bg(pal.surface_alt)
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(div().text_xs().text_color(pal.muted).child(sender))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(pal.text)
-                        .child(msg.content.clone()),
-                );
-
-            if !msg.attachments.is_empty() {
-                let mut arow = div().flex().gap(px(6.0));
-                for att in &msg.attachments {
-                    arow = arow.child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(pal.badge_bg)
-                            .text_xs()
-                            .text_color(pal.text)
-                            .child(format!("{} ({} B)", att.filename, att.size_bytes)),
-                    );
-                }
-                mbox = mbox.child(arow);
-            }
-
-            if !msg.buttons.is_empty() {
-                let mut brow = div().flex().gap(px(6.0));
-                for (bidx, btn) in msg.buttons.iter().enumerate() {
-                    let mid = msg.id;
-                    let aid = btn.id.clone();
-                    let bg = match btn.style.as_str() {
-                        "primary" => pal.accent,
-                        "danger" => pal.danger,
-                        _ => pal.surface,
-                    };
-                    let fg = if btn.style == "primary" || btn.style == "danger" {
-                        pal.accent_text
-                    } else {
-                        pal.text
-                    };
-                    brow = brow.child(
-                        div()
-                            .id(("msg-btn", midx * 32 + bidx))
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(5.0))
-                            .bg(bg)
-                            .border_1()
-                            .border_color(pal.border)
-                            .text_color(fg)
-                            .text_xs()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.click_bot_button(mid, &aid);
-                                cx.notify();
-                            }))
-                            .child(btn.label.clone()),
-                    );
-                }
-                mbox = mbox.child(brow);
-            }
-            feed = feed.child(mbox);
-        }
-
-        root = root.child(feed).child(
-            div()
-                .flex()
-                .items_end()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id("btn-attach-file")
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(6.0))
-                        .bg(pal.surface_alt)
-                        .border_1()
-                        .border_color(pal.border)
-                        .text_color(pal.text)
-                        .text_sm()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.attach_and_send_file();
-                            cx.notify();
-                        }))
-                        .child(self.i18n.t(33).to_string()),
-                )
-                .child(div().flex_1().child(self.render_input_box(
-                    "input-message",
-                    self.i18n.t(31).to_string(),
-                    &self.message_draft,
-                    false,
-                    ActiveField::MessageDraft,
-                    pal,
-                    cx,
-                )))
-                .child(
-                    div()
-                        .id("btn-send-msg")
-                        .px(px(14.0))
-                        .py(px(9.0))
-                        .rounded(px(6.0))
-                        .bg(pal.accent)
-                        .text_color(pal.accent_text)
-                        .text_sm()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.send_current_message();
-                            cx.notify();
-                        }))
-                        .child(self.i18n.t(32).to_string()),
-                ),
-        );
-
-        root
-    }
-
-    fn render_bots_pane(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut root = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .text_lg()
-                    .text_color(pal.text)
-                    .child(self.i18n.t(17).to_string()),
-            )
-            .child(self.render_input_box(
-                "input-bot-name",
-                self.i18n.t(43).to_string(),
-                &self.new_bot_name,
-                false,
-                ActiveField::BotName,
-                pal,
-                cx,
-            ))
-            .child(self.render_input_box(
-                "input-bot-webhook",
-                "n8n Outbound Webhook URL".to_string(),
-                &self.new_bot_webhook,
-                false,
-                ActiveField::BotWebhookUrl,
-                pal,
-                cx,
-            ))
-            .child(
-                div()
-                    .id("btn-create-bot")
-                    .w(px(160.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(pal.accent)
-                    .text_color(pal.accent_text)
-                    .text_sm()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.create_new_bot();
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(43).to_string()),
-            );
-
-        if let Some(secret_note) = &self.last_bot_secret_notice {
-            let copy_val = secret_note.clone();
-            root = root.child(
-                div()
-                    .id("copy-bot-secret")
-                    .p(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(pal.badge_bg)
-                    .text_xs()
-                    .text_color(pal.text)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_val.clone()));
-                    }))
-                    .child(secret_note.clone()),
-            );
-        }
-
-        for (idx, bot) in self.bots.iter().enumerate() {
-            let bid = bot.id;
-            root = root.child(
-                div()
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_sm().text_color(pal.text).child(bot.name.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(pal.muted)
-                                    .child(bot.webhook_path.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("bot-reroll", idx))
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(pal.surface_alt)
-                            .border_1()
-                            .border_color(pal.border)
-                            .text_xs()
-                            .text_color(pal.text)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.reroll_bot_token(bid);
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(44).to_string()),
-                    ),
-            );
-        }
-
-        root
-    }
-
-    fn render_settings_pane(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .text_lg()
-                    .text_color(pal.text)
-                    .child(self.i18n.t(18).to_string()),
-            )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(self.i18n.t(46).to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("lang-auto")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.config.language == LanguagePref::Auto {
-                                        pal.accent
-                                    } else {
-                                        pal.surface_alt
-                                    })
-                                    .text_color(if self.config.language == LanguagePref::Auto {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_language(LanguagePref::Auto);
-                                        cx.notify();
-                                    }))
-                                    .child(self.i18n.t(48).to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("lang-en")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.config.language == LanguagePref::En {
-                                        pal.accent
-                                    } else {
-                                        pal.surface_alt
-                                    })
-                                    .text_color(if self.config.language == LanguagePref::En {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_language(LanguagePref::En);
-                                        cx.notify();
-                                    }))
-                                    .child("English"),
-                            )
-                            .child(
-                                div()
-                                    .id("lang-ru")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.config.language == LanguagePref::Ru {
-                                        pal.accent
-                                    } else {
-                                        pal.surface_alt
-                                    })
-                                    .text_color(if self.config.language == LanguagePref::Ru {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_language(LanguagePref::Ru);
-                                        cx.notify();
-                                    }))
-                                    .child("Русский"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(self.i18n.t(47).to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("theme-system")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.config.theme == ThemePref::System {
-                                        pal.accent
-                                    } else {
-                                        pal.surface_alt
-                                    })
-                                    .text_color(if self.config.theme == ThemePref::System {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_theme(ThemePref::System);
-                                        cx.notify();
-                                    }))
-                                    .child(self.i18n.t(48).to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("theme-light")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.config.theme == ThemePref::Light {
-                                        pal.accent
-                                    } else {
-                                        pal.surface_alt
-                                    })
-                                    .text_color(if self.config.theme == ThemePref::Light {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_theme(ThemePref::Light);
-                                        cx.notify();
-                                    }))
-                                    .child(self.i18n.t(49).to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("theme-dark")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.config.theme == ThemePref::Dark {
-                                        pal.accent
-                                    } else {
-                                        pal.surface_alt
-                                    })
-                                    .text_color(if self.config.theme == ThemePref::Dark {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_theme(ThemePref::Dark);
-                                        cx.notify();
-                                    }))
-                                    .child(self.i18n.t(50).to_string()),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_sm().text_color(pal.text).child(format!(
-                        "{}: {:?} / {:?} / {}",
-                        self.i18n.t(52),
-                        self.media.display,
-                        self.media.gpu_vendor,
-                        self.media.preferred_encoder.label()
-                    )))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("toggle-studio-audio")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.config.studio_audio {
-                                        pal.accent
-                                    } else {
-                                        pal.surface_alt
-                                    })
-                                    .text_color(if self.config.studio_audio {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.config.studio_audio = !this.config.studio_audio;
-                                        this.audio.bitrate_kbps =
-                                            if this.config.studio_audio { 510 } else { 128 };
-                                        let _ = this.config.save();
-                                        cx.notify();
-                                    }))
-                                    .child(self.i18n.t(57).to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("toggle-noise-suppression")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(if self.config.noise_suppression {
-                                        pal.accent
-                                    } else {
-                                        pal.surface_alt
-                                    })
-                                    .text_color(if self.config.noise_suppression {
-                                        pal.accent_text
-                                    } else {
-                                        pal.text
-                                    })
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.config.noise_suppression =
-                                            !this.config.noise_suppression;
-                                        this.audio.noise_suppression =
-                                            this.config.noise_suppression;
-                                        let _ = this.config.save();
-                                        cx.notify();
-                                    }))
-                                    .child(self.i18n.t(56).to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-upload-avatar")
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(pal.surface_alt)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .text_color(pal.text)
-                                    .text_xs()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.upload_user_avatar();
-                                        cx.notify();
-                                    }))
-                                    .child("Avatar"),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("btn-sign-out")
-                    .w(px(140.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(pal.danger)
-                    .text_color(pal.accent_text)
-                    .text_sm()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sign_out();
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(51).to_string()),
-            )
     }
 }
 

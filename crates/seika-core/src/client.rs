@@ -306,6 +306,19 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-2003").await
     }
 
+    pub async fn mark_chat_read(&self, chat_id: Uuid) -> ClientResult<()> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/read"))),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2003", e.to_string()))?;
+        let _: serde_json::Value = self.decode_response(resp, "SEIKA-DESK-2003").await?;
+        Ok(())
+    }
+
     pub async fn list_messages(&self, chat_id: Uuid) -> ClientResult<Vec<ChatMessage>> {
         let resp = self
             .auth_header(

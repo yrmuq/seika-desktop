@@ -13,6 +13,7 @@ default = ["livekit-rtc"]
 livekit-rtc = ["seika-media/livekit-rtc"]
 
 [dependencies]
+chrono.workspace = true
 gpui = { version = "0.3", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 image.workspace = true

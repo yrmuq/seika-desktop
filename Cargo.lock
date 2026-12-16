@@ -5835,6 +5835,7 @@ dependencies = [
 name = "seika-gui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gpui",
  "gpui_platform",
  "image",

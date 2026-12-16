@@ -1,5 +1,6 @@
 mod app;
 mod theme;
+mod workspace;
 
 use std::path::PathBuf;
 use std::sync::Arc;

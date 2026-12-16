@@ -73,6 +73,16 @@ pub struct ChatSummary {
     pub owner_id: Option<Uuid>,
     pub active_call_id: Option<Uuid>,
     #[serde(default)]
+    pub is_bot_dm: bool,
+    #[serde(default)]
+    pub unread_count: i64,
+    #[serde(default)]
+    pub last_message_preview: Option<String>,
+    #[serde(default)]
+    pub last_message_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_message_from_bot: bool,
+    #[serde(default)]
     pub members: Vec<ChatMember>,
     #[serde(default)]
     pub bots: Vec<ChatBot>,
