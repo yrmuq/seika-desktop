@@ -1,4 +1,6 @@
 mod app;
+mod kde_badge;
+mod pip;
 mod theme;
 mod workspace;
 

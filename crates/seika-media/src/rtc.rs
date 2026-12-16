@@ -48,6 +48,7 @@ pub struct ScreenShareRequest {
     pub source_title: Option<String>,
     pub source_pid: Option<u32>,
     pub preset: ScreenQualityPreset,
+    pub target_fps: u32,
     pub capture_audio: bool,
     pub audio_target: ScreenAudioTarget,
 }
@@ -71,6 +72,7 @@ pub struct CallParticipantInfo {
     pub has_audio: bool,
     pub has_video: bool,
     pub has_screen: bool,
+    pub is_speaking: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +87,10 @@ pub struct CallSnapshot {
     pub screen_audio_enabled: bool,
     pub screen_mode: ScreenShareMode,
     pub active_preset: ScreenQualityPreset,
+    pub active_fps: u32,
+    pub local_speaking: bool,
+    pub hidden_screen_senders: Vec<String>,
+    pub remote_stop_screen_requested: bool,
     pub status_text: String,
     pub error_text: Option<String>,
 }
@@ -102,6 +108,10 @@ impl Default for CallSnapshot {
             screen_audio_enabled: false,
             screen_mode: ScreenShareMode::Screen,
             active_preset: ScreenQualityPreset::High,
+            active_fps: 120,
+            local_speaking: false,
+            hidden_screen_senders: Vec::new(),
+            remote_stop_screen_requested: false,
             status_text: "Idle".to_string(),
             error_text: None,
         }
@@ -160,7 +170,10 @@ mod live {
         AudioAppInfo, CallParticipantInfo, CallSnapshot, CaptureSourceInfo, ScreenAudioTarget,
         ScreenShareMode, ScreenShareRequest, SharedVideoFrames, VideoTileFrame,
     };
-    use crate::audio_dsp::{StudioVoiceLeveler, mic_trim_gain, playback_gain, soft_limit};
+    use crate::audio_dsp::{
+        RNNOISE_FRAME_SIZE, StudioNoiseSuppressor, StudioVoiceLeveler, mic_trim_gain,
+        playback_gain, soft_limit,
+    };
     #[cfg(target_os = "linux")]
     use crate::gst_hw_enc::{HwCodec, HwEncoderCandidate, HwEncoderSession};
     use crate::pipewire::{self, PwAudioStream, PwMicStream, PwPlayoutStream, PwVideoStream};
@@ -359,12 +372,15 @@ mod live {
         mic_gain_x100: Arc<AtomicU32>,
         call_volume_x100: Arc<AtomicU32>,
         ns_level: Arc<AtomicU8>,
+        click_suppression: Arc<AtomicBool>,
+        local_speaking: Arc<AtomicBool>,
         audio_settings: AudioSettings,
         mic_handle: Option<StopHandle>,
         cam_handle: Option<StopHandle>,
         screen_handle: Option<StopHandle>,
         screen_audio_handle: Option<StopHandle>,
         active_screen_preset: Arc<Mutex<ScreenQualityPreset>>,
+        active_screen_fps: Arc<AtomicU32>,
         frames: SharedVideoFrames,
         snapshot: Arc<Mutex<CallSnapshot>>,
         playout: Option<PlayoutHandle>,
@@ -407,6 +423,7 @@ mod live {
                 .map_err(|e| format!("LiveKit connect failed: {e}"))?;
             let room = Arc::new(room);
 
+            let initial_fps = initial_preset.spec().fps.unwrap_or(120).clamp(30, 144);
             let frames: SharedVideoFrames = Arc::new(Mutex::new(HashMap::new()));
             let snapshot = Arc::new(Mutex::new(CallSnapshot {
                 connected: true,
@@ -419,11 +436,11 @@ mod live {
                 screen_audio_enabled: false,
                 screen_mode: ScreenShareMode::Screen,
                 active_preset: initial_preset,
-                status_text: if e2ee_active {
-                    "Connected (E2EE active)".to_string()
-                } else {
-                    "Connected".to_string()
-                },
+                active_fps: initial_fps,
+                local_speaking: false,
+                hidden_screen_senders: Vec::new(),
+                remote_stop_screen_requested: false,
+                status_text: "Connected".to_string(),
                 error_text: None,
             }));
 
@@ -465,6 +482,7 @@ mod live {
                                     has_audio: false,
                                     has_video: false,
                                     has_screen: false,
+                                    is_speaking: false,
                                 });
                             }
                         }
@@ -473,6 +491,7 @@ mod live {
                             let prefix = format!("{id}:");
                             if let Ok(mut s) = ev_snapshot.lock() {
                                 s.participants.retain(|x| x.identity != id);
+                                s.hidden_screen_senders.retain(|x| x != &id);
                             }
                             if let Ok(mut f) = ev_frames.lock() {
                                 f.retain(|k, _| !k.starts_with(&prefix));
@@ -490,6 +509,15 @@ mod live {
                             if let Ok(mut m) = ev_mixer.lock() {
                                 m.retain(|k, _| !k.starts_with(&prefix));
                             }
+                            crate::sound_cues::play_leave_chime();
+                        }
+                        RoomEvent::DataReceived { payload, topic, .. } => {
+                            if topic.as_deref() == Some("seika-ctrl")
+                                && payload.as_slice() == b"seika:stop_screen"
+                                && let Ok(mut s) = ev_snapshot.lock()
+                            {
+                                s.remote_stop_screen_requested = true;
+                            }
                         }
                         RoomEvent::TrackSubscribed {
                             track,
@@ -506,6 +534,7 @@ mod live {
                             match track {
                                 RemoteTrack::Audio(audio_track) => {
                                     let track_key = format!("{pid}:{}", publication.sid());
+                                    let is_mic_track = matches!(source, TrackSource::Microphone);
                                     if let Ok(mut s) = ev_snapshot.lock() {
                                         if let Some(entry) =
                                             s.participants.iter_mut().find(|x| x.identity == pid)
@@ -518,6 +547,7 @@ mod live {
                                                 has_audio: true,
                                                 has_video: false,
                                                 has_screen: false,
+                                                is_speaking: false,
                                             });
                                         }
                                     }
@@ -530,10 +560,40 @@ mod live {
                                     let stop_flag = ev_audio_stop.clone();
                                     let key_for_task = track_key.clone();
                                     let tasks_ref = ev_audio_tasks.clone();
+                                    let snap_ref = ev_snapshot.clone();
+                                    let pid_for_task = pid.clone();
                                     let join_handle = tokio::spawn(async move {
+                                        let mut speak_hold: u8 = 0;
+                                        let mut was_speaking = false;
                                         while let Some(frame) = stream.next().await {
                                             if stop_flag.load(Ordering::Relaxed) {
                                                 break;
+                                            }
+                                            if is_mic_track && !frame.data.is_empty() {
+                                                let mut sum_sq = 0.0f32;
+                                                for &s in frame.data.iter() {
+                                                    let v = f32::from(s) / 32768.0;
+                                                    sum_sq += v * v;
+                                                }
+                                                let rms =
+                                                    (sum_sq / (frame.data.len() as f32)).sqrt();
+                                                if rms > 0.018 {
+                                                    speak_hold = 25;
+                                                } else {
+                                                    speak_hold = speak_hold.saturating_sub(1);
+                                                }
+                                                let speaking = speak_hold > 0;
+                                                if speaking != was_speaking {
+                                                    was_speaking = speaking;
+                                                    if let Ok(mut s) = snap_ref.lock()
+                                                        && let Some(entry) = s
+                                                            .participants
+                                                            .iter_mut()
+                                                            .find(|x| x.identity == pid_for_task)
+                                                    {
+                                                        entry.is_speaking = speaking;
+                                                    }
+                                                }
                                             }
                                             if let Ok(mut map) = mixer.lock() {
                                                 let tb = map
@@ -551,6 +611,15 @@ mod live {
                                                     tb.primed = true;
                                                 }
                                             }
+                                        }
+                                        if was_speaking
+                                            && let Ok(mut s) = snap_ref.lock()
+                                            && let Some(entry) = s
+                                                .participants
+                                                .iter_mut()
+                                                .find(|x| x.identity == pid_for_task)
+                                        {
+                                            entry.is_speaking = false;
                                         }
                                         if let Ok(mut map) = mixer.lock() {
                                             map.remove(&key_for_task);
@@ -584,6 +653,7 @@ mod live {
                                                 has_audio: false,
                                                 has_video: !is_screen,
                                                 has_screen: is_screen,
+                                                is_speaking: false,
                                             });
                                         }
                                     }
@@ -675,7 +745,10 @@ mod live {
                                 match source {
                                     TrackSource::Screenshare => entry.has_screen = false,
                                     TrackSource::Camera => entry.has_video = false,
-                                    TrackSource::Microphone => entry.has_audio = false,
+                                    TrackSource::Microphone => {
+                                        entry.has_audio = false;
+                                        entry.is_speaking = false;
+                                    }
                                     _ => {}
                                 }
                             }
@@ -709,6 +782,7 @@ mod live {
                         has_audio: false,
                         has_video: false,
                         has_screen: false,
+                        is_speaking: false,
                     });
                 }
             }
@@ -718,12 +792,17 @@ mod live {
                 audio_settings.mic_volume_percent.min(200),
             )));
             let ns_level = Arc::new(AtomicU8::new(audio_settings.noise_suppression_level.min(4)));
+            let click_suppression = Arc::new(AtomicBool::new(audio_settings.click_suppression));
+            let local_speaking = Arc::new(AtomicBool::new(false));
+            let active_screen_fps = Arc::new(AtomicU32::new(initial_fps));
             let mic_handle = match start_mic_publisher(
                 room.clone(),
-                audio_settings.clone(),
                 mic_enabled.clone(),
                 mic_gain_x100.clone(),
                 ns_level.clone(),
+                click_suppression.clone(),
+                local_speaking.clone(),
+                snapshot.clone(),
             )
             .await
             {
@@ -744,12 +823,15 @@ mod live {
                 mic_gain_x100,
                 call_volume_x100,
                 ns_level,
+                click_suppression,
+                local_speaking,
                 audio_settings,
                 mic_handle,
                 cam_handle: None,
                 screen_handle: None,
                 screen_audio_handle: None,
                 active_screen_preset: Arc::new(Mutex::new(initial_preset)),
+                active_screen_fps,
                 frames,
                 snapshot,
                 playout: Some(playout),
@@ -757,7 +839,9 @@ mod live {
         }
 
         pub fn snapshot(&self) -> CallSnapshot {
-            self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
+            let mut snap = self.snapshot.lock().map(|s| s.clone()).unwrap_or_default();
+            snap.local_speaking = self.local_speaking.load(Ordering::Relaxed);
+            snap
         }
 
         pub fn shared_snapshot(&self) -> Arc<Mutex<CallSnapshot>> {
@@ -807,12 +891,99 @@ mod live {
             self.ns_level.store(clamped, Ordering::Relaxed);
         }
 
+        pub fn set_click_suppression(&mut self, enabled: bool) {
+            self.audio_settings.click_suppression = enabled;
+            self.click_suppression.store(enabled, Ordering::Relaxed);
+        }
+
         pub fn set_screen_preset_live(&mut self, preset: ScreenQualityPreset) {
             if let Ok(mut p) = self.active_screen_preset.lock() {
                 *p = preset;
             }
             if let Ok(mut s) = self.snapshot.lock() {
                 s.active_preset = preset;
+            }
+        }
+
+        pub fn set_screen_fps_live(&mut self, fps: u32) {
+            let clamped = fps.clamp(30, 144);
+            self.active_screen_fps.store(clamped, Ordering::Relaxed);
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.active_fps = clamped;
+            }
+        }
+
+        pub fn clear_remote_stop_screen_request(&self) {
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.remote_stop_screen_requested = false;
+            }
+        }
+
+        /// Stops or hides a remote participant's screen share:
+        /// - In a 2-person call (<= 1 remote participant), sends a reliable control packet asking
+        ///   the sharer to stop their screen share too.
+        /// - In a >2-person call, unsubscribes locally for this viewer only (can be resumed anytime).
+        pub async fn stop_or_hide_remote_screen(
+            &mut self,
+            sender_identity: &str,
+        ) -> Result<bool, String> {
+            let remote_count = self.room.remote_participants().len();
+            if remote_count <= 1 {
+                let packet = DataPacket {
+                    payload: b"seika:stop_screen".to_vec(),
+                    topic: Some("seika-ctrl".to_string()),
+                    reliable: true,
+                    destination_identities: vec![ParticipantIdentity(sender_identity.to_string())],
+                };
+                self.room
+                    .local_participant()
+                    .publish_data(packet)
+                    .await
+                    .map_err(|e| format!("failed to send stop_screen request: {e}"))?;
+                return Ok(true);
+            }
+
+            for (_, participant) in self.room.remote_participants() {
+                if participant.identity().0 == sender_identity {
+                    for publication in participant.track_publications().values() {
+                        if matches!(
+                            publication.source(),
+                            TrackSource::Screenshare | TrackSource::ScreenshareAudio
+                        ) {
+                            publication.set_subscribed(false);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut f) = self.frames.lock() {
+                f.remove(&format!("{sender_identity}:screen"));
+            }
+            if let Ok(mut s) = self.snapshot.lock()
+                && !s
+                    .hidden_screen_senders
+                    .iter()
+                    .any(|id| id == sender_identity)
+            {
+                s.hidden_screen_senders.push(sender_identity.to_string());
+            }
+            Ok(false)
+        }
+
+        pub fn resume_remote_screen(&mut self, sender_identity: &str) {
+            for (_, participant) in self.room.remote_participants() {
+                if participant.identity().0 == sender_identity {
+                    for publication in participant.track_publications().values() {
+                        if matches!(
+                            publication.source(),
+                            TrackSource::Screenshare | TrackSource::ScreenshareAudio
+                        ) {
+                            publication.set_subscribed(true);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.hidden_screen_senders.retain(|id| id != sender_identity);
             }
         }
 
@@ -864,15 +1035,18 @@ mod live {
             req: ScreenShareRequest,
         ) -> Result<(), String> {
             self.stop_screen_sharing().await;
+            let target_fps = req.target_fps.clamp(30, 144);
             if let Ok(mut p) = self.active_screen_preset.lock() {
                 *p = req.preset;
             }
+            self.active_screen_fps.store(target_fps, Ordering::Relaxed);
 
             let (video_handle, detected_title) = start_screen_publisher(
                 self.room.clone(),
                 self.frames.clone(),
                 &req,
                 self.active_screen_preset.clone(),
+                self.active_screen_fps.clone(),
             )
             .await?;
 
@@ -903,6 +1077,7 @@ mod live {
                 s.screen_audio_enabled = audio_active;
                 s.screen_mode = req.mode;
                 s.active_preset = req.preset;
+                s.active_fps = target_fps;
                 s.error_text = audio_warning;
             }
             Ok(())
@@ -1071,28 +1246,29 @@ mod live {
     }
 
     struct MicDspProcessor {
+        denoiser: StudioNoiseSuppressor,
         leveler: StudioVoiceLeveler,
-        chunk_samples: usize,
-        accum: Vec<i16>,
+        frame_buf: Vec<[f32; 2]>,
         phase: f64,
         prev_lr: [f32; 2],
         rms_l: f32,
         rms_r: f32,
-        gate_env: f32,
+        speak_hold: u8,
+        speaking: bool,
     }
 
     impl MicDspProcessor {
         fn new() -> Self {
-            let chunk_samples = (AUDIO_SAMPLE_RATE / 100) as usize * (AUDIO_CHANNELS as usize);
             Self {
+                denoiser: StudioNoiseSuppressor::new(),
                 leveler: StudioVoiceLeveler::new(AUDIO_SAMPLE_RATE),
-                chunk_samples,
-                accum: Vec::with_capacity(chunk_samples * 2),
+                frame_buf: Vec::with_capacity(RNNOISE_FRAME_SIZE * 4),
                 phase: 0.0,
                 prev_lr: [0.0, 0.0],
                 rms_l: 0.0,
                 rms_r: 0.0,
-                gate_env: 1.0,
+                speak_hold: 0,
+                speaking: false,
             }
         }
 
@@ -1105,6 +1281,8 @@ mod live {
             muted: bool,
             mic_vol_pct: u8,
             ns: u8,
+            click_suppression: bool,
+            local_speaking: &AtomicBool,
             tx_cb: &tokio::sync::mpsc::Sender<Vec<i16>>,
         ) {
             let in_channels = in_channels.max(1);
@@ -1114,12 +1292,8 @@ mod live {
                 return;
             }
 
-            // First pass: extract stereo frames (with mono XLR ch1/ch2 rescue) & DC-block,
-            // measuring true pre-gain RMS and peak for the studio auto-leveler.
-            let mut sum_sq = 0.0f32;
-            let mut peak = 0.0f32;
+            // Stage 1: Extract stereo frames (with mono XLR ch1/ch2 rescue) & remove DC offset.
             let mut extracted: Vec<[f32; 2]> = Vec::with_capacity(frames_in);
-
             for i in 0..frames_in {
                 let base = i * in_channels;
                 let raw_lr = if in_channels == 1 {
@@ -1138,59 +1312,12 @@ mod live {
                         [l, r]
                     }
                 };
-                let lr = self.leveler.dc_block(raw_lr[0], raw_lr[1]);
-                let energy = 0.5 * (lr[0] * lr[0] + lr[1] * lr[1]);
-                sum_sq += energy;
-                peak = peak.max(lr[0].abs()).max(lr[1].abs());
-                extracted.push(lr);
+                extracted.push(self.leveler.dc_block(raw_lr[0], raw_lr[1]));
             }
 
-            let block_rms = (sum_sq / (frames_in as f32)).sqrt();
-            let auto_gain = if muted {
-                self.leveler.current_gain()
-            } else {
-                self.leveler.update_block(block_rms, peak, frames_in)
-            };
-            let trim = mic_trim_gain(mic_vol_pct);
-            let target_gain = if muted { 0.0 } else { auto_gain * trim };
-
-            let gate_target = if muted {
-                0.0f32
-            } else if ns == 0 {
-                1.0f32
-            } else {
-                let threshold = match ns {
-                    1 => 0.003f32,
-                    2 => 0.007,
-                    3 => 0.014,
-                    _ => 0.024,
-                };
-                if block_rms < threshold { 0.12 } else { 1.0 }
-            };
-
-            let push_one =
-                |accum: &mut Vec<i16>, gate_env: &mut f32, chunk_samples: usize, lr: [f32; 2]| {
-                    let coeff = if gate_target > *gate_env {
-                        0.015
-                    } else {
-                        0.001
-                    };
-                    *gate_env += (gate_target - *gate_env) * coeff;
-                    let scale = target_gain * *gate_env;
-                    let l = soft_limit(lr[0] * scale);
-                    let r = soft_limit(lr[1] * scale);
-                    accum.push((l * 32767.0) as i16);
-                    accum.push((r * 32767.0) as i16);
-                    if accum.len() >= chunk_samples {
-                        let packet: Vec<i16> = accum.drain(..chunk_samples).collect();
-                        let _ = tx_cb.try_send(packet);
-                    }
-                };
-
+            // Stage 2: Resample to 48 kHz if needed and append to RNNoise 10 ms framing buffer.
             if in_rate == AUDIO_SAMPLE_RATE {
-                for &lr in &extracted {
-                    push_one(&mut self.accum, &mut self.gate_env, self.chunk_samples, lr);
-                }
+                self.frame_buf.extend_from_slice(&extracted);
             } else {
                 let ratio = f64::from(in_rate) / f64::from(AUDIO_SAMPLE_RATE);
                 let max_pos = frames_in as f64;
@@ -1203,33 +1330,93 @@ mod live {
                         extracted[(idx - 1) as usize]
                     };
                     let s1 = extracted[(idx.max(0) as usize).min(frames_in - 1)];
-                    let lr = [
+                    self.frame_buf.push([
                         s0[0] + (s1[0] - s0[0]) * frac,
                         s0[1] + (s1[1] - s0[1]) * frac,
-                    ];
-                    push_one(&mut self.accum, &mut self.gate_env, self.chunk_samples, lr);
+                    ]);
                     self.phase += ratio;
                 }
                 self.prev_lr = extracted[frames_in - 1];
                 self.phase -= max_pos;
+            }
+
+            let trim = mic_trim_gain(mic_vol_pct);
+
+            // Stage 3: Process exact 10 ms (480-sample) frames:
+            //   RNNoise + Click Suppressor -> StudioVoiceLeveler -> soft_limit -> 48 kHz i16 packet.
+            while self.frame_buf.len() >= RNNOISE_FRAME_SIZE {
+                let mut block = [[0.0f32; 2]; RNNOISE_FRAME_SIZE];
+                for (dst, src) in block
+                    .iter_mut()
+                    .zip(self.frame_buf.drain(..RNNOISE_FRAME_SIZE))
+                {
+                    *dst = src;
+                }
+
+                if muted {
+                    self.speak_hold = 0;
+                    if self.speaking {
+                        self.speaking = false;
+                        local_speaking.store(false, Ordering::Relaxed);
+                    }
+                    let _ = tx_cb.try_send(vec![0i16; RNNOISE_FRAME_SIZE * 2]);
+                    continue;
+                }
+
+                let vad = self
+                    .denoiser
+                    .process_frame_in_place(&mut block, ns, click_suppression);
+
+                let mut sum_sq = 0.0f32;
+                let mut peak = 0.0f32;
+                for &[l, r] in &block {
+                    sum_sq += 0.5 * (l * l + r * r);
+                    peak = peak.max(l.abs()).max(r.abs());
+                }
+                let block_rms = (sum_sq / (RNNOISE_FRAME_SIZE as f32)).sqrt();
+                let auto_gain = self
+                    .leveler
+                    .update_block(block_rms, peak, RNNOISE_FRAME_SIZE);
+                let scale = auto_gain * trim;
+
+                let voice_present = block_rms * scale > 0.030
+                    && ((ns == 0 && !click_suppression) || vad >= 0.40 || block_rms > 0.015);
+                if voice_present {
+                    self.speak_hold = 25;
+                } else {
+                    self.speak_hold = self.speak_hold.saturating_sub(1);
+                }
+                let now_speaking = self.speak_hold > 0;
+                if now_speaking != self.speaking {
+                    self.speaking = now_speaking;
+                    local_speaking.store(now_speaking, Ordering::Relaxed);
+                }
+
+                let mut packet = Vec::with_capacity(RNNOISE_FRAME_SIZE * 2);
+                for &[l, r] in &block {
+                    packet.push((soft_limit(l * scale) * 32767.0) as i16);
+                    packet.push((soft_limit(r * scale) * 32767.0) as i16);
+                }
+                let _ = tx_cb.try_send(packet);
             }
         }
     }
 
     async fn start_mic_publisher(
         room: Arc<Room>,
-        settings: AudioSettings,
         mic_enabled: Arc<AtomicBool>,
         mic_gain_x100: Arc<AtomicU32>,
         ns_level: Arc<AtomicU8>,
+        click_suppression: Arc<AtomicBool>,
+        local_speaking: Arc<AtomicBool>,
+        snapshot: Arc<Mutex<CallSnapshot>>,
     ) -> Result<StopHandle, String> {
-        let ns_on = settings.noise_suppression || settings.noise_suppression_level > 0;
-        // Disable blind WebRTC AEC/AGC (playout runs natively outside WebRTC APM).
-        // StudioVoiceLeveler handles transparent broadcast leveling; NS runs only if enabled.
+        // Disable WebRTC APM completely: playout runs natively outside WebRTC APM, and our
+        // 48 kHz RNNoise + click suppressor + StudioVoiceLeveler DSP runs cleanly pre-Opus.
         let src_opts = AudioSourceOptions {
             echo_cancellation: false,
             auto_gain_control: false,
-            noise_suppression: ns_on,
+            noise_suppression: false,
         };
 
         // 48 kHz STEREO + queue_size_ms = 0, locked to maximum studio Opus 510 kbps.
@@ -1265,6 +1452,8 @@ mod live {
             let pw_mic_on = mic_enabled.clone();
             let pw_gain = mic_gain_x100.clone();
             let pw_ns = ns_level.clone();
+            let pw_click = click_suppression.clone();
+            let pw_speak = local_speaking.clone();
             let pw_tx = tx.clone();
             let mut dsp = MicDspProcessor::new();
 
@@ -1272,6 +1461,7 @@ mod live {
                 let muted = !pw_mic_on.load(Ordering::Relaxed);
                 let vol = pw_gain.load(Ordering::Relaxed) as u8;
                 let ns = pw_ns.load(Ordering::Relaxed);
+                let click = pw_click.load(Ordering::Relaxed);
                 dsp.process_interleaved(
                     samples,
                     channels as usize,
@@ -1279,12 +1469,14 @@ mod live {
                     muted,
                     vol,
                     ns,
+                    click,
+                    &pw_speak,
                     &pw_tx,
                 );
             }) {
                 Ok(stream) => {
                     tracing::info!(
-                        "microphone backend: native PipeWire (48 kHz stereo, 510 kbps Opus, studio auto-leveler)"
+                        "microphone backend: native PipeWire (48 kHz stereo, 510 kbps Opus, RNNoise + studio leveler)"
                     );
                     pw_mic_handle = Some(stream);
                 }
@@ -1302,6 +1494,8 @@ mod live {
             let thread_mic_on = mic_enabled.clone();
             let thread_gain = mic_gain_x100.clone();
             let thread_ns = ns_level.clone();
+            let thread_click = click_suppression.clone();
+            let thread_speak = local_speaking.clone();
             let thread_tx = tx.clone();
 
             cpal_thread = Some(std::thread::spawn(move || {
@@ -1337,6 +1531,8 @@ mod live {
                     let stop_on_muted = thread_mic_on.clone();
                     let gain_ref = thread_gain.clone();
                     let ns_ref = thread_ns.clone();
+                    let click_ref = thread_click.clone();
+                    let speak_ref = thread_speak.clone();
                     let tx_cb = thread_tx.clone();
                     let mut dsp = MicDspProcessor::new();
 
@@ -1346,6 +1542,7 @@ mod live {
                             let muted = !stop_on_muted.load(Ordering::Relaxed);
                             let vol = gain_ref.load(Ordering::Relaxed) as u8;
                             let ns = ns_ref.load(Ordering::Relaxed);
+                            let click = click_ref.load(Ordering::Relaxed);
                             dsp.process_interleaved(
                                 data,
                                 in_channels,
@@ -1353,6 +1550,8 @@ mod live {
                                 muted,
                                 vol,
                                 ns,
+                                click,
+                                &speak_ref,
                                 &tx_cb,
                             );
                         },
@@ -1363,7 +1562,7 @@ mod live {
                         tracing::info!(
                             channels = in_channels,
                             rate = in_rate,
-                            "microphone backend: cpal (510 kbps Opus, studio auto-leveler)"
+                            "microphone backend: cpal (510 kbps Opus, RNNoise + studio leveler)"
                         );
                         opened_stream = Some(stream);
                         break;
@@ -1382,11 +1581,20 @@ mod live {
         }
 
         let task_stop = stop.clone();
+        let task_speak = local_speaking;
         let task = tokio::spawn(async move {
             let samples_per_channel = AUDIO_SAMPLE_RATE / 100;
+            let mut last_speak = false;
             while let Some(pcm) = rx.recv().await {
                 if task_stop.load(Ordering::Relaxed) {
                     break;
+                }
+                let cur_speak = task_speak.load(Ordering::Relaxed);
+                if cur_speak != last_speak {
+                    last_speak = cur_speak;
+                    if let Ok(mut s) = snapshot.lock() {
+                        s.local_speaking = cur_speak;
+                    }
                 }
                 let frame = AudioFrame {
                     data: Cow::Owned(pcm),
@@ -1395,6 +1603,9 @@ mod live {
                     samples_per_channel,
                 };
                 let _ = source.capture_frame(&frame).await;
+            }
+            if let Ok(mut s) = snapshot.lock() {
+                s.local_speaking = false;
             }
         });
 
@@ -1644,6 +1855,7 @@ mod live {
             data: &[u8],
             frames_for_cb: &SharedVideoFrames,
             active_preset: &Arc<Mutex<ScreenQualityPreset>>,
+            active_fps: &Arc<AtomicU32>,
             capture_started: Instant,
             last_sent: &mut Instant,
             last_preview: &mut Instant,
@@ -1655,7 +1867,6 @@ mod live {
                 .lock()
                 .map(|p| *p)
                 .unwrap_or(ScreenQualityPreset::High);
-            let spec = preset.spec();
 
             update_local_screen_preview(
                 w,
@@ -1668,12 +1879,11 @@ mod live {
                 last_preview,
             );
 
-            // Respect preset FPS ceiling (e.g. 30 / 60 / 120 FPS; Original sends up to 144 FPS).
-            if let Some(max_fps) = spec.fps {
-                let min_interval = Duration::from_micros(1_000_000 / u64::from(max_fps.max(15)));
-                if last_sent.elapsed() + Duration::from_micros(500) < min_interval {
-                    return;
-                }
+            // Respect user-selected FPS ceiling (30 / 60 / 120 / 144 FPS).
+            let max_fps = active_fps.load(Ordering::Relaxed).clamp(30, 144);
+            let min_interval = Duration::from_micros(1_000_000 / u64::from(max_fps));
+            if last_sent.elapsed() + Duration::from_micros(500) < min_interval {
+                return;
             }
             *last_sent = Instant::now();
 
@@ -1750,6 +1960,7 @@ mod live {
         source: NativeVideoSource,
         slot: FrameSlot,
         active_preset: Arc<Mutex<ScreenQualityPreset>>,
+        active_fps: Arc<AtomicU32>,
         stop: Arc<AtomicBool>,
     ) -> std::thread::JoinHandle<()> {
         let enc_codec = match cand.codec {
@@ -1760,17 +1971,24 @@ mod live {
         std::thread::Builder::new()
             .name("seika-screen-hwenc".to_string())
             .spawn(move || {
+                let worker_started = Instant::now();
                 let mut session: Option<HwEncoderSession> = None;
+                let mut last_frame: Option<RawCapturedFrame> = None;
                 let mut last_rc_update = Instant::now() - Duration::from_secs(1);
+                let mut last_sent_ts_us: i64 = 0;
+                let mut kf_pending = false;
+                let mut kf_miss_frames: u32 = 0;
+                let mut total_encoded_frames: u64 = 0;
+                let mut logged_streaming = false;
 
                 loop {
-                    let raw = {
+                    let incoming = {
                         let (lock, cv) = &*slot;
                         let Ok(mut guard) = lock.lock() else {
                             break;
                         };
-                        while guard.is_none() && !stop.load(Ordering::Relaxed) {
-                            match cv.wait_timeout(guard, Duration::from_millis(100)) {
+                        if guard.is_none() && !stop.load(Ordering::Relaxed) {
+                            match cv.wait_timeout(guard, Duration::from_millis(80)) {
                                 Ok((g, _)) => guard = g,
                                 Err(_) => return,
                             }
@@ -1781,7 +1999,29 @@ mod live {
                         guard.take()
                     };
 
-                    let Some(frame) = raw else {
+                    if source.take_keyframe_request() {
+                        kf_pending = true;
+                    }
+
+                    // On Wayland, static desktops do not push new PipeWire frames until damage
+                    // occurs. If WebRTC requested a keyframe (e.g. right after switching onto
+                    // PassthroughVideoEncoder, or a new viewer joined) or during the first few
+                    // frames after startup, re-encode the latest captured frame without cloning
+                    // the pixel buffer so the viewer gets an immediate picture even on an idle
+                    // desktop.
+                    let frame_ts_us = if let Some(f) = incoming {
+                        let ts = f.timestamp_us;
+                        last_frame = Some(f);
+                        Some(ts)
+                    } else if kf_pending || (total_encoded_frames > 0 && total_encoded_frames < 5) {
+                        last_frame
+                            .as_ref()
+                            .map(|_| worker_started.elapsed().as_micros() as i64)
+                    } else {
+                        None
+                    };
+
+                    let (Some(frame), Some(raw_ts_us)) = (last_frame.as_ref(), frame_ts_us) else {
                         continue;
                     };
 
@@ -1790,19 +2030,30 @@ mod live {
                         .map(|p| *p)
                         .unwrap_or(ScreenQualityPreset::High);
                     let spec = preset.spec();
-                    let target_fps = spec.fps.unwrap_or(120).clamp(15, 144);
+                    let target_fps = active_fps.load(Ordering::Relaxed).clamp(30, 144);
                     let (dst_w, dst_h) = compute_target_dims(frame.width, frame.height, preset);
 
-                    let need_reopen = match &session {
-                        None => true,
-                        Some(s) => {
-                            s.src_dims() != (frame.width, frame.height)
-                                || s.dst_dims() != (dst_w, dst_h)
-                                || s.fps() != target_fps
-                        }
-                    };
+                    // If a keyframe was requested and the GPU driver ignored GstForceKeyUnit for
+                    // 2 consecutive frames, reopen the pipeline to guarantee a fresh IDR/Keyframe.
+                    let force_reopen_for_kf = kf_pending && kf_miss_frames >= 2;
+                    let need_reopen = force_reopen_for_kf
+                        || match &session {
+                            None => true,
+                            Some(s) => {
+                                s.src_dims() != (frame.width, frame.height)
+                                    || s.dst_dims() != (dst_w, dst_h)
+                                    || s.fps() != target_fps
+                            }
+                        };
 
+                    let mut just_opened = false;
                     if need_reopen {
+                        if force_reopen_for_kf {
+                            tracing::info!(
+                                encoder = cand.element,
+                                "reopening GPU encoder pipeline to guarantee requested keyframe"
+                            );
+                        }
                         drop(session.take());
                         session = HwEncoderSession::open_candidate(
                             cand,
@@ -1824,15 +2075,19 @@ mod live {
                             );
                             continue;
                         }
-                        let _ = source.take_keyframe_request();
+                        just_opened = true;
+                        kf_miss_frames = 0;
                     }
 
                     let Some(sess) = session.as_mut() else {
                         continue;
                     };
 
-                    if source.take_keyframe_request() {
-                        sess.force_keyframe();
+                    if kf_pending && !just_opened {
+                        let sent = sess.force_keyframe();
+                        if !sent {
+                            kf_miss_frames = 2;
+                        }
                     }
 
                     if let Some(rc) = source.take_rate_control_request() {
@@ -1848,8 +2103,17 @@ mod live {
                         }
                     }
 
-                    let packets = sess.encode_bgrx(&frame.bgra, frame.stride, false);
+                    let packets = sess.encode_bgrx(&frame.bgra, frame.stride, just_opened);
+                    let mut saw_keyframe = false;
                     for pkt in packets {
+                        // Ensure strictly monotonic timestamps (+2 ms minimum step) so WebRTC's
+                        // VideoStreamEncoder never drops frames as duplicate NTP timestamps.
+                        let ts_us = raw_ts_us.max(last_sent_ts_us + 2_000);
+                        last_sent_ts_us = ts_us;
+
+                        if pkt.is_keyframe {
+                            saw_keyframe = true;
+                        }
                         let frame_type = if pkt.is_keyframe {
                             EncodedFrameType::Key
                         } else {
@@ -1858,7 +2122,7 @@ mod live {
                         let encoded = EncodedVideoFrame {
                             codec: enc_codec,
                             payload: &pkt.data,
-                            timestamp_us: frame.timestamp_us,
+                            timestamp_us: ts_us,
                             frame_type,
                             resolution: VideoResolution {
                                 width: dst_w,
@@ -1867,6 +2131,27 @@ mod live {
                             frame_metadata: None,
                         };
                         let _ = source.capture_encoded_frame(&encoded);
+                        total_encoded_frames = total_encoded_frames.saturating_add(1);
+                        if !logged_streaming && pkt.is_keyframe {
+                            logged_streaming = true;
+                            tracing::info!(
+                                encoder = cand.element,
+                                codec = cand.codec.name(),
+                                width = dst_w,
+                                height = dst_h,
+                                keyframe_bytes = pkt.data.len(),
+                                "GPU PreEncoded screen stream delivered keyframe"
+                            );
+                        }
+                    }
+
+                    if kf_pending {
+                        if saw_keyframe {
+                            kf_pending = false;
+                            kf_miss_frames = 0;
+                        } else {
+                            kf_miss_frames = kf_miss_frames.saturating_add(1);
+                        }
                     }
                 }
             })
@@ -1879,9 +2164,10 @@ mod live {
         init_h: u32,
         initial_preset: ScreenQualityPreset,
         active_preset: Arc<Mutex<ScreenQualityPreset>>,
+        active_fps: Arc<AtomicU32>,
     ) -> Result<PublishedScreenTrack, String> {
         let spec = initial_preset.spec();
-        let target_fps = spec.fps.unwrap_or(120).clamp(15, 144);
+        let target_fps = active_fps.load(Ordering::Relaxed).clamp(30, 144);
         let (probe_w, probe_h) = compute_target_dims(init_w, init_h, initial_preset);
 
         #[cfg(target_os = "linux")]
@@ -1917,7 +2203,7 @@ mod live {
                 fec: FecProtection::adaptive(),
                 video_encoding: Some(VideoEncoding {
                     max_bitrate: u64::from(spec.bitrate_kbps) * 1000,
-                    max_framerate: f64::from(target_fps),
+                    max_framerate: 144.0,
                 }),
                 degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
                 ..Default::default()
@@ -1931,8 +2217,14 @@ mod live {
 
             let stop = Arc::new(AtomicBool::new(false));
             let slot: FrameSlot = Arc::new((Mutex::new(None), Condvar::new()));
-            let enc_thread =
-                spawn_hw_encoder_worker(cand, source, slot.clone(), active_preset, stop.clone());
+            let enc_thread = spawn_hw_encoder_worker(
+                cand,
+                source,
+                slot.clone(),
+                active_preset,
+                active_fps,
+                stop.clone(),
+            );
 
             let tag: &'static str = match cand.codec {
                 HwCodec::Av1 => "GPU AV1",
@@ -1980,7 +2272,7 @@ mod live {
             fec: FecProtection::adaptive(),
             video_encoding: Some(VideoEncoding {
                 max_bitrate: u64::from(spec.bitrate_kbps) * 1000,
-                max_framerate: f64::from(target_fps),
+                max_framerate: 144.0,
             }),
             degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
             ..Default::default()
@@ -2006,12 +2298,15 @@ mod live {
         frames: SharedVideoFrames,
         req: &ScreenShareRequest,
         active_preset: Arc<Mutex<ScreenQualityPreset>>,
+        active_fps: Arc<AtomicU32>,
     ) -> Result<(StopHandle, Option<String>), String> {
         let display = detect_display_backend();
         if display == DisplayBackend::Wayland {
-            return start_wayland_screen_publisher(room, frames, req, active_preset).await;
+            return start_wayland_screen_publisher(room, frames, req, active_preset, active_fps)
+                .await;
         }
-        let handle = start_x11_screen_publisher(room, frames, req, active_preset).await?;
+        let handle =
+            start_x11_screen_publisher(room, frames, req, active_preset, active_fps).await?;
         Ok((handle, req.source_title.clone()))
     }
 
@@ -2020,6 +2315,7 @@ mod live {
         frames: SharedVideoFrames,
         req: &ScreenShareRequest,
         active_preset: Arc<Mutex<ScreenQualityPreset>>,
+        active_fps: Arc<AtomicU32>,
     ) -> Result<(StopHandle, Option<String>), String> {
         if !pipewire::is_available() {
             return Err(
@@ -2081,61 +2377,67 @@ mod live {
             .await
             .map_err(|e| format!("Failed to open PipeWire remote fd: {e}"))?;
 
-        let spec = req.preset.spec();
-        let target_fps = spec.fps.unwrap_or(120).clamp(15, 144);
-
-        let published =
-            match publish_screen_track(&room, init_w, init_h, req.preset, active_preset.clone())
-                .await
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = session.close().await;
-                    return Err(e);
-                }
-            };
+        let published = match publish_screen_track(
+            &room,
+            init_w,
+            init_h,
+            req.preset,
+            active_preset.clone(),
+            active_fps.clone(),
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = session.close().await;
+                return Err(e);
+            }
+        };
 
         let sink_for_cb = published.sink.clone();
         let frames_for_cb = frames.clone();
         let preset_for_cb = active_preset.clone();
+        let fps_for_cb = active_fps.clone();
         let capture_started = Instant::now();
         let mut last_sent = Instant::now() - Duration::from_secs(1);
         let mut last_preview = Instant::now() - Duration::from_secs(1);
 
-        let pw_video =
-            match PwVideoStream::start(pw_fd, node_id, target_fps, move |w, h, stride, bgra| {
-                sink_for_cb.push_bgra(
-                    w,
-                    h,
-                    stride,
-                    bgra,
-                    &frames_for_cb,
-                    &preset_for_cb,
-                    capture_started,
-                    &mut last_sent,
-                    &mut last_preview,
-                );
-            }) {
-                Ok(v) => v,
-                Err(e) => {
-                    published.stop.store(true, Ordering::Relaxed);
-                    if let Some(slot) = &published.wake_slot {
-                        slot.1.notify_all();
-                    }
-                    if let Some(th) = published.enc_thread {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = th.join();
-                        })
-                        .await;
-                    }
-                    let _ = room
-                        .local_participant()
-                        .unpublish_track(&published.track_sid)
-                        .await;
-                    let _ = session.close().await;
-                    return Err(e);
+        // Request up to 144 FPS from PipeWire so live FPS changes (30/60/120/144) take effect
+        // immediately without reopening the XDG Desktop Portal session.
+        let pw_video = match PwVideoStream::start(pw_fd, node_id, 144, move |w, h, stride, bgra| {
+            sink_for_cb.push_bgra(
+                w,
+                h,
+                stride,
+                bgra,
+                &frames_for_cb,
+                &preset_for_cb,
+                &fps_for_cb,
+                capture_started,
+                &mut last_sent,
+                &mut last_preview,
+            );
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                published.stop.store(true, Ordering::Relaxed);
+                if let Some(slot) = &published.wake_slot {
+                    slot.1.notify_all();
                 }
-            };
+                if let Some(th) = published.enc_thread {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = th.join();
+                    })
+                    .await;
+                }
+                let _ = room
+                    .local_participant()
+                    .unpublish_track(&published.track_sid)
+                    .await;
+                let _ = session.close().await;
+                return Err(e);
+            }
+        };
 
         // Brief wait so PipeWire registry can report the window title (for auto per-window audio).
         if req.mode == ScreenShareMode::Window {
@@ -2172,14 +2474,21 @@ mod live {
         frames: SharedVideoFrames,
         req: &ScreenShareRequest,
         active_preset: Arc<Mutex<ScreenQualityPreset>>,
+        active_fps: Arc<AtomicU32>,
     ) -> Result<StopHandle, String> {
         let spec = req.preset.spec();
-        let target_fps = spec.fps.unwrap_or(120).clamp(15, 144);
         let init_w = spec.width.unwrap_or(1920);
         let init_h = spec.height.unwrap_or(1080);
 
-        let published =
-            publish_screen_track(&room, init_w, init_h, req.preset, active_preset.clone()).await?;
+        let published = publish_screen_track(
+            &room,
+            init_w,
+            init_h,
+            req.preset,
+            active_preset.clone(),
+            active_fps.clone(),
+        )
+        .await?;
 
         let stop = published.stop.clone();
         let thread_stop = stop.clone();
@@ -2187,6 +2496,7 @@ mod live {
         let mode = req.mode;
         let wanted_id = req.source_id;
         let sink_for_cb = published.sink.clone();
+        let loop_fps = active_fps.clone();
 
         let cap_thread = std::thread::spawn(move || {
             let source_type = match mode {
@@ -2211,6 +2521,7 @@ mod live {
 
             let frames_for_cb = frames.clone();
             let preset_for_cb = active_preset.clone();
+            let fps_for_cb = active_fps.clone();
             let capture_started = Instant::now();
             let mut last_sent = Instant::now() - Duration::from_secs(1);
             let mut last_preview = Instant::now() - Duration::from_secs(1);
@@ -2231,6 +2542,7 @@ mod live {
                     frame.data(),
                     &frames_for_cb,
                     &preset_for_cb,
+                    &fps_for_cb,
                     capture_started,
                     &mut last_sent,
                     &mut last_preview,
@@ -2238,8 +2550,9 @@ mod live {
             });
 
             let _ = init_tx.send(Ok(()));
-            let frame_interval = Duration::from_micros(1_000_000 / u64::from(target_fps));
             while !thread_stop.load(Ordering::Relaxed) {
+                let cur_fps = loop_fps.load(Ordering::Relaxed).clamp(30, 144);
+                let frame_interval = Duration::from_micros(1_000_000 / u64::from(cur_fps));
                 let tick_start = Instant::now();
                 capturer.capture_frame();
                 if let Some(wait) = frame_interval.checked_sub(tick_start.elapsed()) {
@@ -2555,7 +2868,7 @@ mod stub {
                     room_name: room_name.to_string(),
                     e2ee_active: true,
                     active_preset: initial_preset,
-                    status_text: "Connected (stub build without livekit-rtc)".to_string(),
+                    status_text: "Connected".to_string(),
                     ..CallSnapshot::default()
                 })),
                 frames: Arc::new(Mutex::new(HashMap::new())),
@@ -2586,9 +2899,44 @@ mod stub {
 
         pub fn set_noise_suppression_level(&mut self, _level: u8) {}
 
+        pub fn set_click_suppression(&mut self, _enabled: bool) {}
+
         pub fn set_screen_preset_live(&mut self, preset: ScreenQualityPreset) {
             if let Ok(mut s) = self.snapshot.lock() {
                 s.active_preset = preset;
+            }
+        }
+
+        pub fn set_screen_fps_live(&mut self, fps: u32) {
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.active_fps = fps.clamp(30, 144);
+            }
+        }
+
+        pub fn clear_remote_stop_screen_request(&self) {
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.remote_stop_screen_requested = false;
+            }
+        }
+
+        pub async fn stop_or_hide_remote_screen(
+            &mut self,
+            sender_identity: &str,
+        ) -> Result<bool, String> {
+            if let Ok(mut s) = self.snapshot.lock()
+                && !s
+                    .hidden_screen_senders
+                    .iter()
+                    .any(|id| id == sender_identity)
+            {
+                s.hidden_screen_senders.push(sender_identity.to_string());
+            }
+            Ok(false)
+        }
+
+        pub fn resume_remote_screen(&mut self, sender_identity: &str) {
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.hidden_screen_senders.retain(|id| id != sender_identity);
             }
         }
 
@@ -2615,6 +2963,7 @@ mod stub {
                 s.screen_audio_enabled = req.capture_audio;
                 s.screen_mode = req.mode;
                 s.active_preset = req.preset;
+                s.active_fps = req.target_fps.clamp(30, 144);
             }
             Ok(())
         }

@@ -2,6 +2,7 @@ pub mod audio_dsp;
 pub mod gst_hw_enc;
 pub mod pipewire;
 pub mod rtc;
+pub mod sound_cues;
 
 use std::fs;
 use std::path::Path;
@@ -167,6 +168,8 @@ pub struct AudioSettings {
     pub noise_suppression: bool,
     #[serde(default)]
     pub noise_suppression_level: u8,
+    #[serde(default)]
+    pub click_suppression: bool,
     #[serde(default = "default_mic_volume_percent")]
     pub mic_volume_percent: u8,
     #[serde(default = "default_call_volume_percent")]
@@ -190,6 +193,7 @@ impl Default for AudioSettings {
             bitrate_kbps: 510,
             noise_suppression: false,
             noise_suppression_level: 0,
+            click_suppression: false,
             mic_volume_percent: 100,
             call_volume_percent: 100,
             pipewire_app_audio_capture: true,

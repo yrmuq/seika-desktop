@@ -1,9 +1,10 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -25,6 +26,7 @@ use seika_media::rtc::{
     AudioAppInfo, CallSnapshot, CaptureSourceInfo, LiveCallSession, ScreenAudioTarget,
     ScreenShareMode, ScreenShareRequest, SharedVideoFrames, list_audio_apps, list_capture_sources,
 };
+use seika_media::sound_cues::RingtoneHandle;
 use seika_media::{AudioSettings, DisplayBackend, ScreenQualityPreset, detect_display_backend};
 use smallvec::smallvec;
 use tokio::runtime::Runtime;
@@ -119,6 +121,14 @@ pub(crate) enum SettingsDropdown {
 pub(crate) enum SliderKind {
     NoiseSuppression,
     MicVolume,
+    CallVolume,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallPopover {
+    Resolution,
+    Fps,
+    Volume,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,6 +220,7 @@ pub struct SeikaApp {
     pub(crate) i18n: Localizer,
     pub(crate) audio: AudioSettings,
     pub(crate) screen_preset: ScreenQualityPreset,
+    pub(crate) screen_fps: u32,
     pub(crate) active_field: ActiveField,
     input_selections: HashMap<ActiveField, FieldSelection>,
     pub(crate) dragging_field: Option<ActiveField>,
@@ -218,6 +229,12 @@ pub struct SeikaApp {
     pub(crate) slider_bounds: Rc<RefCell<HashMap<SliderKind, Bounds<Pixels>>>>,
     pub(crate) sidebar_width: f32,
     pub(crate) resizing_sidebar: bool,
+    pub(crate) call_stage_height: f32,
+    pub(crate) resizing_call_stage: bool,
+    call_stage_resize_start_y: f32,
+    call_stage_resize_start_h: f32,
+    pub(crate) call_popover: Option<CallPopover>,
+    pub(crate) modal_screen_dropdown: Option<CallPopover>,
     pub(crate) app_icon_image: Option<Arc<RenderImage>>,
     pub(crate) my_avatar_image: Option<Arc<RenderImage>>,
     pub(crate) bot_avatars: HashMap<Uuid, Arc<RenderImage>>,
@@ -274,6 +291,11 @@ pub struct SeikaApp {
     pub(crate) votes: Vec<GroupVote>,
     pub(crate) bots: Vec<BotInfo>,
     pub(crate) incoming_call: Option<IncomingCallAlert>,
+    pub(crate) missed_calls: HashSet<Uuid>,
+    ringtone: Option<RingtoneHandle>,
+    solo_call_since: Option<Instant>,
+    pub(crate) pip_open: Arc<AtomicBool>,
+    pip_close_req: Arc<AtomicBool>,
 
     // Drafts & modals
     pub(crate) message_draft: String,
@@ -328,6 +350,11 @@ impl SeikaApp {
         let mut config = AppConfig::load();
         let i18n = Localizer::load(config.language);
         let screen_preset = ScreenQualityPreset::from_id(&config.screen_preset);
+        let screen_fps = match config.screen_fps {
+            30 | 60 | 120 | 144 => config.screen_fps,
+            _ => 120,
+        };
+        config.screen_fps = screen_fps;
         let ns_level = if config.noise_suppression_level > 0 {
             config.noise_suppression_level.min(4)
         } else if config.noise_suppression {
@@ -345,10 +372,13 @@ impl SeikaApp {
         config.call_volume = call_vol;
         let sidebar_width = config.sidebar_width.clamp(220.0, 520.0);
         config.sidebar_width = sidebar_width;
+        let call_stage_height = config.call_stage_height.clamp(180.0, 720.0);
+        config.call_stage_height = call_stage_height;
         let audio = AudioSettings {
             bitrate_kbps: 510,
             noise_suppression: ns_level > 0,
             noise_suppression_level: ns_level,
+            click_suppression: config.click_suppression,
             mic_volume_percent: mic_vol,
             call_volume_percent: call_vol,
             ..AudioSettings::default()
@@ -397,6 +427,7 @@ impl SeikaApp {
             i18n,
             audio,
             screen_preset,
+            screen_fps,
             active_field: ActiveField::None,
             input_selections: HashMap::new(),
             dragging_field: None,
@@ -405,6 +436,12 @@ impl SeikaApp {
             slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             sidebar_width,
             resizing_sidebar: false,
+            call_stage_height,
+            resizing_call_stage: false,
+            call_stage_resize_start_y: 0.0,
+            call_stage_resize_start_h: call_stage_height,
+            call_popover: None,
+            modal_screen_dropdown: None,
             app_icon_image,
             my_avatar_image: None,
             bot_avatars: HashMap::new(),
@@ -457,6 +494,11 @@ impl SeikaApp {
             votes: Vec::new(),
             bots: Vec::new(),
             incoming_call: None,
+            missed_calls: HashSet::new(),
+            ringtone: None,
+            solo_call_since: None,
+            pip_open: Arc::new(AtomicBool::new(false)),
+            pip_close_req: Arc::new(AtomicBool::new(false)),
             message_draft: String::new(),
             new_group_name: String::new(),
             new_group_mode: "owner".to_string(),
@@ -652,15 +694,24 @@ impl SeikaApp {
                             self.call_snapshot = session.snapshot();
                             self.call_snapshot_shared = Some(session.shared_snapshot());
                             self.call_frames_shared = Some(session.shared_frames());
-                            self.live_session =
-                                Some(Arc::new(tokio::sync::Mutex::new(Some(session))));
+                            let session_arc = Arc::new(tokio::sync::Mutex::new(Some(session)));
+                            let fps = self.screen_fps;
+                            let init_arc = session_arc.clone();
+                            self.rt.spawn(async move {
+                                let mut guard = init_arc.lock().await;
+                                if let Some(s) = guard.as_mut() {
+                                    s.set_screen_fps_live(fps);
+                                }
+                            });
+                            self.live_session = Some(session_arc);
+                            self.missed_calls.remove(&call.chat_id);
                             self.active_call = Some(*call);
                             self.incoming_call = None;
+                            self.ringtone = None;
+                            self.solo_call_since = None;
                             self.error_banner = None;
-                            self.status_banner = Some(format!(
-                                "LiveKit call connected ({})",
-                                self.call_snapshot.status_text
-                            ));
+                            self.status_banner = Some(self.i18n.t(124).to_string());
+                            self.sync_taskbar_badge();
                         }
                         CallConnectResult::Err { code, message } => {
                             self.error_banner = Some(
@@ -741,10 +792,23 @@ impl SeikaApp {
         }
 
         // 2. Refresh live LiveKit snapshot and video/screen frames (lock-free from async tasks)
+        let mut remote_stop_requested = false;
         if let Some(snap_arc) = &self.call_snapshot_shared {
             let snap = snap_arc.lock().map(|s| s.clone()).unwrap_or_default();
-            if snap.connected != self.call_snapshot.connected
+            let speaking_changed = snap.local_speaking != self.call_snapshot.local_speaking
                 || snap.participants.len() != self.call_snapshot.participants.len()
+                || snap
+                    .participants
+                    .iter()
+                    .zip(self.call_snapshot.participants.iter())
+                    .any(|(a, b)| {
+                        a.identity != b.identity
+                            || a.is_speaking != b.is_speaking
+                            || a.has_screen != b.has_screen
+                            || a.has_video != b.has_video
+                    });
+            if snap.connected != self.call_snapshot.connected
+                || speaking_changed
                 || snap.status_text != self.call_snapshot.status_text
                 || snap.error_text != self.call_snapshot.error_text
                 || snap.screen_sharing != self.call_snapshot.screen_sharing
@@ -752,10 +816,40 @@ impl SeikaApp {
                 || snap.cam_enabled != self.call_snapshot.cam_enabled
                 || snap.mic_enabled != self.call_snapshot.mic_enabled
                 || snap.active_preset != self.call_snapshot.active_preset
+                || snap.active_fps != self.call_snapshot.active_fps
+                || snap.hidden_screen_senders != self.call_snapshot.hidden_screen_senders
             {
                 changed = true;
             }
+            if snap.remote_stop_screen_requested {
+                remote_stop_requested = true;
+            }
             self.call_snapshot = snap;
+        }
+        if remote_stop_requested {
+            if let Some(snap_arc) = &self.call_snapshot_shared
+                && let Ok(mut s) = snap_arc.lock()
+            {
+                s.remote_stop_screen_requested = false;
+            }
+            self.call_snapshot.remote_stop_screen_requested = false;
+            self.stop_screen_sharing_now();
+            changed = true;
+        }
+
+        // 2.5. Auto-end call if left alone for 30 minutes (mirrors server 30-min rejoin window)
+        if self.active_call.is_some() && self.call_snapshot.connected {
+            if self.call_snapshot.participants.is_empty() {
+                let since = *self.solo_call_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(30 * 60) {
+                    self.leave_active_call();
+                    changed = true;
+                }
+            } else {
+                self.solo_call_since = None;
+            }
+        } else {
+            self.solo_call_since = None;
         }
         if let Some(frames_arc) = &self.call_frames_shared {
             let latest = frames_arc
@@ -849,6 +943,7 @@ impl SeikaApp {
                             let _ = self.rt.block_on(client.mark_chat_read(msg.chat_id));
                         }
                     }
+                    self.sync_taskbar_badge();
                 }
             }
             "message.updated" => {
@@ -869,32 +964,69 @@ impl SeikaApp {
                 if let Some(cid_str) = ev.payload.get("chat_id").and_then(|v| v.as_str())
                     && let Ok(chat_id) = Uuid::parse_str(cid_str)
                 {
-                    let caller_name = ev
-                        .payload
-                        .get("caller_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Someone")
-                        .to_string();
-                    self.incoming_call = Some(IncomingCallAlert {
-                        chat_id,
-                        caller_name,
-                    });
+                    let already_in_chat_call = self
+                        .active_call
+                        .as_ref()
+                        .map(|c| c.chat_id == chat_id)
+                        .unwrap_or(false);
+                    if !already_in_chat_call {
+                        let caller_name = ev
+                            .payload
+                            .get("caller_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Someone")
+                            .to_string();
+                        self.incoming_call = Some(IncomingCallAlert {
+                            chat_id,
+                            caller_name,
+                        });
+                        if self.ringtone.is_none() {
+                            self.ringtone = Some(RingtoneHandle::start());
+                        }
+                        self.sync_taskbar_badge();
+                    }
                 }
             }
             "call.ended" => {
                 if let Some(cid_str) = ev.payload.get("chat_id").and_then(|v| v.as_str())
                     && let Ok(cid) = Uuid::parse_str(cid_str)
-                    && self
+                {
+                    if self
                         .incoming_call
                         .as_ref()
                         .map(|a| a.chat_id == cid)
                         .unwrap_or(false)
-                {
-                    self.incoming_call = None;
+                    {
+                        self.incoming_call = None;
+                        self.ringtone = None;
+                        self.missed_calls.insert(cid);
+                        self.sync_taskbar_badge();
+                    }
+                    if self
+                        .active_call
+                        .as_ref()
+                        .map(|c| c.chat_id == cid)
+                        .unwrap_or(false)
+                    {
+                        self.leave_active_call();
+                    }
                 }
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn sync_taskbar_badge(&self) {
+        let unread_msgs: i64 = self.chats.iter().map(|c| c.unread_count.max(0)).sum();
+        let total = unread_msgs + (self.missed_calls.len() as i64);
+        let urgent = self.incoming_call.is_some();
+        crate::kde_badge::update_taskbar_badge(total, urgent);
+    }
+
+    pub(crate) fn dismiss_incoming_call(&mut self) {
+        self.incoming_call = None;
+        self.ringtone = None;
+        self.sync_taskbar_badge();
     }
 
     pub(crate) fn set_language(&mut self, pref: LanguagePref) {
@@ -936,6 +1068,82 @@ impl SeikaApp {
                 }
             });
         }
+    }
+
+    pub(crate) fn set_screen_fps(&mut self, fps: u32) {
+        let valid = match fps {
+            30 | 60 | 120 | 144 => fps,
+            _ => 120,
+        };
+        self.screen_fps = valid;
+        self.config.screen_fps = valid;
+        let _ = self.config.save();
+        if let Some(session_arc) = self.live_session.clone() {
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.as_mut() {
+                    session.set_screen_fps_live(valid);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn set_click_suppression(&mut self, enabled: bool) {
+        self.config.click_suppression = enabled;
+        self.audio.click_suppression = enabled;
+        let _ = self.config.save();
+        if let Some(session_arc) = self.live_session.clone() {
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.as_mut() {
+                    session.set_click_suppression(enabled);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn stop_or_hide_remote_screen(&mut self, sender_identity: String) {
+        if let Some(session_arc) = self.live_session.clone() {
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.as_mut() {
+                    let _ = session.stop_or_hide_remote_screen(&sender_identity).await;
+                }
+            });
+        }
+    }
+
+    pub(crate) fn resume_remote_screen(&mut self, sender_identity: String) {
+        if let Some(session_arc) = self.live_session.clone() {
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.as_mut() {
+                    session.resume_remote_screen(&sender_identity);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn toggle_pip_window(&mut self, cx: &mut Context<Self>) {
+        if self.pip_open.load(Ordering::Relaxed) {
+            self.pip_close_req.store(true, Ordering::Relaxed);
+        } else if let Some(frames) = self.call_frames_shared.clone() {
+            crate::pip::open_pip_window(
+                frames,
+                self.pip_open.clone(),
+                self.pip_close_req.clone(),
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn start_call_stage_resize(&mut self, mouse_y: Pixels) {
+        self.resizing_call_stage = true;
+        self.call_stage_resize_start_y = mouse_y.into();
+        self.call_stage_resize_start_h = self.call_stage_height;
+        self.dragging_field = None;
+        self.dragging_slider = None;
+        self.call_popover = None;
     }
 
     pub(crate) fn set_call_volume(&mut self, percent: u16) {
@@ -983,26 +1191,44 @@ impl SeikaApp {
         }
     }
 
-    pub(crate) fn update_slider_from_x(&mut self, kind: SliderKind, mouse_x: Pixels) {
+    pub(crate) fn update_slider_from_pos(&mut self, kind: SliderKind, pos: Point<Pixels>) {
         let bounds = self.slider_bounds.borrow().get(&kind).copied();
         let Some(b) = bounds else {
             return;
         };
-        let width: f32 = b.size.width.into();
-        if width <= 1.0 {
-            return;
-        }
-        let origin_x: f32 = b.origin.x.into();
-        let mx: f32 = mouse_x.into();
-        let t = ((mx - origin_x) / width).clamp(0.0, 1.0);
         match kind {
             SliderKind::NoiseSuppression => {
+                let width: f32 = b.size.width.into();
+                if width <= 1.0 {
+                    return;
+                }
+                let origin_x: f32 = b.origin.x.into();
+                let mx: f32 = pos.x.into();
+                let t = ((mx - origin_x) / width).clamp(0.0, 1.0);
                 let level = (t * 4.0).round() as u8;
                 self.set_noise_suppression_level(level);
             }
             SliderKind::MicVolume => {
+                let width: f32 = b.size.width.into();
+                if width <= 1.0 {
+                    return;
+                }
+                let origin_x: f32 = b.origin.x.into();
+                let mx: f32 = pos.x.into();
+                let t = ((mx - origin_x) / width).clamp(0.0, 1.0);
                 let step = (t * 40.0).round() as u8 * 5;
                 self.set_mic_volume(step);
+            }
+            SliderKind::CallVolume => {
+                let height: f32 = b.size.height.into();
+                if height <= 1.0 {
+                    return;
+                }
+                let origin_y: f32 = b.origin.y.into();
+                let my: f32 = pos.y.into();
+                let t = (1.0 - (my - origin_y) / height).clamp(0.0, 1.0);
+                let pct = (t * 50.0).round() as u16 * 5;
+                self.set_call_volume(pct);
             }
         }
     }
@@ -1016,7 +1242,8 @@ impl SeikaApp {
         self.dragging_slider = Some(kind);
         self.dragging_field = None;
         self.open_settings_dropdown = None;
-        self.update_slider_from_x(kind, ev.position.x);
+        self.update_slider_from_pos(kind, ev.position);
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -1214,6 +1441,21 @@ impl SeikaApp {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 
+    fn can_auto_focus_composer(&self) -> bool {
+        self.session.is_some()
+            && self.active_modal.is_none()
+            && self.selected_chat_id.is_some()
+            && !self.search_open
+            && !self.plus_menu_open
+            && self.pending_confirm.is_none()
+    }
+
+    fn ensure_composer_focused_for_typing(&mut self) {
+        if self.active_field == ActiveField::None && self.can_auto_focus_composer() {
+            self.select_field_end(ActiveField::MessageDraft);
+        }
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -1236,6 +1478,7 @@ impl SeikaApp {
             return;
         }
         if ctrl && (key == "v" || key == "м") {
+            self.ensure_composer_focused_for_typing();
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
@@ -1308,6 +1551,9 @@ impl SeikaApp {
                 cx.stop_propagation();
             }
             "backspace" => {
+                if self.active_field == ActiveField::None && !self.message_draft.is_empty() {
+                    self.ensure_composer_focused_for_typing();
+                }
                 self.backspace_at_cursor(ctrl);
                 cx.notify();
                 cx.stop_propagation();
@@ -1348,11 +1594,14 @@ impl SeikaApp {
                     self.cancel_inline_edit();
                 } else if self.color_picker_target.is_some() {
                     self.close_color_picker();
+                } else if self.call_popover.is_some() {
+                    self.call_popover = None;
                 } else {
                     self.active_field = ActiveField::None;
                     self.dragging_field = None;
                     self.dragging_slider = None;
                     self.resizing_sidebar = false;
+                    self.resizing_call_stage = false;
                     self.plus_menu_open = false;
                     self.close_modal();
                 }
@@ -1376,6 +1625,12 @@ impl SeikaApp {
                     | ActiveField::ProfileDisplayName
                     | ActiveField::ProfileUsername => self.commit_inline_edit(),
                     ActiveField::ColorPickerHex => self.close_color_picker(),
+                    ActiveField::None
+                        if self.can_auto_focus_composer()
+                            && !self.message_draft.trim().is_empty() =>
+                    {
+                        self.send_current_message();
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -1712,13 +1967,29 @@ impl SeikaApp {
             }
             return;
         }
+        if self.resizing_call_stage {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                self.resizing_call_stage = false;
+                let _ = self.config.save();
+                return;
+            }
+            let y: f32 = ev.position.y.into();
+            let delta = y - self.call_stage_resize_start_y;
+            let clamped = (self.call_stage_resize_start_h + delta).clamp(180.0, 720.0);
+            if (clamped - self.call_stage_height).abs() > 0.5 {
+                self.call_stage_height = clamped;
+                self.config.call_stage_height = clamped;
+                cx.notify();
+            }
+            return;
+        }
         if let Some(slider) = self.dragging_slider {
             if ev.pressed_button != Some(MouseButton::Left) {
                 self.dragging_slider = None;
                 let _ = self.config.save();
                 return;
             }
-            self.update_slider_from_x(slider, ev.position.x);
+            self.update_slider_from_pos(slider, ev.position);
             cx.notify();
             return;
         }
@@ -1753,6 +2024,10 @@ impl SeikaApp {
         }
         if self.resizing_sidebar {
             self.resizing_sidebar = false;
+            let _ = self.config.save();
+        }
+        if self.resizing_call_stage {
+            self.resizing_call_stage = false;
             let _ = self.config.save();
         }
     }
@@ -1955,13 +2230,16 @@ impl SeikaApp {
         }
         self.load_missing_bot_avatars();
         self.refresh_selected_chat();
+        self.sync_taskbar_badge();
     }
 
     pub(crate) fn select_chat(&mut self, chat_id: Uuid) {
         self.selected_chat_id = Some(chat_id);
+        self.missed_calls.remove(&chat_id);
         self.active_modal = None;
         self.plus_menu_open = false;
         self.open_settings_dropdown = None;
+        self.call_popover = None;
         self.show_owner_leave_prompt = false;
         self.error_banner = None;
         if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
@@ -1972,6 +2250,7 @@ impl SeikaApp {
         }
         self.refresh_selected_chat();
         self.select_field_end(ActiveField::MessageDraft);
+        self.sync_taskbar_badge();
     }
 
     pub(crate) fn refresh_selected_chat(&mut self) {
@@ -2541,6 +2820,7 @@ impl SeikaApp {
         self.active_modal = None;
         self.open_settings_dropdown = None;
         self.screen_audio_dropdown_open = false;
+        self.modal_screen_dropdown = None;
         self.color_picker_target = None;
         self.dragging_color = None;
         self.editing_inline = None;
@@ -2846,6 +3126,10 @@ impl SeikaApp {
             return;
         };
         self.error_banner = None;
+        self.ringtone = None;
+        self.incoming_call = None;
+        self.missed_calls.remove(&chat_id);
+        self.sync_taskbar_badge();
         if self.live_session.is_some() {
             self.leave_active_call();
         }
@@ -2896,6 +3180,10 @@ impl SeikaApp {
         self.pending_screen_rx = None;
         self.call_snapshot_shared = None;
         self.call_frames_shared = None;
+        self.solo_call_since = None;
+        self.call_popover = None;
+        self.call_fullscreen = false;
+        self.pip_close_req.store(true, Ordering::Relaxed);
         if let Some(session_arc) = self.live_session.take() {
             self.rt.spawn(async move {
                 let mut guard = session_arc.lock().await;
@@ -2955,6 +3243,8 @@ impl SeikaApp {
     pub(crate) fn open_screen_share_modal(&mut self) {
         self.plus_menu_open = false;
         self.screen_audio_dropdown_open = false;
+        self.call_popover = None;
+        self.modal_screen_dropdown = None;
         self.active_modal = Some(ActiveModal::ScreenShare);
         self.refresh_screen_share_sources();
     }
@@ -2998,6 +3288,7 @@ impl SeikaApp {
             source_title: selected_source.as_ref().map(|s| s.title.clone()),
             source_pid: selected_source.as_ref().and_then(|s| s.pid),
             preset: self.screen_preset,
+            target_fps: self.screen_fps,
             capture_audio: self.screen_share_audio,
             audio_target: if self.screen_share_mode == ScreenShareMode::Screen {
                 ScreenAudioTarget::System
@@ -3019,19 +3310,24 @@ impl SeikaApp {
         });
     }
 
+    pub(crate) fn stop_screen_sharing_now(&mut self) {
+        if let Some(session_arc) = self.live_session.clone() {
+            self.call_popover = None;
+            self.rt.spawn(async move {
+                let mut guard = session_arc.lock().await;
+                if let Some(session) = guard.as_mut() {
+                    session.stop_screen_sharing().await;
+                }
+            });
+        }
+    }
+
     pub(crate) fn toggle_screen_share(&mut self) {
         if self.live_session.is_none() {
             return;
         }
         if self.call_snapshot.screen_sharing {
-            if let Some(session_arc) = self.live_session.clone() {
-                self.rt.spawn(async move {
-                    let mut guard = session_arc.lock().await;
-                    if let Some(session) = guard.as_mut() {
-                        session.stop_screen_sharing().await;
-                    }
-                });
-            }
+            self.stop_screen_sharing_now();
         } else {
             self.open_screen_share_modal();
         }
@@ -3052,6 +3348,11 @@ impl SeikaApp {
         self.search_open = false;
         self.dragging_slider = None;
         self.resizing_sidebar = false;
+        self.resizing_call_stage = false;
+        self.call_popover = None;
+        self.ringtone = None;
+        self.incoming_call = None;
+        self.missed_calls.clear();
         self.profile_bot = None;
         self.profile_name_draft.clear();
         self.profile_username_draft.clear();
@@ -3075,6 +3376,7 @@ impl SeikaApp {
         self.users.clear();
         self.config.refresh_token = None;
         let _ = self.config.save();
+        self.sync_taskbar_badge();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3136,6 +3438,34 @@ impl SeikaApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.render_compact_input_styled(id, placeholder, value, masked, field, false, pal, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_borderless_input(
+        &self,
+        id: &'static str,
+        placeholder: &str,
+        value: &str,
+        field: ActiveField,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.render_compact_input_styled(id, placeholder, value, false, field, true, pal, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_compact_input_styled(
+        &self,
+        id: &'static str,
+        placeholder: &str,
+        value: &str,
+        masked: bool,
+        field: ActiveField,
+        borderless: bool,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active = self.active_field == field;
         let is_empty = value.is_empty();
         let shown: SharedString = if masked {
@@ -3161,7 +3491,7 @@ impl SeikaApp {
         let muted_color = pal.muted;
         let accent_color = pal.accent;
 
-        div()
+        let mut box_el = div()
             .id(id)
             .w_full()
             .min_h(px(42.0))
@@ -3169,8 +3499,6 @@ impl SeikaApp {
             .py(px(9.0))
             .rounded(px(10.0))
             .bg(pal.surface_alt)
-            .border_2()
-            .border_color(if active { pal.accent } else { pal.border })
             .cursor_text()
             .overflow_hidden()
             .flex()
@@ -3179,99 +3507,106 @@ impl SeikaApp {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     this.handle_input_mouse_down(field, ev, window, cx);
+                    cx.stop_propagation();
                 }),
-            )
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        let style = window.text_style();
-                        let font_size = px(14.5);
-                        let line_height = px(22.0);
-                        let run = TextRun {
-                            len: shown.len(),
+            );
+
+        if !borderless {
+            box_el = box_el
+                .border_2()
+                .border_color(if active { pal.accent } else { pal.border });
+        }
+
+        box_el.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    let style = window.text_style();
+                    let font_size = px(14.5);
+                    let line_height = px(22.0);
+                    let run = TextRun {
+                        len: shown.len(),
+                        font: style.font(),
+                        color: text_color.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line =
+                        window
+                            .text_system()
+                            .shape_line(shown.clone(), font_size, &[run], None);
+                    let cursor_x = line.x_for_index(cursor_byte);
+                    let visible_w = (bounds.size.width - px(4.0)).max(px(1.0));
+                    let scroll_x = if cursor_x > visible_w {
+                        cursor_x - visible_w
+                    } else {
+                        px(0.0)
+                    };
+                    geometries.borrow_mut().insert(
+                        field,
+                        InputGeometry {
+                            text_origin_x: bounds.origin.x,
+                            scroll_x,
+                            line: line.clone(),
+                            masked,
+                        },
+                    );
+                    let text_y = bounds.origin.y + (bounds.size.height - line_height) * 0.5;
+                    if is_empty && !placeholder_str.is_empty() {
+                        let ph_run = TextRun {
+                            len: placeholder_str.len(),
                             font: style.font(),
-                            color: text_color.into(),
+                            color: muted_color.into(),
                             background_color: None,
                             underline: None,
                             strikethrough: None,
                         };
-                        let line =
-                            window
-                                .text_system()
-                                .shape_line(shown.clone(), font_size, &[run], None);
-                        let cursor_x = line.x_for_index(cursor_byte);
-                        let visible_w = (bounds.size.width - px(4.0)).max(px(1.0));
-                        let scroll_x = if cursor_x > visible_w {
-                            cursor_x - visible_w
-                        } else {
-                            px(0.0)
-                        };
-                        geometries.borrow_mut().insert(
-                            field,
-                            InputGeometry {
-                                text_origin_x: bounds.origin.x,
-                                scroll_x,
-                                line: line.clone(),
-                                masked,
-                            },
+                        let ph_line = window.text_system().shape_line(
+                            placeholder_str.clone(),
+                            font_size,
+                            &[ph_run],
+                            None,
                         );
-                        let text_y = bounds.origin.y + (bounds.size.height - line_height) * 0.5;
-                        if is_empty && !placeholder_str.is_empty() {
-                            let ph_run = TextRun {
-                                len: placeholder_str.len(),
-                                font: style.font(),
-                                color: muted_color.into(),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            let ph_line = window.text_system().shape_line(
-                                placeholder_str.clone(),
-                                font_size,
-                                &[ph_run],
-                                None,
-                            );
-                            let _ = ph_line.paint(
-                                point(bounds.origin.x, text_y),
-                                line_height,
-                                TextAlign::Left,
-                                None,
-                                window,
-                                cx,
-                            );
-                        }
-                        if active && sel_start_byte < sel_end_byte {
-                            let x0 = (bounds.origin.x - scroll_x
-                                + line.x_for_index(sel_start_byte))
+                        let _ = ph_line.paint(
+                            point(bounds.origin.x, text_y),
+                            line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    if active && sel_start_byte < sel_end_byte {
+                        let x0 = (bounds.origin.x - scroll_x + line.x_for_index(sel_start_byte))
                             .max(bounds.origin.x);
-                            let x1 = (bounds.origin.x - scroll_x + line.x_for_index(sel_end_byte))
-                                .min(bounds.origin.x + bounds.size.width);
-                            if x1 > x0 {
-                                let mut sel_bg: Hsla = accent_color.into();
-                                sel_bg.a = 0.35;
-                                let sel_bounds = Bounds::new(
-                                    point(x0, bounds.origin.y + px(1.0)),
-                                    size(x1 - x0, (bounds.size.height - px(2.0)).max(px(16.0))),
-                                );
-                                window.paint_quad(fill(sel_bounds, sel_bg));
-                            }
-                        }
-                        let origin = point(bounds.origin.x - scroll_x, text_y);
-                        let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-                        if active {
-                            let caret_x = bounds.origin.x - scroll_x + cursor_x;
-                            let caret_bounds = Bounds::new(
-                                point(caret_x, bounds.origin.y + px(1.0)),
-                                size(px(2.0), (bounds.size.height - px(2.0)).max(px(16.0))),
+                        let x1 = (bounds.origin.x - scroll_x + line.x_for_index(sel_end_byte))
+                            .min(bounds.origin.x + bounds.size.width);
+                        if x1 > x0 {
+                            let mut sel_bg: Hsla = accent_color.into();
+                            sel_bg.a = 0.35;
+                            let sel_bounds = Bounds::new(
+                                point(x0, bounds.origin.y + px(1.0)),
+                                size(x1 - x0, (bounds.size.height - px(2.0)).max(px(16.0))),
                             );
-                            window.paint_quad(fill(caret_bounds, accent_color));
+                            window.paint_quad(fill(sel_bounds, sel_bg));
                         }
-                    },
-                )
-                .w_full()
-                .h(px(22.0)),
+                    }
+                    let origin = point(bounds.origin.x - scroll_x, text_y);
+                    let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                    if active {
+                        let caret_x = bounds.origin.x - scroll_x + cursor_x;
+                        let caret_bounds = Bounds::new(
+                            point(caret_x, bounds.origin.y + px(1.0)),
+                            size(px(2.0), (bounds.size.height - px(2.0)).max(px(16.0))),
+                        );
+                        window.paint_quad(fill(caret_bounds, accent_color));
+                    }
+                },
             )
+            .w_full()
+            .h(px(22.0)),
+        )
     }
 
     fn render_auth_view(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3673,6 +4008,7 @@ impl EntityInputHandler for SeikaApp {
     ) {
         let cleaned = text.trim_end_matches(['\r', '\n']);
         if !cleaned.is_empty() {
+            self.ensure_composer_focused_for_typing();
             self.insert_text_at_cursor(cleaned);
             cx.notify();
         }
@@ -3688,6 +4024,7 @@ impl EntityInputHandler for SeikaApp {
     ) {
         let cleaned = new_text.trim_end_matches(['\r', '\n']);
         if !cleaned.is_empty() {
+            self.ensure_composer_focused_for_typing();
             self.insert_text_at_cursor(cleaned);
             cx.notify();
         }
@@ -3713,7 +4050,7 @@ impl EntityInputHandler for SeikaApp {
     }
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.active_field != ActiveField::None
+        self.active_field != ActiveField::None || self.can_auto_focus_composer()
     }
 }
 

@@ -25,6 +25,7 @@ cpal = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 livekit = { workspace = true, optional = true }
+nnnoiseless.workspace = true
 serde.workspace = true
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }

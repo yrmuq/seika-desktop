@@ -33,6 +33,8 @@ pub struct AppConfig {
     pub theme: ThemePref,
     #[serde(default = "default_preset")]
     pub screen_preset: String,
+    #[serde(default = "default_screen_fps")]
+    pub screen_fps: u32,
     #[serde(default = "default_true")]
     pub studio_audio: bool,
     #[serde(default = "default_audio_bitrate")]
@@ -41,12 +43,16 @@ pub struct AppConfig {
     pub noise_suppression: bool,
     #[serde(default)]
     pub noise_suppression_level: u8,
+    #[serde(default)]
+    pub click_suppression: bool,
     #[serde(default = "default_mic_volume")]
     pub mic_volume: u8,
     #[serde(default = "default_call_volume")]
     pub call_volume: u16,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    #[serde(default = "default_call_stage_height")]
+    pub call_stage_height: f32,
     #[serde(default)]
     pub accent_color: Option<String>,
     #[serde(default)]
@@ -65,6 +71,10 @@ fn default_server_url() -> String {
 
 fn default_preset() -> String {
     "high".to_string()
+}
+
+fn default_screen_fps() -> u32 {
+    120
 }
 
 fn default_true() -> bool {
@@ -87,6 +97,10 @@ fn default_sidebar_width() -> f32 {
     312.0
 }
 
+fn default_call_stage_height() -> f32 {
+    340.0
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -94,13 +108,16 @@ impl Default for AppConfig {
             language: LanguagePref::Auto,
             theme: ThemePref::System,
             screen_preset: default_preset(),
+            screen_fps: default_screen_fps(),
             studio_audio: true,
             audio_bitrate_kbps: default_audio_bitrate(),
             noise_suppression: false,
             noise_suppression_level: 0,
+            click_suppression: false,
             mic_volume: default_mic_volume(),
             call_volume: default_call_volume(),
             sidebar_width: default_sidebar_width(),
+            call_stage_height: default_call_stage_height(),
             accent_color: None,
             bubble_out_color: None,
             bubble_in_color: None,

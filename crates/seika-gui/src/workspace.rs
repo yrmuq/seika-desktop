@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -12,8 +14,8 @@ use seika_media::ScreenQualityPreset;
 use seika_media::rtc::{ScreenAudioTarget, ScreenShareMode};
 
 use crate::app::{
-    ActiveField, ActiveModal, ColorTarget, ConfirmAction, InlineEditField, RenderedVideoTile,
-    SeikaApp, SettingsDropdown, SettingsTab, SliderKind,
+    ActiveField, ActiveModal, CallPopover, ColorTarget, ConfirmAction, InlineEditField,
+    RenderedVideoTile, SeikaApp, SettingsDropdown, SettingsTab, SliderKind,
 };
 use crate::theme::{Palette, avatar_color_for, hsv_to_rgb_u32};
 
@@ -28,6 +30,23 @@ impl SeikaApp {
             .size_full()
             .flex()
             .bg(pal.bg)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let mut dirty = false;
+                    if this.active_field != ActiveField::None {
+                        this.active_field = ActiveField::None;
+                        dirty = true;
+                    }
+                    if this.call_popover.is_some() {
+                        this.call_popover = None;
+                        dirty = true;
+                    }
+                    if dirty {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_sidebar(pal, cx))
             .child(
                 div()
@@ -573,6 +592,7 @@ impl SeikaApp {
             .to_string();
         let time_str = chat.last_message_at.map(format_hhmm).unwrap_or_default();
         let unread = chat.unread_count;
+        let has_missed_call = self.missed_calls.contains(&chat_id);
         let has_call = chat.active_call_id.is_some();
 
         let title_color = if selected { pal.accent_text } else { pal.text };
@@ -600,6 +620,9 @@ impl SeikaApp {
                     ),
             );
 
+        if has_missed_call {
+            top_row = top_row.child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(pal.danger));
+        }
         if has_call {
             top_row = top_row.child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(pal.success));
         }
@@ -770,7 +793,7 @@ impl SeikaApp {
                                     .justify_center()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.incoming_call = None;
+                                        this.dismiss_incoming_call();
                                         cx.notify();
                                     }))
                                     .child("✕"),
@@ -1036,6 +1059,25 @@ impl SeikaApp {
         // Call stage when in call in this chat
         if in_this_call {
             container = container.child(self.render_call_stage(pal, cx));
+            if !self.call_fullscreen {
+                container = container.child(
+                    div()
+                        .id("call-stage-resize-handle")
+                        .w_full()
+                        .h(px(5.0))
+                        .flex_shrink_0()
+                        .cursor_ns_resize()
+                        .bg(pal.border)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                this.start_call_stage_resize(ev.position.y);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
         }
 
         // Messages feed + composer (hidden only when call stage is expanded fullscreen)
@@ -1048,75 +1090,157 @@ impl SeikaApp {
         container
     }
 
+    fn screen_preset_short_label(&self, preset: ScreenQualityPreset) -> String {
+        match preset {
+            ScreenQualityPreset::Low => "720p".to_string(),
+            ScreenQualityPreset::Medium => "1080p".to_string(),
+            ScreenQualityPreset::High => "1440p".to_string(),
+            ScreenQualityPreset::Original => self.i18n.t(86).to_string(),
+        }
+    }
+
     fn render_call_stage(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut tiles: Vec<&RenderedVideoTile> = self.video_tiles.values().collect();
         tiles.sort_by(|a, b| b.is_screen.cmp(&a.is_screen).then(a.id.cmp(&b.id)));
+        let has_screen_tile = tiles.iter().any(|t| t.is_screen);
+        let pip_active = self.pip_open.load(Ordering::Relaxed);
+
+        let status_label = if self.call_snapshot.connected {
+            self.i18n.t(124).to_string()
+        } else {
+            self.call_snapshot.status_text.clone()
+        };
+
+        let mut top_left = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(
+                if self.call_snapshot.connected {
+                    pal.success
+                } else {
+                    pal.muted
+                },
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xf5f5f5))
+                    .child(status_label),
+            );
+
+        for sender_id in &self.call_snapshot.hidden_screen_senders {
+            let sid = sender_id.clone();
+            let sender_name = self
+                .call_snapshot
+                .participants
+                .iter()
+                .find(|p| p.identity == sid)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| sid.clone());
+            top_left = top_left.child(
+                div()
+                    .id(SharedString::from(format!("btn-resume-screen-{sid}")))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(pal.accent)
+                    .text_color(pal.accent_text)
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.resume_remote_screen(sid.clone());
+                        cx.notify();
+                    }))
+                    .child(format!("{}: {}", self.i18n.t(121), sender_name)),
+            );
+        }
+
+        let mut top_right = div().flex().items_center().gap(px(6.0));
+        if has_screen_tile {
+            top_right = top_right.child(
+                div()
+                    .id("btn-call-pip")
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .rounded(px(7.0))
+                    .bg(if pip_active {
+                        pal.accent
+                    } else {
+                        rgb(0x232429)
+                    })
+                    .hover(|s| {
+                        s.bg(if pip_active {
+                            pal.accent
+                        } else {
+                            rgb(0x30323a)
+                        })
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_pip_window(cx);
+                        cx.notify();
+                    }))
+                    .child(render_pip_icon(if pip_active {
+                        pal.accent_text
+                    } else {
+                        rgb(0xe8e8ed)
+                    })),
+            );
+        }
+        top_right = top_right.child(
+            div()
+                .id("btn-call-fullscreen")
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded(px(7.0))
+                .bg(if self.call_fullscreen {
+                    pal.accent
+                } else {
+                    rgb(0x232429)
+                })
+                .hover(|s| {
+                    s.bg(if self.call_fullscreen {
+                        pal.accent
+                    } else {
+                        rgb(0x30323a)
+                    })
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.call_fullscreen = !this.call_fullscreen;
+                    this.call_popover = None;
+                    cx.notify();
+                }))
+                .child(render_expand_icon(
+                    self.call_fullscreen,
+                    if self.call_fullscreen {
+                        pal.accent_text
+                    } else {
+                        rgb(0xe8e8ed)
+                    },
+                )),
+        );
 
         let stage_top = div()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0xf5f5f5))
-                            .child(self.call_snapshot.status_text.clone()),
-                    )
-                    .when(self.call_snapshot.e2ee_active, |el| {
-                        el.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(pal.success)
-                                .text_color(pal.accent_text)
-                                .text_xs()
-                                .child("E2EE"),
-                        )
-                    })
-                    .when(self.call_snapshot.screen_audio_enabled, |el| {
-                        el.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(pal.accent)
-                                .text_color(pal.accent_text)
-                                .text_xs()
-                                .child(self.i18n.t(85).to_string()),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .id("btn-call-fullscreen")
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x243140))
-                    .text_color(rgb(0xf5f5f5))
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.call_fullscreen = !this.call_fullscreen;
-                        cx.notify();
-                    }))
-                    .child(if self.call_fullscreen {
-                        self.i18n.t(75).to_string()
-                    } else {
-                        self.i18n.t(74).to_string()
-                    }),
-            );
+            .flex_shrink_0()
+            .child(top_left)
+            .child(top_right);
 
         let mut video_area = div()
             .flex_1()
-            .min_h(px(if self.call_fullscreen { 360.0 } else { 220.0 }))
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_wrap()
             .items_center()
@@ -1131,21 +1255,65 @@ impl SeikaApp {
                         .text_color(rgb(0xa8a8b2))
                         .child(self.i18n.t(118).to_string()),
                 );
-            } else if self.call_snapshot.participants.is_empty() {
-                video_area = video_area.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xa8a8b2))
-                        .child(self.call_snapshot.status_text.clone()),
-                );
             } else {
+                // Local participant card (highlights with green border when speaking)
+                let me_name = self
+                    .session
+                    .as_ref()
+                    .map(|s| s.user.display_name.clone())
+                    .unwrap_or_else(|| "You".to_string());
+                let local_speaking = self.call_snapshot.local_speaking;
+                let mut me_card = div()
+                    .w(px(136.0))
+                    .h(px(114.0))
+                    .rounded(px(12.0))
+                    .bg(rgb(0x1b1c20))
+                    .border_2()
+                    .border_color(if local_speaking {
+                        pal.success
+                    } else {
+                        rgb(0x2a2b31)
+                    })
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0));
+                if let Some(av) = &self.my_avatar_image {
+                    me_card = me_card.child(
+                        img(av.clone())
+                            .w(px(46.0))
+                            .h(px(46.0))
+                            .rounded(px(23.0))
+                            .object_fit(ObjectFit::Cover),
+                    );
+                } else {
+                    me_card =
+                        me_card.child(render_avatar_circle(&me_name, 46.0, false, false, pal));
+                }
+                me_card = me_card.child(
+                    div()
+                        .max_w(px(120.0))
+                        .text_xs()
+                        .text_color(rgb(0xe8eef8))
+                        .truncate()
+                        .child(me_name),
+                );
+                video_area = video_area.child(me_card);
+
                 for p in &self.call_snapshot.participants {
                     video_area = video_area.child(
                         div()
-                            .w(px(130.0))
-                            .h(px(110.0))
+                            .w(px(136.0))
+                            .h(px(114.0))
                             .rounded(px(12.0))
-                            .bg(rgb(0x17212b))
+                            .bg(rgb(0x1b1c20))
+                            .border_2()
+                            .border_color(if p.is_speaking {
+                                pal.success
+                            } else {
+                                rgb(0x2a2b31)
+                            })
                             .flex()
                             .flex_col()
                             .items_center()
@@ -1154,6 +1322,7 @@ impl SeikaApp {
                             .child(render_avatar_circle(&p.name, 46.0, false, false, pal))
                             .child(
                                 div()
+                                    .max_w(px(120.0))
                                     .text_xs()
                                     .text_color(rgb(0xe8eef8))
                                     .truncate()
@@ -1164,257 +1333,513 @@ impl SeikaApp {
             }
         } else {
             for tile in tiles {
+                let tile_speaking = if tile.id.starts_with("local:") {
+                    self.call_snapshot.local_speaking
+                } else if let Some(pid) = tile.id.split(':').next() {
+                    self.call_snapshot
+                        .participants
+                        .iter()
+                        .find(|p| p.identity == pid)
+                        .map(|p| p.is_speaking)
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+
                 let mut card = div()
                     .rounded(px(10.0))
                     .bg(rgb(0x000000))
-                    .border_1()
-                    .border_color(if tile.is_screen {
-                        pal.accent
+                    .border_2()
+                    .border_color(if tile_speaking {
+                        pal.success
+                    } else if tile.is_screen {
+                        rgb(0x2e3038)
                     } else {
-                        rgb(0x2e2e34)
+                        rgb(0x25262c)
                     })
                     .overflow_hidden()
                     .flex()
                     .flex_col();
 
                 if tile.is_screen {
-                    if self.call_fullscreen {
-                        card = card.flex_1().w_full().min_h(px(480.0)).h_full();
-                    } else {
-                        card = card.w(px(720.0)).h(px(405.0));
-                    }
+                    card = card.flex_1().w_full().h_full().min_w(px(260.0));
                 } else {
-                    card = card.w(px(260.0)).h(px(160.0));
+                    card = card.w(px(220.0)).h(px(140.0)).flex_shrink_0();
+                }
+
+                let mut footer = div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .bg(rgb(0x18181b))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xe8e8ed))
+                            .truncate()
+                            .child(tile.label.clone()),
+                    );
+
+                if tile.is_screen && !tile.id.starts_with("local:") {
+                    let sender_id = tile
+                        .id
+                        .strip_suffix(":screen")
+                        .unwrap_or(&tile.id)
+                        .to_string();
+                    let btn_id = SharedString::from(format!("btn-stop-remote-screen-{sender_id}"));
+                    footer = footer.child(
+                        div()
+                            .id(btn_id)
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(rgb(0x2a2b31)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stop_or_hide_remote_screen(sender_id.clone());
+                                cx.notify();
+                            }))
+                            .child(render_cross_canvas(pal.danger)),
+                    );
                 }
 
                 video_area = video_area.child(
                     card.child(
                         img(tile.image.clone())
                             .flex_1()
+                            .min_h_0()
                             .w_full()
                             .object_fit(ObjectFit::Contain),
                     )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .bg(rgb(0x18181b))
-                            .text_xs()
-                            .text_color(rgb(0xe8e8ed))
-                            .child(tile.label.clone()),
-                    ),
+                    .child(footer),
                 );
             }
         }
 
-        let mut presets_row = div().flex().items_center().gap(px(4.0)).child(
-            div()
-                .text_xs()
-                .text_color(rgb(0x9fb0c2))
-                .pr(px(2.0))
-                .child(self.i18n.t(22).to_string()),
-        );
-        for (preset, label) in [
-            (ScreenQualityPreset::Low, "720p".to_string()),
-            (ScreenQualityPreset::Medium, "1080p".to_string()),
-            (ScreenQualityPreset::High, "1440p".to_string()),
-            (ScreenQualityPreset::Original, self.i18n.t(86).to_string()),
-        ] {
-            let active = self.screen_preset == preset;
-            presets_row = presets_row.child(
-                div()
-                    .id(SharedString::from(format!("stage-preset-{}", preset.id())))
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(if active { pal.accent } else { rgb(0x202c3a) })
-                    .text_color(rgb(0xffffff))
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_screen_preset(preset);
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-        }
-
+        let mic_on = self.call_snapshot.mic_enabled;
+        let cam_on = self.call_snapshot.cam_enabled;
+        let screen_on = self.call_snapshot.screen_sharing;
         let call_vol = self.audio.call_volume_percent.min(250);
-        let call_volume_row = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x9fb0c2))
-                    .pr(px(2.0))
-                    .child(self.i18n.t(85).to_string()),
-            )
-            .child(
-                div()
-                    .id("stage-call-vol-down")
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x202c3a))
-                    .text_color(rgb(0xffffff))
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let next = this.audio.call_volume_percent.saturating_sub(25);
-                        this.set_call_volume(next);
-                        cx.notify();
-                    }))
-                    .child("-"),
-            )
-            .child(
-                div()
-                    .id("stage-call-vol-reset")
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(if call_vol == 100 {
-                        rgb(0x202c3a)
-                    } else {
-                        pal.accent
-                    })
-                    .text_color(rgb(0xffffff))
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_call_volume(100);
-                        cx.notify();
-                    }))
-                    .child(format!("{call_vol}%")),
-            )
-            .child(
-                div()
-                    .id("stage-call-vol-up")
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x202c3a))
-                    .text_color(rgb(0xffffff))
-                    .text_xs()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let next = (this.audio.call_volume_percent + 25).min(250);
-                        this.set_call_volume(next);
-                        cx.notify();
-                    }))
-                    .child("+"),
-            );
+        let vol_ratio = f32::from(call_vol) / 250.0;
 
-        let controls = div()
+        let mut controls = div()
             .flex()
             .items_center()
             .justify_center()
-            .flex_wrap()
-            .gap(px(8.0))
+            .gap(px(10.0))
+            .flex_shrink_0()
+            // 1. Microphone icon button (normal when on, red + top-left-to-bottom-right slash when off)
             .child(
                 div()
                     .id("stage-btn-mic")
-                    .px(px(14.0))
-                    .h(px(36.0))
-                    .rounded(px(18.0))
-                    .bg(if self.call_snapshot.mic_enabled {
-                        rgb(0x243447)
-                    } else {
-                        pal.danger
-                    })
-                    .text_color(rgb(0xffffff))
-                    .text_sm()
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .rounded(px(20.0))
+                    .bg(rgb(0x232429))
+                    .hover(|s| s.bg(rgb(0x2e3038)))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.call_popover = None;
                         this.toggle_mic();
                         cx.notify();
                     }))
-                    .child(if self.call_snapshot.mic_enabled {
-                        format!("{} On", self.i18n.t(25))
-                    } else {
-                        format!("{} Off", self.i18n.t(25))
-                    }),
+                    .child(render_mic_icon(
+                        !mic_on,
+                        if mic_on { rgb(0xf0f1f5) } else { pal.danger },
+                    )),
             )
+            // 2. Webcam icon button (normal off, accent on)
             .child(
                 div()
                     .id("stage-btn-cam")
-                    .px(px(14.0))
-                    .h(px(36.0))
-                    .rounded(px(18.0))
-                    .bg(if self.call_snapshot.cam_enabled {
-                        pal.accent
-                    } else {
-                        rgb(0x243447)
-                    })
-                    .text_color(rgb(0xffffff))
-                    .text_sm()
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .rounded(px(20.0))
+                    .bg(if cam_on { pal.accent } else { rgb(0x232429) })
+                    .hover(|s| s.bg(if cam_on { pal.accent } else { rgb(0x2e3038) }))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.call_popover = None;
                         this.toggle_cam();
                         cx.notify();
                     }))
-                    .child(self.i18n.t(24).to_string()),
+                    .child(render_webcam_icon(if cam_on {
+                        pal.accent_text
+                    } else {
+                        rgb(0xf0f1f5)
+                    })),
             )
+            // 3. Screen share monitor icon button (normal off, accent on)
             .child(
                 div()
                     .id("stage-btn-screen")
-                    .px(px(14.0))
-                    .h(px(36.0))
-                    .rounded(px(18.0))
-                    .bg(if self.call_snapshot.screen_sharing {
-                        pal.success
-                    } else {
-                        rgb(0x243447)
-                    })
-                    .text_color(rgb(0xffffff))
-                    .text_sm()
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .rounded(px(20.0))
+                    .bg(if screen_on { pal.accent } else { rgb(0x232429) })
+                    .hover(|s| s.bg(if screen_on { pal.accent } else { rgb(0x2e3038) }))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.call_popover = None;
                         this.toggle_screen_share();
                         cx.notify();
                     }))
-                    .child(if self.call_snapshot.screen_sharing {
-                        self.i18n.t(23).to_string()
+                    .child(render_screen_icon(if screen_on {
+                        pal.accent_text
                     } else {
-                        self.i18n.t(22).to_string()
-                    }),
-            )
-            .child(presets_row)
-            .child(call_volume_row)
+                        rgb(0xf0f1f5)
+                    })),
+            );
+
+        // 4. Resolution & FPS dropdown badges — visible ONLY to the streamer while streaming
+        if screen_on {
+            let res_open = self.call_popover == Some(CallPopover::Resolution);
+            let res_label = self.screen_preset_short_label(self.screen_preset);
+            let mut res_anchor = div()
+                .relative()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .id("stage-badge-res")
+                        .h(px(34.0))
+                        .px(px(11.0))
+                        .rounded(px(17.0))
+                        .bg(if res_open { pal.accent } else { rgb(0x232429) })
+                        .hover(|s| s.bg(if res_open { pal.accent } else { rgb(0x2e3038) }))
+                        .text_xs()
+                        .text_color(if res_open {
+                            pal.accent_text
+                        } else {
+                            rgb(0xf0f1f5)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.call_popover =
+                                if this.call_popover == Some(CallPopover::Resolution) {
+                                    None
+                                } else {
+                                    Some(CallPopover::Resolution)
+                                };
+                            cx.notify();
+                        }))
+                        .child(res_label),
+                );
+            if res_open {
+                let mut menu = div()
+                    .occlude()
+                    .absolute()
+                    .bottom(px(42.0))
+                    .left_0()
+                    .min_w(px(96.0))
+                    .p(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x1c1d22))
+                    .border_1()
+                    .border_color(rgb(0x343640))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+                for preset in [
+                    ScreenQualityPreset::Low,
+                    ScreenQualityPreset::Medium,
+                    ScreenQualityPreset::High,
+                    ScreenQualityPreset::Original,
+                ] {
+                    let active = self.screen_preset == preset;
+                    let label = self.screen_preset_short_label(preset);
+                    menu = menu.child(
+                        div()
+                            .id(SharedString::from(format!("stage-res-opt-{}", preset.id())))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(if active { pal.accent } else { rgb(0x1c1d22) })
+                            .hover(|s| s.bg(if active { pal.accent } else { rgb(0x2a2c34) }))
+                            .text_xs()
+                            .text_color(if active {
+                                pal.accent_text
+                            } else {
+                                rgb(0xf0f1f5)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_screen_preset(preset);
+                                this.call_popover = None;
+                                cx.notify();
+                            }))
+                            .child(label),
+                    );
+                }
+                res_anchor = res_anchor.child(menu);
+            }
+
+            let fps_open = self.call_popover == Some(CallPopover::Fps);
+            let fps_label = format!("{}", self.screen_fps);
+            let mut fps_anchor = div()
+                .relative()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .id("stage-badge-fps")
+                        .h(px(34.0))
+                        .min_w(px(42.0))
+                        .px(px(10.0))
+                        .rounded(px(17.0))
+                        .bg(if fps_open { pal.accent } else { rgb(0x232429) })
+                        .hover(|s| s.bg(if fps_open { pal.accent } else { rgb(0x2e3038) }))
+                        .text_xs()
+                        .text_color(if fps_open {
+                            pal.accent_text
+                        } else {
+                            rgb(0xf0f1f5)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.call_popover = if this.call_popover == Some(CallPopover::Fps) {
+                                None
+                            } else {
+                                Some(CallPopover::Fps)
+                            };
+                            cx.notify();
+                        }))
+                        .child(fps_label),
+                );
+            if fps_open {
+                let mut menu = div()
+                    .occlude()
+                    .absolute()
+                    .bottom(px(42.0))
+                    .left_0()
+                    .min_w(px(64.0))
+                    .p(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(0x1c1d22))
+                    .border_1()
+                    .border_color(rgb(0x343640))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+                for fps in [30u32, 60, 120, 144] {
+                    let active = self.screen_fps == fps;
+                    menu = menu.child(
+                        div()
+                            .id(SharedString::from(format!("stage-fps-opt-{fps}")))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(if active { pal.accent } else { rgb(0x1c1d22) })
+                            .hover(|s| s.bg(if active { pal.accent } else { rgb(0x2a2c34) }))
+                            .text_xs()
+                            .text_color(if active {
+                                pal.accent_text
+                            } else {
+                                rgb(0xf0f1f5)
+                            })
+                            .flex()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_screen_fps(fps);
+                                this.call_popover = None;
+                                cx.notify();
+                            }))
+                            .child(format!("{fps}")),
+                    );
+                }
+                fps_anchor = fps_anchor.child(menu);
+            }
+
+            controls = controls.child(res_anchor).child(fps_anchor);
+        }
+
+        // 5. Speaker icon + floating vertical volume slider popover (0%..250%)
+        let vol_open = self.call_popover == Some(CallPopover::Volume);
+        let mut speaker_anchor = div()
+            .relative()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .child(
                 div()
-                    .id("stage-btn-hangup")
-                    .px(px(16.0))
-                    .h(px(36.0))
-                    .rounded(px(18.0))
-                    .bg(pal.danger)
-                    .text_color(rgb(0xffffff))
-                    .text_sm()
+                    .id("stage-btn-speaker")
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .rounded(px(20.0))
+                    .bg(if vol_open { pal.accent } else { rgb(0x232429) })
+                    .hover(|s| s.bg(if vol_open { pal.accent } else { rgb(0x2e3038) }))
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.leave_active_call();
+                        this.call_popover = if this.call_popover == Some(CallPopover::Volume) {
+                            None
+                        } else {
+                            Some(CallPopover::Volume)
+                        };
                         cx.notify();
                     }))
-                    .child(self.i18n.t(21).to_string()),
+                    .child(render_speaker_icon(
+                        call_vol == 0,
+                        if vol_open {
+                            pal.accent_text
+                        } else {
+                            rgb(0xf0f1f5)
+                        },
+                    )),
             );
+
+        if vol_open {
+            let slider_bounds = self.slider_bounds.clone();
+            let fill_color = pal.accent;
+            let track_color = rgb(0x3a3c46);
+            let thumb_border = rgb(0x1c1d22);
+
+            speaker_anchor = speaker_anchor.child(
+                div()
+                    .occlude()
+                    .absolute()
+                    .bottom(px(48.0))
+                    .left(px(-6.0))
+                    .w(px(52.0))
+                    .py(px(10.0))
+                    .px(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(0x1c1d22))
+                    .border_1()
+                    .border_color(rgb(0x343640))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xe8e8ed))
+                            .child(format!("{call_vol}%")),
+                    )
+                    .child(
+                        div()
+                            .id("stage-vertical-volume-slider")
+                            .w(px(32.0))
+                            .h(px(124.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                    this.handle_slider_mouse_down(SliderKind::CallVolume, ev, cx);
+                                }),
+                            )
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, window, _| {
+                                        let thumb_r = 7.5f32;
+                                        let left: f32 = bounds.origin.x.into();
+                                        let top: f32 = bounds.origin.y.into();
+                                        let full_w: f32 = bounds.size.width.into();
+                                        let full_h: f32 = bounds.size.height.into();
+                                        let center_x = left + full_w * 0.5;
+                                        let track_top = top + thumb_r;
+                                        let track_h = (full_h - thumb_r * 2.0).max(1.0);
+
+                                        slider_bounds.borrow_mut().insert(
+                                            SliderKind::CallVolume,
+                                            Bounds::new(
+                                                point(bounds.origin.x, px(track_top)),
+                                                size(bounds.size.width, px(track_h)),
+                                            ),
+                                        );
+
+                                        // Full vertical rail
+                                        window.paint_quad(
+                                            fill(
+                                                Bounds::new(
+                                                    point(px(center_x - 2.0), px(track_top)),
+                                                    size(px(4.0), px(track_h)),
+                                                ),
+                                                track_color,
+                                            )
+                                            .corner_radii(px(2.0)),
+                                        );
+
+                                        // Active bottom-up fill
+                                        let fill_h = (track_h * vol_ratio.clamp(0.0, 1.0)).max(0.0);
+                                        let thumb_cy = track_top + track_h - fill_h;
+                                        if fill_h > 0.5 {
+                                            window.paint_quad(
+                                                fill(
+                                                    Bounds::new(
+                                                        point(px(center_x - 2.0), px(thumb_cy)),
+                                                        size(px(4.0), px(fill_h)),
+                                                    ),
+                                                    fill_color,
+                                                )
+                                                .corner_radii(px(2.0)),
+                                            );
+                                        }
+
+                                        // Round draggable thumb
+                                        window.paint_quad(quad(
+                                            Bounds::new(
+                                                point(
+                                                    px(center_x - thumb_r),
+                                                    px(thumb_cy - thumb_r),
+                                                ),
+                                                size(px(thumb_r * 2.0), px(thumb_r * 2.0)),
+                                            ),
+                                            px(thumb_r),
+                                            fill_color,
+                                            Edges::all(px(2.0)),
+                                            thumb_border,
+                                            BorderStyle::Solid,
+                                        ));
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                    ),
+            );
+        }
+
+        controls = controls.child(speaker_anchor);
 
         let mut wrapper = div()
             .bg(rgb(0x111113))
-            .border_b_1()
-            .border_color(pal.border)
             .p(px(12.0))
             .flex()
             .flex_col()
@@ -1424,7 +1849,9 @@ impl SeikaApp {
             .child(controls);
 
         if self.call_fullscreen {
-            wrapper = wrapper.flex_1();
+            wrapper = wrapper.flex_1().min_h_0();
+        } else {
+            wrapper = wrapper.h(px(self.call_stage_height)).flex_shrink_0();
         }
         wrapper
     }
@@ -1650,11 +2077,10 @@ impl SeikaApp {
                     }))
                     .child("+"),
             )
-            .child(div().flex_1().min_w_0().child(self.render_compact_input(
+            .child(div().flex_1().min_w_0().child(self.render_borderless_input(
                 "input-message-draft",
                 self.i18n.t(31),
                 &self.message_draft,
-                false,
                 ActiveField::MessageDraft,
                 pal,
                 cx,
@@ -3247,36 +3673,175 @@ impl SeikaApp {
                     .child(self.i18n.t(108).to_string()),
             );
 
-        let mut quality_pills = div().flex().items_center().gap(px(6.0));
-        for (preset, label) in [
-            (ScreenQualityPreset::Low, "720p".to_string()),
-            (ScreenQualityPreset::Medium, "1080p".to_string()),
-            (ScreenQualityPreset::High, "1440p".to_string()),
-            (ScreenQualityPreset::Original, self.i18n.t(86).to_string()),
-        ] {
-            let active = self.screen_preset == preset;
-            quality_pills = quality_pills.child(
+        let res_dd_open = self.modal_screen_dropdown == Some(CallPopover::Resolution);
+        let fps_dd_open = self.modal_screen_dropdown == Some(CallPopover::Fps);
+
+        let mut res_col = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
                 div()
-                    .id(SharedString::from(format!("modal-preset-{}", preset.id())))
-                    .flex_1()
-                    .h(px(34.0))
-                    .rounded(px(8.0))
-                    .bg(if active { pal.accent } else { pal.surface_alt })
-                    .border_1()
-                    .border_color(if active { pal.accent } else { pal.border })
                     .text_xs()
-                    .text_color(if active { pal.accent_text } else { pal.text })
+                    .text_color(pal.muted)
+                    .child(self.i18n.t(109).to_string()),
+            )
+            .child(
+                div()
+                    .id("modal-badge-res")
+                    .h(px(36.0))
+                    .px(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface_alt)
+                    .border_1()
+                    .border_color(if res_dd_open { pal.accent } else { pal.border })
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .justify_between()
+                    .text_sm()
+                    .text_color(pal.text)
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_screen_preset(preset);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.modal_screen_dropdown =
+                            if this.modal_screen_dropdown == Some(CallPopover::Resolution) {
+                                None
+                            } else {
+                                Some(CallPopover::Resolution)
+                            };
+                        this.screen_audio_dropdown_open = false;
                         cx.notify();
                     }))
-                    .child(label),
+                    .child(self.screen_preset_short_label(self.screen_preset))
+                    .child(div().text_xs().text_color(pal.muted).child(if res_dd_open {
+                        "▴"
+                    } else {
+                        "▾"
+                    })),
             );
+        if res_dd_open {
+            let mut list = div()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(pal.border)
+                .bg(pal.surface)
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for preset in [
+                ScreenQualityPreset::Low,
+                ScreenQualityPreset::Medium,
+                ScreenQualityPreset::High,
+                ScreenQualityPreset::Original,
+            ] {
+                let active = self.screen_preset == preset;
+                let label = self.screen_preset_short_label(preset);
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("modal-preset-{}", preset.id())))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if active { pal.accent } else { pal.surface })
+                        .hover(|s| s.bg(if active { pal.accent } else { pal.item_hover }))
+                        .text_sm()
+                        .text_color(if active { pal.accent_text } else { pal.text })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_screen_preset(preset);
+                            this.modal_screen_dropdown = None;
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+            res_col = res_col.child(list);
         }
+
+        let mut fps_col = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(pal.muted)
+                    .child(self.i18n.t(120).to_string()),
+            )
+            .child(
+                div()
+                    .id("modal-badge-fps")
+                    .h(px(36.0))
+                    .px(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface_alt)
+                    .border_1()
+                    .border_color(if fps_dd_open { pal.accent } else { pal.border })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_sm()
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.modal_screen_dropdown =
+                            if this.modal_screen_dropdown == Some(CallPopover::Fps) {
+                                None
+                            } else {
+                                Some(CallPopover::Fps)
+                            };
+                        this.screen_audio_dropdown_open = false;
+                        cx.notify();
+                    }))
+                    .child(format!("{}", self.screen_fps))
+                    .child(div().text_xs().text_color(pal.muted).child(if fps_dd_open {
+                        "▴"
+                    } else {
+                        "▾"
+                    })),
+            );
+        if fps_dd_open {
+            let mut list = div()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(pal.border)
+                .bg(pal.surface)
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for fps in [30u32, 60, 120, 144] {
+                let active = self.screen_fps == fps;
+                list = list.child(
+                    div()
+                        .id(SharedString::from(format!("modal-fps-{fps}")))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if active { pal.accent } else { pal.surface })
+                        .hover(|s| s.bg(if active { pal.accent } else { pal.item_hover }))
+                        .text_sm()
+                        .text_color(if active { pal.accent_text } else { pal.text })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_screen_fps(fps);
+                            this.modal_screen_dropdown = None;
+                            cx.notify();
+                        }))
+                        .child(format!("{fps}")),
+                );
+            }
+            fps_col = fps_col.child(list);
+        }
+
+        let quality_fps_row = div()
+            .flex()
+            .items_start()
+            .gap(px(10.0))
+            .child(res_col)
+            .child(fps_col);
 
         let audio_toggle =
             div()
@@ -3382,21 +3947,7 @@ impl SeikaApp {
             );
         }
 
-        content = content
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(self.i18n.t(109).to_string()),
-                    )
-                    .child(quality_pills),
-            )
-            .child(audio_row);
+        content = content.child(quality_fps_row).child(audio_row);
 
         // Per-window audio app selector when sharing a Window with Audio enabled
         if self.screen_share_audio && !is_screen {
@@ -3654,6 +4205,39 @@ impl SeikaApp {
         let ns_ratio = f32::from(ns_level) / 4.0;
         let ns_value_text = format!("{}%", u32::from(ns_level) * 25);
 
+        let click_on = self.config.click_suppression;
+        let click_toggle = div().flex().justify_end().child(
+            div()
+                .id("set-click-suppression-toggle")
+                .w(px(44.0))
+                .h(px(24.0))
+                .rounded(px(12.0))
+                .bg(if click_on {
+                    pal.accent
+                } else {
+                    pal.surface_alt
+                })
+                .border_1()
+                .border_color(if click_on { pal.accent } else { pal.border })
+                .p(px(2.0))
+                .flex()
+                .items_center()
+                .justify_start()
+                .when(click_on, |el| el.justify_end())
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_click_suppression(!this.config.click_suppression);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .rounded(px(9.0))
+                        .bg(if click_on { pal.accent_text } else { pal.muted }),
+                ),
+        );
+
         let mic_vol = self.config.mic_volume.min(200);
         let mic_ratio = f32::from(mic_vol) / 200.0;
         let mic_value_text = format!("{mic_vol}%");
@@ -3680,6 +4264,12 @@ impl SeikaApp {
                     pal,
                     cx,
                 ),
+                pal,
+            ))
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(119).to_string(),
+                click_toggle,
                 pal,
             ))
             .child(div().h(px(1.0)).bg(pal.border))
@@ -4599,6 +5189,342 @@ fn render_arrow_up_icon(color: gpui::Rgba) -> impl IntoElement {
     )
     .w(px(18.0))
     .h(px(18.0))
+}
+
+fn render_mic_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let cx = x + w * 0.5;
+
+            // Capsule body
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(cx - 3.2), px(y + 2.0)), size(px(6.4), px(9.5))),
+                    color,
+                )
+                .corner_radii(px(3.2)),
+            );
+
+            // U-cradle arc around bottom of capsule
+            let mut cradle = PathBuilder::stroke(px(1.7));
+            let r = 5.4f32;
+            let cy = y + 9.2;
+            let steps = 12usize;
+            for i in 0..=steps {
+                let rad = (std::f32::consts::PI * (i as f32)) / (steps as f32);
+                let pt = point(px(cx - r * rad.cos()), px(cy + r * rad.sin()));
+                if i == 0 {
+                    cradle.move_to(pt);
+                } else {
+                    cradle.line_to(pt);
+                }
+            }
+            if let Ok(path) = cradle.build() {
+                window.paint_path(path, color);
+            }
+
+            // Stand stem + base
+            let mut stand = PathBuilder::stroke(px(1.7));
+            stand.move_to(point(px(cx), px(cy + r)));
+            stand.line_to(point(px(cx), px(y + h - 2.2)));
+            if let Ok(path) = stand.build() {
+                window.paint_path(path, color);
+            }
+            let mut base = PathBuilder::stroke(px(1.7));
+            base.move_to(point(px(cx - 3.8), px(y + h - 2.2)));
+            base.line_to(point(px(cx + 3.8), px(y + h - 2.2)));
+            if let Ok(path) = base.build() {
+                window.paint_path(path, color);
+            }
+
+            // Diagonal slash (top-left -> bottom-right) when muted
+            if muted {
+                let mut slash = PathBuilder::stroke(px(2.1));
+                slash.move_to(point(px(x + 2.0), px(y + 2.0)));
+                slash.line_to(point(px(x + w - 2.0), px(y + h - 2.0)));
+                if let Ok(path) = slash.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .w(px(20.0))
+    .h(px(20.0))
+}
+
+fn render_webcam_icon(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let h: f32 = bounds.size.height.into();
+            let cy = y + h * 0.5;
+
+            // Camera body rectangle
+            window.paint_quad(
+                fill(
+                    Bounds::new(point(px(x + 1.5), px(cy - 5.2)), size(px(11.5), px(10.4))),
+                    color,
+                )
+                .corner_radii(px(2.4)),
+            );
+
+            // Trapezoid lens cone on the right
+            let mut lens = PathBuilder::fill();
+            lens.move_to(point(px(x + 13.4), px(cy - 2.2)));
+            lens.line_to(point(px(x + 18.5), px(cy - 4.8)));
+            lens.line_to(point(px(x + 18.5), px(cy + 4.8)));
+            lens.line_to(point(px(x + 13.4), px(cy + 2.2)));
+            lens.close();
+            if let Ok(path) = lens.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(20.0))
+    .h(px(20.0))
+}
+
+fn render_screen_icon(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let cx = x + w * 0.5;
+
+            // Monitor frame
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(px(x + 1.5), px(y + 2.5)),
+                    size(px(w - 3.0), px(h - 8.5)),
+                ),
+                px(2.4),
+                Hsla::transparent_black(),
+                Edges::all(px(1.8)),
+                color,
+                BorderStyle::Solid,
+            ));
+
+            // Stand stem
+            let mut stem = PathBuilder::stroke(px(1.8));
+            stem.move_to(point(px(cx), px(y + h - 6.0)));
+            stem.line_to(point(px(cx), px(y + h - 2.5)));
+            if let Ok(path) = stem.build() {
+                window.paint_path(path, color);
+            }
+
+            // Stand base
+            let mut base = PathBuilder::stroke(px(1.8));
+            base.move_to(point(px(cx - 4.5), px(y + h - 2.5)));
+            base.line_to(point(px(cx + 4.5), px(y + h - 2.5)));
+            if let Ok(path) = base.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .w(px(20.0))
+    .h(px(20.0))
+}
+
+fn render_speaker_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let h: f32 = bounds.size.height.into();
+            let cy = y + h * 0.5;
+
+            // Speaker body + flared cone
+            let mut body = PathBuilder::fill();
+            body.move_to(point(px(x + 2.0), px(cy - 3.0)));
+            body.line_to(point(px(x + 6.0), px(cy - 3.0)));
+            body.line_to(point(px(x + 10.6), px(cy - 6.6)));
+            body.line_to(point(px(x + 10.6), px(cy + 6.6)));
+            body.line_to(point(px(x + 6.0), px(cy + 3.0)));
+            body.line_to(point(px(x + 2.0), px(cy + 3.0)));
+            body.close();
+            if let Ok(path) = body.build() {
+                window.paint_path(path, color);
+            }
+
+            if muted {
+                let mut x1 = PathBuilder::stroke(px(1.7));
+                x1.move_to(point(px(x + 13.0), px(cy - 3.0)));
+                x1.line_to(point(px(x + 18.0), px(cy + 3.0)));
+                if let Ok(path) = x1.build() {
+                    window.paint_path(path, color);
+                }
+                let mut x2 = PathBuilder::stroke(px(1.7));
+                x2.move_to(point(px(x + 18.0), px(cy - 3.0)));
+                x2.line_to(point(px(x + 13.0), px(cy + 3.0)));
+                if let Ok(path) = x2.build() {
+                    window.paint_path(path, color);
+                }
+            } else {
+                // Two crisp acoustic wave arcs
+                for r in [3.2f32, 6.0f32] {
+                    let mut wave = PathBuilder::stroke(px(1.6));
+                    let steps = 8usize;
+                    for i in 0..=steps {
+                        let deg = -48.0 + 96.0 * (i as f32) / (steps as f32);
+                        let rad = deg.to_radians();
+                        let pt = point(px(x + 11.2 + r * rad.cos()), px(cy + r * rad.sin()));
+                        if i == 0 {
+                            wave.move_to(pt);
+                        } else {
+                            wave.line_to(pt);
+                        }
+                    }
+                    if let Ok(path) = wave.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            }
+        },
+    )
+    .w(px(20.0))
+    .h(px(20.0))
+}
+
+fn render_pip_icon(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+
+            // Outer frame
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(px(x + 1.0), px(y + 2.0)),
+                    size(px(w - 2.0), px(h - 4.0)),
+                ),
+                px(2.2),
+                Hsla::transparent_black(),
+                Edges::all(px(1.6)),
+                color,
+                BorderStyle::Solid,
+            ));
+
+            // Inset PiP sub-window in bottom-right
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(px(x + w - 8.5), px(y + h - 7.5)),
+                        size(px(5.8), px(4.2)),
+                    ),
+                    color,
+                )
+                .corner_radii(px(1.0)),
+            );
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
+}
+
+fn render_expand_icon(expanded: bool, color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+
+            if !expanded {
+                // Outward corners (expand)
+                let corners = [
+                    (x + 2.0, y + 6.0, x + 2.0, y + 2.0, x + 6.0, y + 2.0),
+                    (
+                        x + w - 6.0,
+                        y + 2.0,
+                        x + w - 2.0,
+                        y + 2.0,
+                        x + w - 2.0,
+                        y + 6.0,
+                    ),
+                    (
+                        x + 2.0,
+                        y + h - 6.0,
+                        x + 2.0,
+                        y + h - 2.0,
+                        x + 6.0,
+                        y + h - 2.0,
+                    ),
+                    (
+                        x + w - 6.0,
+                        y + h - 2.0,
+                        x + w - 2.0,
+                        y + h - 2.0,
+                        x + w - 2.0,
+                        y + h - 6.0,
+                    ),
+                ];
+                for (x0, y0, x1, y1, x2, y2) in corners {
+                    let mut p = PathBuilder::stroke(px(1.7));
+                    p.move_to(point(px(x0), px(y0)));
+                    p.line_to(point(px(x1), px(y1)));
+                    p.line_to(point(px(x2), px(y2)));
+                    if let Ok(path) = p.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            } else {
+                // Inward corners (collapse)
+                let corners = [
+                    (x + 6.0, y + 2.0, x + 6.0, y + 6.0, x + 2.0, y + 6.0),
+                    (
+                        x + w - 6.0,
+                        y + 2.0,
+                        x + w - 6.0,
+                        y + 6.0,
+                        x + w - 2.0,
+                        y + 6.0,
+                    ),
+                    (
+                        x + 2.0,
+                        y + h - 6.0,
+                        x + 6.0,
+                        y + h - 6.0,
+                        x + 6.0,
+                        y + h - 2.0,
+                    ),
+                    (
+                        x + w - 2.0,
+                        y + h - 6.0,
+                        x + w - 6.0,
+                        y + h - 6.0,
+                        x + w - 6.0,
+                        y + h - 2.0,
+                    ),
+                ];
+                for (x0, y0, x1, y1, x2, y2) in corners {
+                    let mut p = PathBuilder::stroke(px(1.7));
+                    p.move_to(point(px(x0), px(y0)));
+                    p.line_to(point(px(x1), px(y1)));
+                    p.line_to(point(px(x2), px(y2)));
+                    if let Ok(path) = p.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            }
+        },
+    )
+    .w(px(16.0))
+    .h(px(16.0))
 }
 
 fn render_refresh_circle_icon(color: gpui::Rgba) -> impl IntoElement {

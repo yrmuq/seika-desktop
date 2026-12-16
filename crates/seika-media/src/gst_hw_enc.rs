@@ -342,6 +342,12 @@ mod linux_gst {
                 HwEncoderCandidate {
                     element,
                     codec,
+                    use_vapostproc: true,
+                    rate_control: "vbr",
+                },
+                HwEncoderCandidate {
+                    element,
+                    codec,
                     use_vapostproc: false,
                     rate_control: "cbr",
                 },
@@ -403,7 +409,7 @@ mod linux_gst {
         bitrate_kbps: u32,
     ) -> String {
         let fps = fps.clamp(15, 144);
-        let gop = (fps * 2).clamp(60, 240);
+        let gop = (fps * 2).clamp(60, 120);
         let kbps = bitrate_kbps.clamp(500, 80_000);
         let rc = cand.rate_control;
 
@@ -434,7 +440,7 @@ mod linux_gst {
 
         let enc_and_tail = match cand.element {
             "vaav1enc" => format!(
-                "vaav1enc name=enc rate-control={rc} bitrate={kbps} target-usage=6 key-int-max={gop} ! {av1_tail}"
+                "vaav1enc name=enc rate-control={rc} bitrate={kbps} target-usage=6 key-int-max={gop} gf-group-size=1 hierarchical-level=1 ! {av1_tail}"
             ),
             "vah264enc" => format!(
                 "vah264enc name=enc rate-control={rc} bitrate={kbps} target-usage=7 b-frames=0 key-int-max={gop} ! {h264_tail}"
@@ -505,15 +511,17 @@ mod linux_gst {
                     continue;
                 }
                 if let Some(mut sess) = Self::open_candidate(cand, w, h, w, h, fps, bitrate_kbps) {
-                    // Push up to 4 frames in case the hardware encoder has 1-2 frame pipeline priming.
-                    let mut produced = false;
-                    for _ in 0..4 {
-                        if !sess.encode_bgrx(&dummy, w * 4, true).is_empty() {
-                            produced = true;
-                            break;
-                        }
-                    }
-                    if produced {
+                    // Verify true zero-latency 1-in -> 1-out operation (no 32-frame lookahead
+                    // pyramid buffering): Frame 1 must yield a keyframe and Frame 2 must return
+                    // a packet immediately.
+                    let pkts1 = sess.encode_bgrx(&dummy, w * 4, true);
+                    let got_kf = pkts1.iter().any(|p| p.is_keyframe);
+                    let pkts2 = if got_kf {
+                        sess.encode_bgrx(&dummy, w * 4, true)
+                    } else {
+                        Vec::new()
+                    };
+                    if got_kf && !pkts2.is_empty() {
                         tracing::info!(
                             encoder = cand.element,
                             codec = cand.codec.name(),
@@ -523,7 +531,7 @@ mod linux_gst {
                             height = h,
                             fps,
                             bitrate_kbps,
-                            "hardware GPU screen encoder verified"
+                            "hardware GPU screen encoder verified (zero-latency 1:1)"
                         );
                         return Some(cand);
                     }
@@ -531,7 +539,9 @@ mod linux_gst {
                         encoder = cand.element,
                         vapostproc = cand.use_vapostproc,
                         rate_control = cand.rate_control,
-                        "hardware GPU encoder failed live self-test; trying next candidate"
+                        got_kf,
+                        frame2_pkts = pkts2.len(),
+                        "hardware GPU encoder failed low-latency self-test; trying next candidate"
                     );
                 }
             }
@@ -683,16 +693,28 @@ mod linux_gst {
             self.bitrate_kbps
         }
 
-        pub fn force_keyframe(&self) {
+        pub fn force_keyframe(&self) -> bool {
             unsafe {
                 let ev = (self.api.gst_video_event_new_upstream_force_key_unit)(
                     GST_CLOCK_TIME_NONE,
                     1,
                     0,
                 );
-                if !ev.is_null() {
-                    let _ = (self.api.gst_element_send_event)(self.pipeline, ev);
+                if ev.is_null() {
+                    return false;
                 }
+                if (self.api.gst_element_send_event)(self.appsink, ev) != 0 {
+                    return true;
+                }
+                let ev2 = (self.api.gst_video_event_new_upstream_force_key_unit)(
+                    GST_CLOCK_TIME_NONE,
+                    1,
+                    0,
+                );
+                if ev2.is_null() {
+                    return false;
+                }
+                (self.api.gst_element_send_event)(self.pipeline, ev2) != 0
             }
         }
 
