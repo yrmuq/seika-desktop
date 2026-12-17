@@ -103,6 +103,22 @@ impl Default for Metrics {
         Self([0; Metric::ALL.len()])
     }
 }
+impl Metric {
+    pub fn stepped(self, current: u16, up: bool) -> u16 {
+        let (_, _, low, high, _) = self.spec();
+        let delta = match self {
+            Self::SettingsWidth | Self::SettingsHeight => 10,
+            Self::CardWidth | Self::CardHeight => 5,
+            _ => 1,
+        };
+        if up {
+            current.saturating_add(delta)
+        } else {
+            current.saturating_sub(delta)
+        }
+        .clamp(low, high)
+    }
+}
 impl Metrics {
     pub fn path() -> std::path::PathBuf {
         AppConfig::config_path().with_file_name("dev.json")
@@ -155,6 +171,24 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dev_steps_use_the_current_value_and_stop_at_limits() {
+        for (metric, step) in [
+            (Metric::SettingsWidth, 10),
+            (Metric::SettingsHeight, 10),
+            (Metric::CardWidth, 5),
+            (Metric::CardHeight, 5),
+            (Metric::Message, 1),
+            (Metric::CallAvatar, 1),
+        ] {
+            let (_, default, low, high, _) = metric.spec();
+            assert_eq!(metric.stepped(default + 1, true), default + 1 + step);
+            assert_eq!(metric.stepped(default + 1, false), default + 1 - step);
+            assert_eq!(metric.stepped(low, false), low);
+            assert_eq!(metric.stepped(high, true), high);
+        }
+    }
+
     #[test]
     fn bad_overrides_are_preserved_for_explicit_reset() {
         let dir = tempfile::tempdir().unwrap();

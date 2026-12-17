@@ -286,7 +286,7 @@ impl SeikaApp {
                 dirty = true;
             }
         }
-        let settings = self.active_modal == Some(ActiveModal::Settings);
+        let settings = self.prefs.open;
         if (settings || self.active_call.is_some() || self.phone.pending.is_some())
             && self.hardware.scan.is_none()
             && self

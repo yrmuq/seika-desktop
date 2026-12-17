@@ -10,12 +10,52 @@ pub(crate) struct Activity {
     pub typing: HashMap<(Uuid, Uuid), (&'static str, Instant)>,
     draft: Option<(Uuid, usize, &'static str, Instant)>,
     animation: usize,
+    last_second: i64,
     pub hover: Option<Uuid>,
     pub avatars: HashMap<Uuid, Arc<RenderImage>>,
     fetching: HashMap<Uuid, oneshot::Receiver<Option<Arc<RenderImage>>>>,
     attempted: HashSet<Uuid>,
 }
 impl SeikaApp {
+    pub(super) fn apply_call_message(&mut self, msg: ChatMessage) {
+        let Some(history) = msg.call_history.as_ref() else {
+            return;
+        };
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.id == msg.chat_id) {
+            if chat.last_message_at.is_none_or(|t| t <= msg.created_at)
+                && chat
+                    .last_call_history
+                    .as_ref()
+                    .is_none_or(|old| history.supersedes(old))
+            {
+                chat.last_message_at = Some(msg.created_at);
+                chat.last_message_preview = None;
+                chat.last_call_history = Some(history.clone());
+                chat.last_message_from_bot = false;
+            }
+        } else {
+            self.refresh_workspace();
+        }
+        if self.selected_chat_id != Some(msg.chat_id) {
+            return;
+        }
+        if let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg.id) {
+            if existing
+                .call_history
+                .as_ref()
+                .is_none_or(|old| history.supersedes(old))
+            {
+                *existing = msg;
+            }
+        } else {
+            let i = self.messages.partition_point(|m| m.id < msg.id);
+            self.messages.insert(i, msg);
+            if i + 1 == self.messages.len() {
+                self.messages_scroll_handle.scroll_to_bottom();
+            }
+        }
+    }
+
     pub(super) fn activity_event(&mut self, ev: WsEvent) {
         let data = ev.payload;
         let (Ok(chat), Ok(user)) = (
@@ -96,6 +136,14 @@ impl SeikaApp {
 
     pub(super) fn tick_activity(&mut self) -> bool {
         let mut changed = false;
+        let second = Utc::now().timestamp();
+        if self.activity.last_second != second {
+            self.activity.last_second = second;
+            changed = self
+                .messages
+                .iter()
+                .any(|m| m.call_history.as_ref().is_some_and(|h| h.active));
+        }
         if let Some(rx) = self.activity.last_read.as_mut()
             && let result = rx.try_recv()
             && !matches!(result, Err(TryRecvError::Empty))

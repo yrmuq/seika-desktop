@@ -73,6 +73,8 @@ pub struct CallParticipantInfo {
     pub has_video: bool,
     pub has_screen: bool,
     pub is_speaking: bool,
+    pub mic_muted: bool,
+    pub output_muted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -361,6 +363,7 @@ mod live {
     pub struct LiveCallSession {
         room: Arc<Room>,
         room_events_task: JoinHandle<()>,
+        indicators: tokio::sync::watch::Sender<[bool; 2]>,
         mixer: SharedAudioMixer,
         output_stop: Arc<AtomicBool>,
         audio_stop: Arc<AtomicBool>,
@@ -460,10 +463,37 @@ mod live {
             let ev_audio_tasks = remote_audio_tasks.clone();
             let ev_audio_stop = audio_stop.clone();
 
+            // Announce only the two mute flags. Never expose the user's volume level.
+            let (indicators, mut updates) =
+                tokio::sync::watch::channel([false, audio_settings.call_volume_percent == 0]);
+            let relay = indicators.clone();
+            let status_room = Arc::downgrade(&room);
+            tokio::spawn(async move {
+                loop {
+                    let [mic, output] = *updates.borrow_and_update();
+                    let Some(room) = status_room.upgrade() else {
+                        break;
+                    };
+                    let packet = DataPacket {
+                        payload: vec![mic.into(), output.into()],
+                        topic: Some("seika-audio".into()),
+                        reliable: true,
+                        destination_identities: vec![],
+                    };
+                    let _ = room.local_participant().publish_data(packet).await;
+                    drop(room);
+                    tokio::select! {
+                        result=updates.changed()=>if result.is_err(){break;},
+                        _=tokio::time::sleep(Duration::from_secs(15))=>{}
+                    }
+                }
+            });
             let room_events_task = tokio::spawn(async move {
                 while let Some(event) = events.recv().await {
                     match event {
+                        RoomEvent::Reconnected => relay.send_modify(|_| {}),
                         RoomEvent::ParticipantConnected(p) => {
+                            relay.send_modify(|_| {});
                             let id = p.identity().0.clone();
                             let name = if p.name().is_empty() {
                                 id.clone()
@@ -480,6 +510,8 @@ mod live {
                                     has_video: false,
                                     has_screen: false,
                                     is_speaking: false,
+                                    mic_muted: false,
+                                    output_muted: false,
                                 });
                             }
                         }
@@ -514,6 +546,17 @@ mod live {
                             participant: Some(sender),
                             ..
                         } => {
+                            if topic.as_deref() == Some("seika-audio")
+                                && let [mic @ 0..=1, output @ 0..=1] = payload.as_slice()
+                                && let Ok(mut s) = ev_snapshot.lock()
+                                && let Some(peer) = s
+                                    .participants
+                                    .iter_mut()
+                                    .find(|p| p.identity == sender.identity().0)
+                            {
+                                peer.mic_muted = *mic != 0;
+                                peer.output_muted = *output != 0;
+                            }
                             if topic.as_deref() == Some("seika-ctrl")
                                 && payload.as_slice() == b"seika:stop_screen"
                                 && let Ok(mut s) = ev_snapshot.lock()
@@ -553,6 +596,8 @@ mod live {
                                                 has_video: false,
                                                 has_screen: false,
                                                 is_speaking: false,
+                                                mic_muted: false,
+                                                output_muted: false,
                                             });
                                         }
                                     }
@@ -582,7 +627,7 @@ mod live {
                                                 }
                                                 let rms =
                                                     (sum_sq / (frame.data.len() as f32)).sqrt();
-                                                if rms > 0.018 {
+                                                if rms > 0.016 {
                                                     speak_hold = 25;
                                                 } else {
                                                     speak_hold = speak_hold.saturating_sub(1);
@@ -659,6 +704,8 @@ mod live {
                                                 has_video: !is_screen,
                                                 has_screen: is_screen,
                                                 is_speaking: false,
+                                                mic_muted: false,
+                                                output_muted: false,
                                             });
                                         }
                                     }
@@ -788,6 +835,8 @@ mod live {
                         has_video: false,
                         has_screen: false,
                         is_speaking: false,
+                        mic_muted: false,
+                        output_muted: false,
                     });
                 }
             }
@@ -825,6 +874,7 @@ mod live {
             Ok(Self {
                 room,
                 room_events_task,
+                indicators,
                 mixer: mixer_tracks,
                 output_stop,
                 audio_stop,
@@ -874,6 +924,7 @@ mod live {
 
         pub fn set_mic_enabled(&self, enabled: bool) {
             self.mic_enabled.store(enabled, Ordering::Relaxed);
+            self.indicators.send_modify(|state| state[0] = !enabled);
             if let Ok(mut s) = self.snapshot.lock() {
                 s.mic_enabled = enabled;
             }
@@ -888,6 +939,9 @@ mod live {
 
         pub fn set_call_volume(&mut self, percent: u16) {
             let clamped = percent.min(200);
+            if (self.audio_settings.call_volume_percent == 0) != (clamped == 0) {
+                self.indicators.send_modify(|state| state[1] = clamped == 0);
+            }
             self.audio_settings.call_volume_percent = clamped;
             self.call_volume_x100
                 .store(u32::from(clamped), Ordering::Relaxed);
@@ -1420,7 +1474,7 @@ mod live {
                     .update_block(block_rms, peak, RNNOISE_FRAME_SIZE);
                 let scale = auto_gain * trim;
 
-                let voice_present = block_rms * scale > 0.030
+                let voice_present = block_rms * scale > 0.027
                     && ((ns == 0 && click_suppression == 0) || vad >= 0.40 || block_rms > 0.015);
                 if voice_present {
                     self.speak_hold = 25;

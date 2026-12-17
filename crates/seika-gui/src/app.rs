@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -239,7 +239,13 @@ pub(crate) struct CallUi {
 }
 #[path = "hardware.rs"]
 pub(crate) mod hardware;
+#[path = "preferences.rs"]
+mod preferences;
 pub struct SeikaApp {
+    pub(crate) prefs: preferences::Preferences,
+    blink_start: Instant,
+    blink_visible: bool,
+    blink_field: ActiveField,
     pub(crate) hardware: hardware::Hardware,
     pub(crate) phone: CallUi,
     pub(crate) activity: activity::Activity,
@@ -255,6 +261,7 @@ pub struct SeikaApp {
     pub(crate) config: AppConfig,
     pub(crate) i18n: Localizer,
     pub(crate) audio: AudioSettings,
+    requested_volume: Arc<AtomicU16>,
     pub(crate) screen_preset: ScreenQualityPreset,
     pub(crate) screen_fps: u32,
     pub(crate) active_field: ActiveField,
@@ -454,6 +461,7 @@ impl SeikaApp {
                     .read_with(cx, |app, _| {
                         (
                             app.live_session.is_some()
+                                || app.prefs.repeat.is_some()
                                 || app.hardware.testing
                                 || app.hardware.editing,
                             !app.video_tiles.is_empty()
@@ -474,6 +482,8 @@ impl SeikaApp {
                     if app.poll_live_state()
                         | app.poll_screens(cx)
                         | app.tick_activity()
+                        | app.tick_caret()
+                        | app.repeat_metric()
                         | app.tick_call_ui()
                         | app.tick_hardware()
                     {
@@ -491,6 +501,10 @@ impl SeikaApp {
             phone: Default::default(),
             activity: Default::default(),
             hardware: Default::default(),
+            prefs: Default::default(),
+            blink_start: Instant::now(),
+            blink_visible: true,
+            blink_field: ActiveField::None,
             metrics,
             dev_invalid,
             numbers: HashMap::new(),
@@ -606,6 +620,7 @@ impl SeikaApp {
             show_owner_leave_prompt: false,
             active_call: None,
             live_session: None,
+            requested_volume: Arc::new(AtomicU16::new(call_vol)),
             call_snapshot_shared: None,
             call_frames_shared: None,
             call_snapshot: CallSnapshot::default(),
@@ -699,9 +714,7 @@ impl SeikaApp {
     fn poll_live_state(&mut self) -> bool {
         let mut changed = self.previews.poll() | self.rich.poll();
 
-        if self.mic_test.is_some()
-            && (self.settings_tab != SettingsTab::Sound
-                || self.active_modal != Some(ActiveModal::Settings))
+        if self.mic_test.is_some() && (self.settings_tab != SettingsTab::Sound || !self.prefs.open)
         {
             self.mic_test = None;
         }
@@ -949,6 +962,8 @@ impl SeikaApp {
                     .any(|(a, b)| {
                         a.identity != b.identity
                             || a.is_speaking != b.is_speaking
+                            || a.mic_muted != b.mic_muted
+                            || a.output_muted != b.output_muted
                             || a.has_screen != b.has_screen
                             || a.has_video != b.has_video
                     });
@@ -1063,6 +1078,11 @@ impl SeikaApp {
     fn apply_ws_event(&mut self, ev: WsEvent) {
         match ev.event_type.as_str() {
             "chat.read" | "chat.typing" => self.activity_event(ev),
+            "message.created" | "message.updated" if ev.payload["call_history"].is_object() => {
+                if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
+                    self.apply_call_message(msg);
+                }
+            }
             "message.created" => {
                 if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
                     let my_id = self.session.as_ref().map(|s| s.user.id);
@@ -1080,6 +1100,7 @@ impl SeikaApp {
                     let is_open = self.selected_chat_id == Some(msg.chat_id);
 
                     if let Some(chat) = self.chats.iter_mut().find(|c| c.id == msg.chat_id) {
+                        chat.last_call_history = None;
                         chat.last_message_preview = Some(preview);
                         chat.last_message_at = Some(msg.created_at);
                         chat.last_message_from_bot = msg.sender_bot_id.is_some();
@@ -1397,10 +1418,13 @@ impl SeikaApp {
         self.config.call_volume = clamped;
         self.audio.call_volume_percent = clamped;
         if let Some(session_arc) = self.live_session.clone() {
+            // Slider updates can acquire the session lock out of order.
+            let latest = self.requested_volume.clone();
+            latest.store(clamped, Ordering::Release);
             self.rt.spawn(async move {
                 let mut guard = session_arc.lock().await;
                 if let Some(session) = guard.as_mut() {
-                    session.set_call_volume(clamped);
+                    session.set_call_volume(latest.load(Ordering::Acquire));
                 }
             });
         }
@@ -1499,7 +1523,7 @@ impl SeikaApp {
         self.accent_hex_input = format_hex_rgb(pal.accent_hex);
         self.bubble_out_hex_input = format_hex_rgb(pal.bubble_out_hex);
         self.bubble_in_hex_input = format_hex_rgb(pal.bubble_in_hex);
-        self.active_modal = Some(ActiveModal::Settings);
+        self.prefs.focused = true;
     }
 
     pub(crate) fn open_color_picker(&mut self, target: ColorTarget, current_hex: u32) {
@@ -1729,8 +1753,30 @@ impl SeikaApp {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
 
+    fn reset_caret(&mut self) {
+        self.blink_visible = true;
+        self.blink_start = Instant::now();
+        self.blink_field = self.active_field;
+    }
+    fn tick_caret(&mut self) -> bool {
+        if self.blink_field != self.active_field {
+            self.reset_caret();
+            return true;
+        }
+        if self.active_field == ActiveField::None {
+            return false;
+        }
+        if self.blink_start.elapsed() >= Duration::from_millis(500) {
+            self.blink_start = Instant::now();
+            self.blink_visible = !self.blink_visible;
+            return true;
+        }
+        false
+    }
+
     fn can_auto_focus_composer(&self) -> bool {
         self.session.is_some()
+            && !self.prefs.focused
             && self.active_modal.is_none()
             && self.selected_chat_id.is_some()
             && !self.search_open
@@ -1745,6 +1791,7 @@ impl SeikaApp {
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        self.reset_caret();
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
@@ -1876,7 +1923,13 @@ impl SeikaApp {
                 cx.stop_propagation();
             }
             "escape" => {
-                if self.pending_confirm.is_some() {
+                if self.prefs.focused {
+                    if self.color_picker_target.is_some() {
+                        self.close_color_picker();
+                    } else {
+                        self.exit_settings_page();
+                    }
+                } else if self.pending_confirm.is_some() {
                     self.pending_confirm = None;
                 } else if self.editing_inline.is_some() {
                     self.cancel_inline_edit();
@@ -2201,6 +2254,17 @@ impl SeikaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reset_caret();
+        if self.prefs.embedded {
+            self.prefs.focused = matches!(
+                field,
+                ActiveField::Number(_)
+                    | ActiveField::ColorAccentHex
+                    | ActiveField::ColorBubbleOutHex
+                    | ActiveField::ColorBubbleInHex
+                    | ActiveField::ColorPickerHex
+            );
+        }
         let same_field = self.active_field == field;
         self.active_field = field;
         window.focus(&self.focus_handle, cx);
@@ -2313,6 +2377,8 @@ impl SeikaApp {
     }
 
     fn handle_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.prefs.drag = None;
+        self.prefs.repeat = None;
         self.end_crop();
         self.dragging_field = None;
         if self.dragging_color.take().is_some() {
@@ -2586,6 +2652,7 @@ impl SeikaApp {
                 self.input_selections
                     .insert(ActiveField::MessageDraft, FieldSelection::caret(0));
                 if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+                    chat.last_call_history = None;
                     chat.last_message_preview = Some(text.chars().take(80).collect());
                     chat.last_message_at = Some(msg.created_at);
                     chat.unread_count = 0;
@@ -3149,12 +3216,7 @@ impl SeikaApp {
     pub(crate) fn close_modal(&mut self) {
         self.hardware.menu = None;
         self.hardware.hold = None;
-        if self.hardware.editing {
-            self.hardware.editing = false;
-            return;
-        }
-        self.hardware.testing = false;
-        self.mic_test = None;
+
         if matches!(self.active_field, ActiveField::Number(_)) {
             self.active_field = ActiveField::None;
         }
@@ -3825,6 +3887,7 @@ impl SeikaApp {
         {
             let _ = self.rt.block_on(client.logout(&rtok));
         }
+        self.dismiss_settings();
         self.session = None;
         self.token_refreshed_at = None;
         self.challenge = None;
@@ -3962,6 +4025,13 @@ impl SeikaApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.active_field == field;
+        let caret = active && self.blink_visible;
+        let font_size = px(pal.metrics.get(if field == ActiveField::MessageDraft {
+            Metric::Composer
+        } else {
+            Metric::Input
+        }));
+        let line_height = px(22.).max(font_size * 1.45);
         let is_empty = value.is_empty();
         let shown: SharedString = if masked {
             "•".repeat(value.chars().count()).into()
@@ -4017,12 +4087,6 @@ impl SeikaApp {
                 |_, _, _| {},
                 move |bounds, _, window, cx| {
                     let style = window.text_style();
-                    let font_size = px(pal.metrics.get(if field == ActiveField::MessageDraft {
-                        Metric::Composer
-                    } else {
-                        Metric::Input
-                    }));
-                    let line_height = px(22.0);
                     let run = TextRun {
                         len: shown.len(),
                         font: style.font(),
@@ -4093,7 +4157,7 @@ impl SeikaApp {
                     }
                     let origin = point(bounds.origin.x - scroll_x, text_y);
                     let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-                    if active {
+                    if caret && window.is_window_active() && !sel.has_selection() {
                         let caret_x = bounds.origin.x - scroll_x + cursor_x;
                         let caret_bounds = Bounds::new(
                             point(caret_x, bounds.origin.y + px(1.0)),
@@ -4104,7 +4168,7 @@ impl SeikaApp {
                 },
             )
             .w_full()
-            .h(px(22.0)),
+            .h(line_height),
         )
     }
 
@@ -4236,7 +4300,9 @@ impl SeikaApp {
                     div()
                         .id("btn-verify-totp")
                         .w_full()
-                        .h(px(46.0))
+                        .min_h(px(46.0))
+                        .py(px(6.))
+                        .flex_shrink_0()
                         .rounded(px(8.0))
                         .bg(pal.accent)
                         .text_color(pal.accent_text)
@@ -4279,7 +4345,9 @@ impl SeikaApp {
                     div()
                         .id("btn-choose-login")
                         .w_full()
-                        .h(px(48.0))
+                        .min_h(px(48.0))
+                        .py(px(6.))
+                        .flex_shrink_0()
                         .rounded(px(8.0))
                         .bg(pal.accent)
                         .text_color(pal.accent_text)
@@ -4307,7 +4375,9 @@ impl SeikaApp {
                     div()
                         .id("btn-choose-register")
                         .w_full()
-                        .h(px(48.0))
+                        .min_h(px(48.0))
+                        .py(px(6.))
+                        .flex_shrink_0()
                         .rounded(px(8.0))
                         .bg(pal.surface_alt)
                         .border_1()
@@ -4435,7 +4505,9 @@ impl SeikaApp {
                 div()
                     .id("btn-submit-auth")
                     .w_full()
-                    .h(px(46.0))
+                    .min_h(px(46.0))
+                    .py(px(6.))
+                    .flex_shrink_0()
                     .rounded(px(8.0))
                     .bg(pal.accent)
                     .text_color(pal.accent_text)
@@ -4515,6 +4587,7 @@ impl EntityInputHandler for SeikaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reset_caret();
         let cleaned = text.trim_end_matches(['\r', '\n']);
         if !cleaned.is_empty() {
             self.ensure_composer_focused_for_typing();
@@ -4531,6 +4604,7 @@ impl EntityInputHandler for SeikaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reset_caret();
         let cleaned = new_text.trim_end_matches(['\r', '\n']);
         if !cleaned.is_empty() {
             self.ensure_composer_focused_for_typing();
@@ -4565,11 +4639,27 @@ impl EntityInputHandler for SeikaApp {
 
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if window.is_window_active() && self.active_modal.is_none() && !self.call_fullscreen {
+        if window.is_window_active()
+            && !self.prefs.dim
+            && self.active_modal.is_none()
+            && !self.call_fullscreen
+        {
             self.read_visible();
         }
         self.display_bounds = window.display(cx).map(|d| d.visible_bounds());
+        if self.prefs.embedded && self.prefs.drag.is_none() {
+            let view = window.viewport_size();
+            let size = self.settings_size(window, cx);
+            let dx = (view.width - size.width.min(view.width * 0.96)) / 2.;
+            let dy = (view.height - size.height.min(view.height * 0.94)) / 2.;
+            self.prefs.offset.x = self.prefs.offset.x.clamp(-dx, dx);
+            self.prefs.offset.y = self.prefs.offset.y.clamp(-dy, dy);
+        }
         if !window.is_window_active() {
+            if self.prefs.embedded {
+                self.prefs.repeat = None;
+                self.prefs.drag = None;
+            }
             self.hardware.hold = None;
             self.stop_hold = None;
         }
@@ -4580,6 +4670,16 @@ impl Render for SeikaApp {
             let _ = window.drop_image(old);
         }
 
+        self.surface(window, false, cx)
+    }
+}
+impl SeikaApp {
+    fn surface(
+        &self,
+        window: &mut Window,
+        settings: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let system_dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -4594,7 +4694,10 @@ impl Render for SeikaApp {
 
         let mut pal = pal;
         pal.metrics = self.metrics;
-        let body = if self.session.is_some() {
+        let body = if settings {
+            self.render_modal_overlay(ActiveModal::Settings, pal, cx)
+                .into_any_element()
+        } else if self.session.is_some() {
             self.render_workspace(pal, cx).into_any_element()
         } else {
             self.render_auth_view(pal, cx).into_any_element()
@@ -4602,15 +4705,27 @@ impl Render for SeikaApp {
 
         let view = cx.entity();
         let focus_handle = self.focus_handle.clone();
-        let drag = cx.listener(|app, ev: &MouseMoveEvent, _, cx| app.handle_mouse_move(ev, cx));
-        let release = cx.listener(|app, ev: &MouseUpEvent, _, cx| app.handle_mouse_up(ev, cx));
+        let drag = cx.listener(move |app, ev: &MouseMoveEvent, window, cx| {
+            if app.prefs.drag.is_some() {
+                app.move_settings(ev, window, cx);
+                return;
+            }
+            app.handle_mouse_move(ev, cx)
+        });
+        let release = cx.listener(|app, ev: &MouseUpEvent, window, cx| {
+            app.release_settings(window, cx);
+            app.handle_mouse_up(ev, cx);
+        });
 
         div()
             .size_full()
             .bg(pal.bg)
             .text_color(pal.text)
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, event, _, cx| {
+            .on_key_down(cx.listener(move |this, event, _, cx| {
+                if !this.prefs.embedded {
+                    this.prefs.focused = settings;
+                }
                 this.handle_key_down(event, cx);
             }))
             .child(

@@ -16,7 +16,12 @@
 - Confirm attendance only after LiveKit connects so unanswered calls do not count as conversations.
 - Use the same processed camera frames for the test and outgoing video so the crop and mirror settings match what other participants see.
 
+- Preserve each call card's original position and ignore older updates so completed calls stay stopped and later chat messages keep their preview.
+- Share only mute and zero playback flags with call participants to keep exact volume levels private.
+
 ## Compatibility Workarounds
+
+- Center settings inside the main window on Wayland until dragged outside. Keep this until the compositor supports explicit placement of independent windows.
 
 - For E2EE screen sharing, use hardware H.264 or software VP9. WebRTC a6e4448 encrypts the AV1 OBU headers needed by the RTP packetizer. Re-enable encrypted AV1 only after an SDK upgrade passes a two-client decode test.
 - Normalize H.264 Annex B start codes to four bytes before encryption. WebRTC rebuilds them at the receiver, so mixed lengths invalidate the authenticated header. Retain until both ends preserve the same bytes automatically.

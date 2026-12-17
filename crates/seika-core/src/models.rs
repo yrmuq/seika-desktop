@@ -82,6 +82,7 @@ pub struct ChatSummary {
     pub unread_count: i64,
     #[serde(default)]
     pub last_message_preview: Option<String>,
+    pub last_call_history: Option<CallHistory>,
     #[serde(default)]
     pub last_message_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -114,6 +115,12 @@ pub struct BotButton {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CallHistory {
+    pub call_id: Option<Uuid>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub talking: bool,
+    pub measured_at: Option<DateTime<Utc>>,
     pub started_at: DateTime<Utc>,
     pub initiator: Option<Uuid>,
     pub name: String,
@@ -121,6 +128,29 @@ pub struct CallHistory {
     pub wait_seconds: i64,
     pub talk_seconds: i64,
     pub total_seconds: i64,
+}
+
+impl CallHistory {
+    pub fn durations(&self, now: DateTime<Utc>) -> (i64, i64, i64) {
+        let elapsed = if self.active {
+            (now - self.measured_at.unwrap_or(self.started_at))
+                .num_seconds()
+                .max(0)
+        } else {
+            0
+        };
+        (
+            self.wait_seconds + if self.answered { 0 } else { elapsed },
+            self.talk_seconds + if self.talking { elapsed } else { 0 },
+            self.total_seconds + elapsed,
+        )
+    }
+
+    pub fn supersedes(&self, old: &Self) -> bool {
+        self.call_id != old.call_id
+            || (!self.active && old.active)
+            || (self.active == old.active && self.measured_at >= old.measured_at)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -198,4 +228,55 @@ pub struct WsEvent {
     #[serde(rename = "type")]
     pub event_type: String,
     pub payload: serde_json::Value,
+}
+
+#[cfg(test)]
+mod call_history_tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn history() -> CallHistory {
+        serde_json::from_value(serde_json::json!({
+            "name": "Alice", "started_at": "2026-01-01T10:00:00Z",
+            "answered": false, "wait_seconds": 4, "talk_seconds": 0, "total_seconds": 4
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_running_intervals_advance() {
+        let mut call = history();
+        let sample = call.started_at + Duration::seconds(4);
+        let now = sample + Duration::seconds(7);
+        assert_eq!(call.durations(now), (4, 0, 4)); // Legacy completed call
+        call.active = true;
+        call.measured_at = Some(sample);
+        assert_eq!(call.durations(call.started_at), (4, 0, 4));
+        assert_eq!(call.durations(now), (11, 0, 11));
+        call.answered = true;
+        call.talking = true;
+        assert_eq!(call.durations(now), (4, 7, 11));
+        call.measured_at = Some(now);
+        call.talk_seconds = 7;
+        call.total_seconds = 11;
+        call.talking = false;
+        assert_eq!(call.durations(now + Duration::seconds(3)), (4, 7, 14));
+        call.active = false;
+        assert_eq!(call.durations(now + Duration::seconds(3)), (4, 7, 11));
+    }
+
+    #[test]
+    fn delayed_events_cannot_reopen_or_rewind_a_call() {
+        let mut first = history();
+        first.active = true;
+        first.measured_at = Some(first.started_at);
+        let mut second = first.clone();
+        second.measured_at = Some(first.started_at + Duration::seconds(2));
+        assert!(second.supersedes(&first));
+        assert!(!first.supersedes(&second));
+        let mut ended = second.clone();
+        ended.active = false;
+        assert!(ended.supersedes(&second));
+        assert!(!second.supersedes(&ended));
+    }
 }

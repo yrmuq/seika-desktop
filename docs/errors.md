@@ -28,3 +28,4 @@
 | `SEIKA-DESK-5002` | Localization catalog missing, unreadable, or rejected by path safety check. |
 | `SEIKA-DESK-5003` | Failed to persist or reset numeric UI settings. |
 | `SEIKA-DESK-5004` | Dev overrides cannot be read. The original file is preserved until reset. |
+| `SEIKA-DESK-5005` | GPUI could not create the settings window. |
