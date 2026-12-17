@@ -27,7 +27,7 @@ use seika_media::rtc::{
     AudioAppInfo, CallSnapshot, CaptureSourceInfo, LiveCallSession, ScreenAudioTarget,
     ScreenShareMode, ScreenShareRequest, SharedVideoFrames, list_audio_apps, list_capture_sources,
 };
-use seika_media::sound_cues::RingtoneHandle;
+use seika_media::sound_cues::{self, Cue, RingtoneHandle};
 use seika_media::{AudioSettings, DisplayBackend, ScreenQualityPreset, detect_display_backend};
 use smallvec::smallvec;
 use tokio::runtime::Runtime;
@@ -85,6 +85,7 @@ pub(crate) enum ConfirmAction {
 pub(crate) enum SettingsTab {
     General,
     Sound,
+    Camera,
     Dev,
     Themes,
     About,
@@ -124,6 +125,8 @@ pub(crate) enum SettingsDropdown {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SliderKind {
+    CueVolume,
+    Camera(usize),
     NoiseSuppression,
     Clicks,
     Delay,
@@ -220,7 +223,26 @@ enum CallConnectResult {
     },
 }
 
+#[path = "activity.rs"]
+pub(crate) mod activity;
+#[derive(Default)]
+pub(crate) struct CallUi {
+    pub pending: Option<Uuid>,
+    pub failed: Option<Uuid>,
+    connection: Option<Uuid>,
+    ping: Option<Instant>,
+    pub absent: bool,
+    pub first_minutes: bool,
+    pub answered: bool,
+    pub rings: HashMap<Uuid, Instant>,
+    requests: Vec<oneshot::Receiver<bool>>,
+}
+#[path = "hardware.rs"]
+pub(crate) mod hardware;
 pub struct SeikaApp {
+    pub(crate) hardware: hardware::Hardware,
+    pub(crate) phone: CallUi,
+    pub(crate) activity: activity::Activity,
     pub(crate) metrics: Metrics,
     pub(crate) numbers: HashMap<Metric, String>,
     pub(crate) mic_test: Option<seika_media::rtc::MicTest>,
@@ -370,6 +392,8 @@ impl SeikaApp {
     pub fn new(rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         cx.observe_window_appearance(window, |app, window, cx| {
             if app.config.theme == ThemePref::System {
                 app.refresh_theme_inputs(matches!(
@@ -381,6 +405,9 @@ impl SeikaApp {
         })
         .detach();
         let mut config = AppConfig::load();
+        sound_cues::set_volume(config.cue_volume);
+        seika_media::devices::select(true, &config.input_device);
+        seika_media::devices::select(false, &config.output_device);
         let i18n = Localizer::load(config.language);
         let screen_preset = ScreenQualityPreset::from_id(&config.screen_preset);
         let screen_fps = match config.screen_fps {
@@ -426,7 +453,9 @@ impl SeikaApp {
                 let (in_call, has_video) = this
                     .read_with(cx, |app, _| {
                         (
-                            app.live_session.is_some(),
+                            app.live_session.is_some()
+                                || app.hardware.testing
+                                || app.hardware.editing,
                             !app.video_tiles.is_empty()
                                 || app.call_snapshot.screen_sharing
                                 || app.call_snapshot.cam_enabled,
@@ -442,7 +471,12 @@ impl SeikaApp {
                 };
                 cx.background_executor().timer(delay).await;
                 let ok = this.update(cx, |app, cx| {
-                    if app.poll_live_state() | app.poll_screens(cx) {
+                    if app.poll_live_state()
+                        | app.poll_screens(cx)
+                        | app.tick_activity()
+                        | app.tick_call_ui()
+                        | app.tick_hardware()
+                    {
                         cx.notify();
                     }
                 });
@@ -454,6 +488,9 @@ impl SeikaApp {
         .detach();
 
         let app_init = Self {
+            phone: Default::default(),
+            activity: Default::default(),
+            hardware: Default::default(),
             metrics,
             dev_invalid,
             numbers: HashMap::new(),
@@ -790,7 +827,10 @@ impl SeikaApp {
                             {
                                 chat.active_call_id = Some(call.call_id);
                             }
+                            self.phone.pending = None;
+                            self.phone.ping = Some(Instant::now());
                             self.active_call = Some(*call);
+                            self.load_group_faces();
                             self.incoming_call = None;
                             self.ringtone = None;
                             self.solo_call_since = None;
@@ -799,6 +839,7 @@ impl SeikaApp {
                             self.sync_taskbar_badge();
                         }
                         CallConnectResult::Err { code, message } => {
+                            self.phone.failed = self.phone.pending.take();
                             self.error_banner = Some(
                                 self.i18n
                                     .t_fmt(58, &[("code", code), ("message", &message)]),
@@ -809,6 +850,8 @@ impl SeikaApp {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Closed) => {
                     self.pending_call_rx = None;
+                    self.phone.failed = self.phone.pending.take();
+                    self.error_banner = Some(format!("[SEIKA-DESK-4001] {}", self.i18n.t(280)));
                     changed = true;
                 }
             }
@@ -880,6 +923,23 @@ impl SeikaApp {
         let mut remote_stop_requested = false;
         if let Some(snap_arc) = &self.call_snapshot_shared {
             let snap = snap_arc.lock().map(|s| s.clone()).unwrap_or_default();
+            if snap.cam_enabled != self.call_snapshot.cam_enabled {
+                sound_cues::play(if snap.cam_enabled {
+                    Cue::Camera
+                } else {
+                    Cue::StopCamera
+                });
+            }
+            if snap.screen_sharing != self.call_snapshot.screen_sharing {
+                sound_cues::play(if snap.screen_sharing {
+                    Cue::Share
+                } else {
+                    Cue::StopShare
+                });
+            }
+            if snap.participants.len() > self.call_snapshot.participants.len() {
+                sound_cues::play(Cue::Joined);
+            }
             let speaking_changed = snap.local_speaking != self.call_snapshot.local_speaking
                 || snap.participants.len() != self.call_snapshot.participants.len()
                 || snap
@@ -910,6 +970,13 @@ impl SeikaApp {
                 remote_stop_requested = true;
             }
             self.call_snapshot = snap;
+        }
+        if self.live_session.is_some() && !self.call_snapshot.connected {
+            let failed = self.active_call.as_ref().map(|c| c.chat_id);
+            self.leave_active_call();
+            self.phone.failed = failed;
+            self.error_banner = Some(format!("[SEIKA-DESK-4010] {}", self.i18n.t(282)));
+            return true;
         }
         if remote_stop_requested {
             if let Some(snap_arc) = &self.call_snapshot_shared
@@ -995,6 +1062,7 @@ impl SeikaApp {
 
     fn apply_ws_event(&mut self, ev: WsEvent) {
         match ev.event_type.as_str() {
+            "chat.read" | "chat.typing" => self.activity_event(ev),
             "message.created" => {
                 if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
                     let my_id = self.session.as_ref().map(|s| s.user.id);
@@ -1015,7 +1083,7 @@ impl SeikaApp {
                         chat.last_message_preview = Some(preview);
                         chat.last_message_at = Some(msg.created_at);
                         chat.last_message_from_bot = msg.sender_bot_id.is_some();
-                        if !is_open && !is_mine {
+                        if !is_mine {
                             chat.unread_count += 1;
                         }
                     } else {
@@ -1027,8 +1095,8 @@ impl SeikaApp {
                             self.messages.push(msg.clone());
                             self.messages_scroll_handle.scroll_to_bottom();
                         }
-                        if let Some(client) = self.client.clone() {
-                            let _ = self.rt.block_on(client.mark_chat_read(msg.chat_id));
+                        if let Some(user) = msg.sender_user_id {
+                            self.activity.typing.remove(&(msg.chat_id, user));
                         }
                     }
                     self.sync_taskbar_badge();
@@ -1067,7 +1135,7 @@ impl SeikaApp {
                         .as_ref()
                         .map(|c| c.chat_id == chat_id)
                         .unwrap_or(false);
-                    if !already_in_chat_call {
+                    if !already_in_chat_call && self.phone.pending != Some(chat_id) {
                         let caller_name = ev
                             .payload
                             .get("caller_name")
@@ -1078,7 +1146,7 @@ impl SeikaApp {
                             chat_id,
                             caller_name,
                         });
-                        if self.ringtone.is_none() {
+                        if self.ringtone.is_none() || ev.payload["repeat"] == true {
                             self.ringtone = Some(RingtoneHandle::start());
                         }
                         self.sync_taskbar_badge();
@@ -1381,6 +1449,18 @@ impl SeikaApp {
         }
         .clamp(0., 1.);
         match kind {
+            SliderKind::CueVolume => {
+                self.config.cue_volume = (t * 100.).round() as u8;
+                sound_cues::set_volume(self.config.cue_volume);
+            }
+            SliderKind::Camera(i) => {
+                self.hardware.settings.levels[i] = if i == 5 {
+                    (t * 100.).round() as i16
+                } else {
+                    (t * 200. - 100.).round() as i16
+                };
+                self.adjust_camera(false);
+            }
             SliderKind::NoiseSuppression => {
                 self.set_noise_suppression_level((t * 100.).round() as u8)
             }
@@ -2153,6 +2233,10 @@ impl SeikaApp {
     }
 
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.drag_crop(ev) {
+            cx.notify();
+            return;
+        }
         if let Some(mode) = self.dragging_color {
             if ev.pressed_button != Some(MouseButton::Left) {
                 self.dragging_color = None;
@@ -2229,6 +2313,7 @@ impl SeikaApp {
     }
 
     fn handle_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.end_crop();
         self.dragging_field = None;
         if self.dragging_color.take().is_some() {
             let _ = self.config.save();
@@ -2456,6 +2541,8 @@ impl SeikaApp {
             self.rich = Default::default();
             self.previews.clear(&mut self.retired_images);
         }
+        self.hardware.menu = None;
+        self.hardware.hold = None;
         self.selected_chat_id = Some(chat_id);
         self.missed_calls.remove(&chat_id);
         self.active_modal = None;
@@ -2464,12 +2551,8 @@ impl SeikaApp {
         self.call_popover = None;
         self.show_owner_leave_prompt = false;
         self.error_banner = None;
-        if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
-            chat.unread_count = 0;
-        }
-        if let Some(client) = self.client.clone() {
-            let _ = self.rt.block_on(client.mark_chat_read(chat_id));
-        }
+        self.activity.read = None;
+        self.messages.clear();
         self.refresh_selected_chat();
         self.select_field_end(ActiveField::MessageDraft);
         self.sync_taskbar_badge();
@@ -2499,6 +2582,7 @@ impl SeikaApp {
         match self.rt.block_on(client.send_message(chat_id, &text)) {
             Ok(msg) => {
                 self.message_draft.clear();
+                self.finish_typing(chat_id);
                 self.input_selections
                     .insert(ActiveField::MessageDraft, FieldSelection::caret(0));
                 if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
@@ -2564,6 +2648,7 @@ impl SeikaApp {
                 )) {
                     Ok(msg) => {
                         self.message_draft.clear();
+                        self.finish_typing(chat_id);
                         if !self.messages.iter().any(|m| m.id == msg.id) {
                             self.messages.push(msg);
                         }
@@ -3062,6 +3147,13 @@ impl SeikaApp {
     }
 
     pub(crate) fn close_modal(&mut self) {
+        self.hardware.menu = None;
+        self.hardware.hold = None;
+        if self.hardware.editing {
+            self.hardware.editing = false;
+            return;
+        }
+        self.hardware.testing = false;
         self.mic_test = None;
         if matches!(self.active_field, ActiveField::Number(_)) {
             self.active_field = ActiveField::None;
@@ -3365,6 +3457,103 @@ impl SeikaApp {
         }
     }
 
+    fn load_group_faces(&mut self) {
+        if let Some(chat) = self.active_call.as_ref().and_then(|call| {
+            self.chats
+                .iter()
+                .find(|c| c.id == call.chat_id && c.kind == "group")
+        }) {
+            self.load_faces(
+                chat.members
+                    .iter()
+                    .filter(|m| m.avatar_url.is_some())
+                    .map(|m| m.user_id)
+                    .collect(),
+            );
+        }
+    }
+
+    pub(crate) fn absent_members<'a>(
+        &self,
+        chat: &'a ChatSummary,
+    ) -> Vec<&'a seika_core::models::ChatMember> {
+        let me = self.session.as_ref().map(|s| s.user.id);
+        chat.members
+            .iter()
+            .filter(|m| {
+                Some(m.user_id) != me
+                    && !self
+                        .call_snapshot
+                        .participants
+                        .iter()
+                        .any(|p| p.identity == m.user_id.to_string())
+            })
+            .collect()
+    }
+    fn tick_call_ui(&mut self) -> bool {
+        let Some(call) = self.active_call.as_ref() else {
+            return false;
+        };
+        let now = Instant::now();
+        let initial = call.started_at.is_some_and(|start| {
+            chrono::Utc::now()
+                .signed_duration_since(start)
+                .num_seconds()
+                < 300
+        });
+        let mut dirty = self.phone.first_minutes != initial;
+        self.phone.first_minutes = initial;
+        self.phone.answered |= !self.call_snapshot.participants.is_empty();
+        let before = self.phone.rings.len();
+        self.phone.rings.retain(|_, t| t.elapsed().as_secs() < 10);
+        dirty |= before != self.phone.rings.len();
+        if self.phone.absent
+            && self
+                .chats
+                .iter()
+                .find(|c| c.id == call.chat_id)
+                .is_none_or(|c| self.absent_members(c).is_empty())
+        {
+            self.phone.absent = false;
+            dirty = true;
+        }
+        if self.phone.ping.is_none_or(|p| p.elapsed().as_secs() >= 25)
+            && let (Some(client), Some(conn)) = (self.client.clone(), self.phone.connection)
+        {
+            self.phone.ping = Some(now);
+            let chat = call.chat_id;
+            self.rt.spawn(async move {
+                let _ = client.connected(chat, conn).await;
+            });
+        }
+        self.phone.requests.retain_mut(|rx| match rx.try_recv() {
+            Err(TryRecvError::Empty) => true,
+            Ok(true) => false,
+            _ => {
+                self.error_banner = Some(format!("[SEIKA-DESK-4008] {}", self.i18n.t(255)));
+                dirty = true;
+                false
+            }
+        });
+        dirty
+    }
+
+    pub(crate) fn ring_again(&mut self, user: Uuid) {
+        if self.phone.rings.contains_key(&user) {
+            return;
+        }
+        if let (Some(client), Some(call)) = (self.client.clone(), self.active_call.as_ref()) {
+            let (chat, id) = (call.chat_id, call.call_id);
+            self.phone.rings.insert(user, Instant::now());
+            let (tx, rx) = oneshot::channel();
+            self.phone.requests.push(rx);
+            sound_cues::play(Cue::Call);
+            self.rt.spawn(async move {
+                let _ = tx.send(client.ring(chat, id, user).await.is_ok());
+            });
+        }
+    }
+
     pub(crate) fn is_connecting_call(&self) -> bool {
         self.pending_call_rx.is_some()
     }
@@ -3387,51 +3576,89 @@ impl SeikaApp {
         let audio = self.audio.clone();
         let preset = self.screen_preset;
         let (tx, rx) = oneshot::channel();
+        let connection = Uuid::now_v7();
+        self.phone = CallUi {
+            pending: Some(chat_id),
+            connection: Some(connection),
+            ..Default::default()
+        };
         self.pending_call_rx = Some(rx);
+        sound_cues::play(Cue::Call);
+        let timeout = self.i18n.t(256).to_string();
         self.rt.spawn(async move {
-            match client.start_or_join_call(chat_id).await {
-                Ok(call) => {
-                    match LiveCallSession::connect(
+            let result = async {
+                let call = client
+                    .start_or_join_call(chat_id, connection)
+                    .await
+                    .map_err(|e| e.message)?;
+                if tx.is_closed() {
+                    return Err(String::new());
+                }
+                let session = tokio::time::timeout(
+                    Duration::from_secs(25),
+                    LiveCallSession::connect(
                         &call.livekit_url,
                         &call.livekit_token,
                         &call.e2ee_key_b64,
                         &call.room_name,
                         audio,
                         preset,
-                    )
-                    .await
-                    {
-                        Ok(session) => {
-                            let _ = tx.send(CallConnectResult::Connected {
-                                call: Box::new(call),
-                                session: Box::new(session),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = client.leave_call(chat_id).await;
-                            let _ = tx.send(CallConnectResult::Err {
-                                code: "SEIKA-DESK-4001",
-                                message: e,
-                            });
-                        }
+                    ),
+                )
+                .await
+                .map_err(|_| timeout)??;
+                if tx.is_closed() || !session.snapshot().connected {
+                    session.disconnect().await;
+                    return Err(String::from("LiveKit disconnected"));
+                }
+                if let Err(e) = client.connected(chat_id, connection).await {
+                    session.disconnect().await;
+                    return Err(e.message);
+                }
+                Ok(CallConnectResult::Connected {
+                    call: Box::new(call),
+                    session: Box::new(session),
+                })
+            }
+            .await;
+            match result {
+                Ok(call) => {
+                    if let Err(CallConnectResult::Connected { session, .. }) = tx.send(call) {
+                        session.disconnect().await;
+                        let _ = client.leave_call(chat_id, connection).await;
                     }
                 }
-                Err(e) => {
+                Err(message) => {
                     let _ = tx.send(CallConnectResult::Err {
-                        code: e.code,
-                        message: e.message,
+                        code: "SEIKA-DESK-4001",
+                        message,
                     });
+                    let _ = client.leave_call(chat_id, connection).await;
                 }
             }
         });
     }
 
     pub(crate) fn leave_active_call(&mut self) {
+        self.hardware.menu = None;
+        self.hardware.hold = None;
+        if self.active_call.is_some() || self.phone.pending.is_some() {
+            sound_cues::play(Cue::Hangup);
+        }
+        let connection = self.phone.connection;
+        let chat = self
+            .active_call
+            .take()
+            .map(|c| c.chat_id)
+            .or(self.phone.pending);
+        self.phone = Default::default();
         self.stop_hold = None;
         self.rendered_tiles.clear();
         self.stop_result = None;
         self.previous_screens.clear();
         self.pending_call_rx = None;
+        self.hardware.camera_rx = None;
+        self.hardware.audio_rx = None;
         self.pending_screen_rx = None;
         self.call_snapshot_shared = None;
         self.call_frames_shared = None;
@@ -3454,9 +3681,11 @@ impl SeikaApp {
         if self.active_modal == Some(ActiveModal::ScreenShare) {
             self.close_modal();
         }
-        if let (Some(client), Some(call)) = (self.client.clone(), self.active_call.take()) {
+        if let (Some(client), Some(chat), Some(connection)) =
+            (self.client.clone(), chat, connection)
+        {
             self.rt.spawn(async move {
-                let _ = client.leave_call(call.chat_id).await;
+                let _ = client.leave_call(chat, connection).await;
             });
         }
     }
@@ -3465,6 +3694,7 @@ impl SeikaApp {
         if let Some(session_arc) = self.live_session.clone() {
             let next = !self.call_snapshot.mic_enabled;
             self.call_snapshot.mic_enabled = next;
+            sound_cues::play(if next { Cue::Unmute } else { Cue::Mute });
             self.rt.spawn(async move {
                 let guard = session_arc.lock().await;
                 if let Some(session) = guard.as_ref() {
@@ -3478,7 +3708,7 @@ impl SeikaApp {
         if let Some(session_arc) = self.live_session.clone() {
             let next = !self.call_snapshot.cam_enabled;
             let (tx, rx) = oneshot::channel();
-            self.pending_screen_rx = Some(rx);
+            self.hardware.camera_rx = Some(rx);
             self.rt.spawn(async move {
                 let mut guard = session_arc.lock().await;
                 let res = if let Some(session) = guard.as_mut() {
@@ -3624,6 +3854,9 @@ impl SeikaApp {
             self.retired_images.push(old);
         }
         self.ws_rx = None;
+        self.retired_images
+            .extend(self.activity.avatars.drain().map(|(_, v)| v));
+        self.activity = Default::default();
         self.chats.clear();
         self.rich = Default::default();
         self.previews.clear(&mut self.retired_images);
@@ -4332,8 +4565,12 @@ impl EntityInputHandler for SeikaApp {
 
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.is_window_active() && self.active_modal.is_none() && !self.call_fullscreen {
+            self.read_visible();
+        }
         self.display_bounds = window.display(cx).map(|d| d.visible_bounds());
         if !window.is_window_active() {
+            self.hardware.hold = None;
             self.stop_hold = None;
         }
         self.rendered_tiles.clear();

@@ -12,6 +12,10 @@
 - Keep external image requests separate from authenticated attachments to prevent message authors receiving Seika credentials. Disabling automatic external loading must leave attachment previews available.
 - In one-to-one calls a short press stops the other screen share, while a 1.5-second hold ends the call. Group viewers only hide a share locally.
 
+- Advance receipts only for the open conversation while the main window is active. Send typing actions without draft content to keep unsent text private.
+- Confirm attendance only after LiveKit connects so unanswered calls do not count as conversations.
+- Use the same processed camera frames for the test and outgoing video so the crop and mirror settings match what other participants see.
+
 ## Compatibility Workarounds
 
 - For E2EE screen sharing, use hardware H.264 or software VP9. WebRTC a6e4448 encrypts the AV1 OBU headers needed by the RTP packetizer. Re-enable encrypted AV1 only after an SDK upgrade passes a two-client decode test.

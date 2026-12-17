@@ -129,6 +129,18 @@ mod live {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
+    use super::{
+        AudioAppInfo, CallParticipantInfo, CallSnapshot, CaptureSourceInfo, ScreenAudioTarget,
+        ScreenShareMode, ScreenShareRequest, SharedVideoFrames, VideoTileFrame,
+    };
+    use crate::audio_dsp::{
+        RNNOISE_FRAME_SIZE, StudioNoiseSuppressor, StudioVoiceLeveler, mic_trim_gain,
+        playback_gain, soft_limit,
+    };
+    #[cfg(target_os = "linux")]
+    use crate::gst_hw_enc::{HwCodec, HwEncoderCandidate, HwEncoderSession};
+    use crate::pipewire::{self, PwAudioStream, PwMicStream, PwPlayoutStream, PwVideoStream};
+    use crate::{AudioSettings, DisplayBackend, ScreenQualityPreset, detect_display_backend};
     use ashpd::desktop::PersistMode;
     use ashpd::desktop::screencast::{
         CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
@@ -136,7 +148,7 @@ mod live {
     };
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
     use futures_util::StreamExt;
     use livekit::e2ee::key_provider::{KeyProvider, KeyProviderOptions};
     use livekit::e2ee::{E2eeOptions, EncryptionType};
@@ -160,24 +172,6 @@ mod live {
     use livekit::webrtc::video_stream::native::NativeVideoStream;
     use tokio::sync::oneshot;
     use tokio::task::JoinHandle;
-    use v4l::buffer::Type as V4lBufType;
-    use v4l::io::traits::CaptureStream;
-    use v4l::prelude::MmapStream;
-    use v4l::video::Capture;
-    use v4l::{Device as V4lDevice, FourCC};
-
-    use super::{
-        AudioAppInfo, CallParticipantInfo, CallSnapshot, CaptureSourceInfo, ScreenAudioTarget,
-        ScreenShareMode, ScreenShareRequest, SharedVideoFrames, VideoTileFrame,
-    };
-    use crate::audio_dsp::{
-        RNNOISE_FRAME_SIZE, StudioNoiseSuppressor, StudioVoiceLeveler, mic_trim_gain,
-        playback_gain, soft_limit,
-    };
-    #[cfg(target_os = "linux")]
-    use crate::gst_hw_enc::{HwCodec, HwEncoderCandidate, HwEncoderSession};
-    use crate::pipewire::{self, PwAudioStream, PwMicStream, PwPlayoutStream, PwVideoStream};
-    use crate::{AudioSettings, DisplayBackend, ScreenQualityPreset, detect_display_backend};
 
     const AUDIO_SAMPLE_RATE: u32 = 48_000;
     const AUDIO_CHANNELS: u32 = 2;
@@ -367,6 +361,8 @@ mod live {
     pub struct LiveCallSession {
         room: Arc<Room>,
         room_events_task: JoinHandle<()>,
+        mixer: SharedAudioMixer,
+        output_stop: Arc<AtomicBool>,
         audio_stop: Arc<AtomicBool>,
         mic_enabled: Arc<AtomicBool>,
         mic_gain_x100: Arc<AtomicU32>,
@@ -451,10 +447,11 @@ mod live {
             let mixer_tracks: SharedAudioMixer = Arc::new(Mutex::new(HashMap::new()));
             let remote_audio_tasks: RemoteTaskMap = Arc::new(Mutex::new(HashMap::new()));
 
+            let output_stop = Arc::new(AtomicBool::new(false));
             let playout = start_audio_playout(
                 mixer_tracks.clone(),
                 call_volume_x100.clone(),
-                audio_stop.clone(),
+                output_stop.clone(),
             );
 
             let ev_frames = frames.clone();
@@ -828,6 +825,8 @@ mod live {
             Ok(Self {
                 room,
                 room_events_task,
+                mixer: mixer_tracks,
+                output_stop,
                 audio_stop,
                 mic_enabled,
                 mic_gain_x100,
@@ -1093,6 +1092,37 @@ mod live {
             Ok(())
         }
 
+        pub async fn switch_audio(&mut self, input: bool) -> Result<(), String> {
+            if input {
+                if let Some(h) = self.mic_handle.take() {
+                    h.shutdown(&self.room).await;
+                }
+                self.mic_handle = Some(
+                    start_mic_publisher(
+                        self.room.clone(),
+                        self.mic_enabled.clone(),
+                        self.mic_gain_x100.clone(),
+                        self.ns_level.clone(),
+                        self.click_suppression.clone(),
+                        self.local_speaking.clone(),
+                        self.snapshot.clone(),
+                    )
+                    .await?,
+                );
+            } else {
+                self.output_stop.store(true, Ordering::Relaxed);
+                if let Some(output) = self.playout.take() {
+                    output.shutdown().await;
+                }
+                self.output_stop = Arc::new(AtomicBool::new(false));
+                self.playout = Some(start_audio_playout(
+                    self.mixer.clone(),
+                    self.call_volume_x100.clone(),
+                    self.output_stop.clone(),
+                ));
+            }
+            Ok(())
+        }
         pub async fn disconnect(mut self) {
             if let Some(h) = self.screen_audio_handle.take() {
                 h.shutdown(&self.room).await;
@@ -1106,6 +1136,7 @@ mod live {
             if let Some(h) = self.mic_handle.take() {
                 h.shutdown(&self.room).await;
             }
+            self.output_stop.store(true, Ordering::Relaxed);
             self.audio_stop.store(true, Ordering::Relaxed);
             self.room_events_task.abort();
             let _ = self.room.close().await;
@@ -1159,7 +1190,7 @@ mod live {
 
         let th = std::thread::spawn(move || {
             let host = cpal::default_host();
-            let Some(device) = host.default_output_device() else {
+            let Some(device) = crate::devices::fallback(&host, false) else {
                 tracing::warn!("no default audio output device found");
                 return;
             };
@@ -1476,7 +1507,7 @@ mod live {
 
             cpal_thread = Some(std::thread::spawn(move || {
                 let host = cpal::default_host();
-                let Some(device) = host.default_input_device() else {
+                let Some(device) = crate::devices::fallback(&host, true) else {
                     return;
                 };
 
@@ -2778,89 +2809,29 @@ mod live {
         let (init_tx, init_rx) = oneshot::channel::<Result<(), String>>();
 
         let thread = std::thread::spawn(move || {
-            let mut opened = None;
-            for idx in 0..8usize {
-                if let Ok(dev) = V4lDevice::new(idx)
-                    && let Ok(caps) = dev.query_caps()
-                    && caps
-                        .capabilities
-                        .contains(v4l::capability::Flags::VIDEO_CAPTURE)
-                {
-                    opened = Some(dev);
+            let camera = crate::camera::subscribe();
+            let cam_started = Instant::now();
+            let mut ready = Some(init_tx);
+            let mut last = 0;
+            while !thread_stop.load(Ordering::Relaxed) {
+                let next = camera.latest.lock().unwrap().clone();
+                if ready.is_some() && cam_started.elapsed() > Duration::from_secs(4) {
+                    let _ = ready.take().unwrap().send(Err("Camera unavailable".into()));
                     break;
                 }
-            }
-            let Some(dev) = opened else {
-                let _ = init_tx.send(Err("No V4L2 webcam found at /dev/video0..7".to_string()));
-                return;
-            };
-
-            let mut fmt = match dev.format() {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = init_tx.send(Err(format!("Failed to query webcam format: {e}")));
-                    return;
-                }
-            };
-            fmt.width = 1280;
-            fmt.height = 720;
-            fmt.fourcc = FourCC::new(b"MJPG");
-            let fmt = match dev.set_format(&fmt) {
-                Ok(f) => f,
-                Err(_) => {
-                    fmt.fourcc = FourCC::new(b"YUYV");
-                    match dev.set_format(&fmt) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            let _ = init_tx.send(Err(format!("Failed to set webcam format: {e}")));
-                            return;
-                        }
-                    }
-                }
-            };
-
-            let mut stream = match MmapStream::with_buffers(&dev, V4lBufType::VideoCapture, 4) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = init_tx.send(Err(format!("Failed to start webcam stream: {e}")));
-                    return;
-                }
-            };
-
-            let _ = init_tx.send(Ok(()));
-            let w = fmt.width;
-            let h = fmt.height;
-            let is_mjpg = fmt.fourcc == FourCC::new(b"MJPG");
-            let cam_started = Instant::now();
-
-            while !thread_stop.load(Ordering::Relaxed) {
-                let Ok((buf, _meta)) = stream.next() else {
-                    std::thread::sleep(Duration::from_millis(10));
+                let Some(view) = next.filter(|v| v.seq != last) else {
+                    std::thread::sleep(Duration::from_millis(8));
                     continue;
                 };
-                let bgra_opt: Option<(u32, u32, Vec<u8>)> = if is_mjpg {
-                    image::load_from_memory_with_format(buf, image::ImageFormat::Jpeg)
-                        .ok()
-                        .map(|img| {
-                            let rgba = img.to_rgba8();
-                            let (iw, ih) = rgba.dimensions();
-                            let mut bgra = rgba.into_raw();
-                            for px in bgra.as_chunks_mut::<4>().0 {
-                                px.swap(0, 2);
-                            }
-                            (iw, ih, bgra)
-                        })
-                } else {
-                    Some((w, h, yuyv_to_bgra(buf, w, h)))
-                };
-
-                let Some((fw, fh, bgra)) = bgra_opt else {
-                    continue;
-                };
-                if fw == 0 || fh == 0 || bgra.len() < (fw * fh * 4) as usize {
-                    continue;
+                if let Some(tx) = ready.take() {
+                    let _ = tx.send(Ok(()));
                 }
-
+                last = view.seq;
+                let (fw, fh, bgra) = (
+                    view.output.width,
+                    view.output.height,
+                    view.output.pixels.clone(),
+                );
                 let mut i420 = I420Buffer::new(fw, fh);
                 let (sy, su, sv) = i420.strides();
                 let (dy, du, dv) = i420.data_mut();
@@ -2930,31 +2901,6 @@ mod live {
             }
         }
     }
-
-    fn yuyv_to_bgra(yuyv: &[u8], width: u32, height: u32) -> Vec<u8> {
-        let pixels = (width as usize) * (height as usize);
-        let mut out = vec![0u8; pixels * 4];
-        let pairs = (pixels / 2).min(yuyv.len() / 4);
-        for i in 0..pairs {
-            let y0 = i32::from(yuyv[i * 4]);
-            let u = i32::from(yuyv[i * 4 + 1]) - 128;
-            let y1 = i32::from(yuyv[i * 4 + 2]);
-            let v = i32::from(yuyv[i * 4 + 3]) - 128;
-
-            for (offset, y) in [(0usize, y0), (4usize, y1)] {
-                let c = y - 16;
-                let r = ((298 * c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
-                let g = ((298 * c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
-                let b = ((298 * c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
-                let idx = i * 8 + offset;
-                out[idx] = b;
-                out[idx + 1] = g;
-                out[idx + 2] = r;
-                out[idx + 3] = 255;
-            }
-        }
-        out
-    }
 }
 
 #[cfg(not(feature = "livekit-rtc"))]
@@ -2992,6 +2938,9 @@ mod stub {
     }
 
     impl LiveCallSession {
+        pub async fn switch_audio(&mut self, _input: bool) -> Result<(), String> {
+            Ok(())
+        }
         pub async fn connect(
             _livekit_url: &str,
             _livekit_token: &str,

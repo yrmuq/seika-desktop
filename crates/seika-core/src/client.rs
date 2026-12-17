@@ -399,11 +399,11 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-2003").await
     }
 
-    pub async fn mark_chat_read(&self, chat_id: Uuid) -> ClientResult<()> {
+    pub async fn mark_chat_read(&self, chat_id: Uuid, through: Uuid) -> ClientResult<()> {
         let resp = self
             .auth_header(
                 self.http
-                    .post(self.url(&format!("/api/v1/chats/{chat_id}/read"))),
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/read?through={through}"))),
             )
             .send()
             .await
@@ -670,24 +670,62 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-3001").await
     }
 
-    pub async fn start_or_join_call(&self, chat_id: Uuid) -> ClientResult<CallJoinInfo> {
+    async fn activity(&self, path: &str, data: serde_json::Value) -> ClientResult<()> {
         let resp = self
-            .auth_header(
-                self.http
-                    .post(self.url(&format!("/api/v1/chats/{chat_id}/call/start"))),
-            )
+            .auth_header(self.http.post(self.url(path)))
+            .json(&data)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        let _: serde_json::Value = self.decode_response(resp, "SEIKA-DESK-2001").await?;
+        Ok(())
+    }
+    pub async fn typing(&self, chat: Uuid, action: &str) -> ClientResult<()> {
+        self.activity(
+            &format!("/api/v1/chats/{chat}/typing"),
+            serde_json::json!({"action":action}),
+        )
+        .await
+    }
+    pub async fn ring(&self, chat: Uuid, call: Uuid, user: Uuid) -> ClientResult<()> {
+        self.activity(
+            &format!("/api/v1/chats/{chat}/call/ring/{user}?call={call}"),
+            serde_json::json!({}),
+        )
+        .await
+    }
+    pub async fn connected(&self, chat: Uuid, connection: Uuid) -> ClientResult<()> {
+        self.activity(
+            &format!("/api/v1/chats/{chat}/call/connected?connection={connection}"),
+            serde_json::json!({}),
+        )
+        .await
+    }
+    pub async fn start_or_join_call(
+        &self,
+        chat_id: Uuid,
+        connection: Uuid,
+    ) -> ClientResult<CallJoinInfo> {
+        let resp = self
+            .auth_header(self.http.post(self.url(&format!(
+                "/api/v1/chats/{chat_id}/call/start?connection={connection}"
+            ))))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-4001", e.to_string()))?;
         self.decode_response(resp, "SEIKA-DESK-4001").await
     }
 
-    pub async fn leave_call(&self, chat_id: Uuid) -> ClientResult<serde_json::Value> {
+    pub async fn leave_call(
+        &self,
+        chat_id: Uuid,
+        connection: Uuid,
+    ) -> ClientResult<serde_json::Value> {
         let resp = self
-            .auth_header(
-                self.http
-                    .post(self.url(&format!("/api/v1/chats/{chat_id}/call/leave"))),
-            )
+            .auth_header(self.http.post(self.url(&format!(
+                "/api/v1/chats/{chat_id}/call/leave?connection={connection}"
+            ))))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-4001", e.to_string()))?;

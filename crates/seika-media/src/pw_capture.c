@@ -544,6 +544,7 @@ void seika_pw_stop_video(SeikaPwVideo *v) {
  * ========================================================================= */
 
 struct PwEnumCtx {
+    int devices;
     struct pw_thread_loop *loop;
     int sync_seq;
     int done;
@@ -592,6 +593,17 @@ static void on_enum_registry_global(void *data,
         return;
     }
     const char *media_class = spa_dict_lookup(props, "media.class");
+    if (ctx->devices) {
+        if (media_class && (strncmp(media_class, "Audio/Source", 12) == 0 ||
+                            strncmp(media_class, "Audio/Sink", 10) == 0)) {
+            const char *name = spa_dict_lookup(props, "node.name");
+            const char *desc = spa_dict_lookup(props, "node.description");
+            if (name) {
+                ctx->cb(id, name, 0, desc ? desc : name, "", media_class, ctx->userdata);
+            }
+        }
+        return;
+    }
     if (!media_class || strcmp(media_class, "Stream/Output/Audio") != 0) {
         return;
     }
@@ -626,7 +638,7 @@ static const struct pw_registry_events k_enum_registry_events = {
     .global = on_enum_registry_global,
 };
 
-int seika_pw_list_audio_apps(uint32_t exclude_pid, seika_pw_app_cb cb, void *userdata) {
+int seika_pw_list_audio_apps(uint32_t exclude_pid, int devices, seika_pw_app_cb cb, void *userdata) {
     if (!ensure_pw() || !cb) {
         return -1;
     }
@@ -643,6 +655,7 @@ int seika_pw_list_audio_apps(uint32_t exclude_pid, seika_pw_app_cb cb, void *use
     struct PwEnumCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.loop = loop;
+    ctx.devices = devices;
     ctx.exclude_pid = exclude_pid;
     ctx.cb = cb;
     ctx.userdata = userdata;
@@ -1230,7 +1243,7 @@ static const struct pw_stream_events k_mic_stream_events = {
     .process = on_mic_process,
 };
 
-SeikaPwMic *seika_pw_start_mic(seika_pw_audio_cb cb, void *userdata) {
+SeikaPwMic *seika_pw_start_mic(const char *target, seika_pw_audio_cb cb, void *userdata) {
     if (!ensure_pw() || !cb) {
         return NULL;
     }
@@ -1272,6 +1285,7 @@ SeikaPwMic *seika_pw_start_mic(seika_pw_audio_cb cb, void *userdata) {
     g_pw.pw_properties_set(props, "media.category", "Capture");
     g_pw.pw_properties_set(props, "media.role", "Communication");
     g_pw.pw_properties_set(props, "application.name", "Seika");
+    if (target && *target) g_pw.pw_properties_set(props, "target.object", target);
     g_pw.pw_properties_set(props, "node.name", "seika-mic");
     g_pw.pw_properties_set(props, "node.description", "Seika Microphone");
     g_pw.pw_properties_set(props, "node.latency", "480/48000");
@@ -1398,7 +1412,7 @@ static const struct pw_stream_events k_playout_stream_events = {
     .process = on_playout_process,
 };
 
-SeikaPwPlayout *seika_pw_start_playout(seika_pw_playout_cb cb, void *userdata) {
+SeikaPwPlayout *seika_pw_start_playout(const char *target, seika_pw_playout_cb cb, void *userdata) {
     if (!ensure_pw() || !cb) {
         return NULL;
     }
@@ -1440,6 +1454,7 @@ SeikaPwPlayout *seika_pw_start_playout(seika_pw_playout_cb cb, void *userdata) {
     g_pw.pw_properties_set(props, "media.category", "Playback");
     g_pw.pw_properties_set(props, "media.role", "Communication");
     g_pw.pw_properties_set(props, "application.name", "Seika");
+    if (target && *target) g_pw.pw_properties_set(props, "target.object", target);
     g_pw.pw_properties_set(props, "node.name", "seika-playback");
     g_pw.pw_properties_set(props, "node.description", "Seika Call Audio");
     g_pw.pw_properties_set(props, "node.latency", "480/48000");

@@ -50,7 +50,12 @@ mod imp {
         fn seika_pw_video_get_title(v: *mut SeikaPwVideo, buf: *mut c_char, len: usize);
         fn seika_pw_stop_video(v: *mut SeikaPwVideo);
 
-        fn seika_pw_list_audio_apps(exclude_pid: u32, cb: AppCb, userdata: *mut c_void) -> c_int;
+        fn seika_pw_list_audio_apps(
+            exclude_pid: u32,
+            devices: c_int,
+            cb: AppCb,
+            userdata: *mut c_void,
+        ) -> c_int;
 
         fn seika_pw_start_audio(
             mode: c_int,
@@ -63,10 +68,18 @@ mod imp {
         ) -> *mut SeikaPwAudio;
         fn seika_pw_stop_audio(a: *mut SeikaPwAudio);
 
-        fn seika_pw_start_mic(cb: AudioCb, userdata: *mut c_void) -> *mut SeikaPwMic;
+        fn seika_pw_start_mic(
+            target: *const c_char,
+            cb: AudioCb,
+            userdata: *mut c_void,
+        ) -> *mut SeikaPwMic;
         fn seika_pw_stop_mic(m: *mut SeikaPwMic);
 
-        fn seika_pw_start_playout(cb: PlayoutCb, userdata: *mut c_void) -> *mut SeikaPwPlayout;
+        fn seika_pw_start_playout(
+            target: *const c_char,
+            cb: PlayoutCb,
+            userdata: *mut c_void,
+        ) -> *mut SeikaPwPlayout;
         fn seika_pw_stop_playout(p: *mut SeikaPwPlayout);
     }
 
@@ -313,7 +326,13 @@ mod imp {
             }
             let boxed: Box<BoxedAudioHandler> = Box::new(Box::new(handler));
             let handler_ptr = Box::into_raw(boxed);
-            let raw = unsafe { seika_pw_start_mic(audio_trampoline, handler_ptr as *mut c_void) };
+            let raw = unsafe {
+                seika_pw_start_mic(
+                    crate::devices::target(true).as_ptr(),
+                    audio_trampoline,
+                    handler_ptr as *mut c_void,
+                )
+            };
             if raw.is_null() {
                 unsafe {
                     drop(Box::from_raw(handler_ptr));
@@ -353,8 +372,13 @@ mod imp {
             }
             let boxed: Box<BoxedPlayoutHandler> = Box::new(Box::new(handler));
             let handler_ptr = Box::into_raw(boxed);
-            let raw =
-                unsafe { seika_pw_start_playout(playout_trampoline, handler_ptr as *mut c_void) };
+            let raw = unsafe {
+                seika_pw_start_playout(
+                    crate::devices::target(false).as_ptr(),
+                    playout_trampoline,
+                    handler_ptr as *mut c_void,
+                )
+            };
             if raw.is_null() {
                 unsafe {
                     drop(Box::from_raw(handler_ptr));
@@ -377,6 +401,20 @@ mod imp {
         }
     }
 
+    pub fn list_devices() -> Vec<AudioAppInfo> {
+        let mut list = vec![];
+        if is_available() {
+            unsafe {
+                seika_pw_list_audio_apps(
+                    0,
+                    1,
+                    app_list_trampoline,
+                    (&mut list as *mut Vec<AudioAppInfo>).cast(),
+                );
+            }
+        }
+        list
+    }
     pub fn list_audio_apps() -> Vec<AudioAppInfo> {
         if !is_available() {
             return Vec::new();
@@ -385,6 +423,7 @@ mod imp {
         unsafe {
             let _ = seika_pw_list_audio_apps(
                 std::process::id(),
+                0,
                 app_list_trampoline,
                 (&mut raw_list as *mut Vec<AudioAppInfo>) as *mut c_void,
             );
@@ -486,6 +525,9 @@ mod imp {
         }
     }
 
+    pub fn list_devices() -> Vec<AudioAppInfo> {
+        vec![]
+    }
     pub fn list_audio_apps() -> Vec<AudioAppInfo> {
         Vec::new()
     }
@@ -494,4 +536,5 @@ mod imp {
 #[allow(unused_imports)]
 pub use imp::{
     PwAudioStream, PwMicStream, PwPlayoutStream, PwVideoStream, is_available, list_audio_apps,
+    list_devices,
 };

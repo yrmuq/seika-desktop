@@ -46,6 +46,8 @@ pub struct AuthSession {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMember {
+    pub joined_at: Option<DateTime<Utc>>,
+    pub last_read_at: Option<DateTime<Utc>>,
     pub user_id: Uuid,
     pub username: String,
     pub display_name: String,
@@ -111,7 +113,19 @@ pub struct BotButton {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CallHistory {
+    pub started_at: DateTime<Utc>,
+    pub initiator: Option<Uuid>,
+    pub name: String,
+    pub answered: bool,
+    pub wait_seconds: i64,
+    pub talk_seconds: i64,
+    pub total_seconds: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
+    pub call_history: Option<CallHistory>,
     pub id: Uuid,
     pub chat_id: Uuid,
     pub sender_user_id: Option<Uuid>,
@@ -169,6 +183,8 @@ pub struct BotInfo {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CallJoinInfo {
+    pub started_at: Option<DateTime<Utc>>,
+    pub started_by: Option<Uuid>,
     pub call_id: Uuid,
     pub chat_id: Uuid,
     pub room_name: String,

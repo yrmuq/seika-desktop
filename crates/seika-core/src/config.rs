@@ -51,6 +51,16 @@ pub struct AppConfig {
     pub click_percent: Option<u8>,
     #[serde(default = "default_delay")]
     pub test_delay: u16,
+    #[serde(default = "default_cue_volume")]
+    pub cue_volume: u8,
+    #[serde(default)]
+    pub input_device: String,
+    #[serde(default)]
+    pub output_device: String,
+    #[serde(default)]
+    pub camera_id: String,
+    #[serde(default)]
+    pub camera_settings: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub dev_visible: bool,
     #[serde(default = "default_true")]
@@ -144,6 +154,11 @@ impl Default for AppConfig {
             noise_percent: None,
             click_percent: None,
             test_delay: default_delay(),
+            cue_volume: 50,
+            input_device: String::new(),
+            output_device: String::new(),
+            camera_id: String::new(),
+            camera_settings: Default::default(),
             dev_visible: false,
             external_images: true,
             auto_pip: false,
@@ -220,6 +235,9 @@ impl AppConfig {
     }
 }
 
+fn default_cue_volume() -> u8 {
+    50
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,12 +246,26 @@ mod tests {
         let mut cfg:AppConfig=serde_json::from_value(serde_json::json!({"server_url":"","noise_suppression_level":1,"click_suppression":true})).unwrap();
         assert_eq!(cfg.suppression_percentages(), (25, 100));
         assert!(cfg.external_images && !cfg.auto_pip && !cfg.dev_visible);
+        assert_eq!(cfg.cue_volume, 50);
+        cfg.input_device = "pw:test-in".into();
+        cfg.output_device = "pw:test-out".into();
+        cfg.camera_id = "usb-1234-abcd-serial".into();
+        cfg.camera_settings.insert(
+            cfg.camera_id.clone(),
+            serde_json::json!({"mirror":true,"crop":[0.0,0.125,1.0,0.75]}),
+        );
+        cfg.cue_volume = 27;
         cfg.dev_visible = true;
         cfg.noise_percent = Some(37);
         cfg.click_percent = Some(0);
         let restored: AppConfig =
             serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert!(restored.dev_visible);
+        assert_eq!(restored.camera_id, cfg.camera_id);
+        assert_eq!(restored.camera_settings, cfg.camera_settings);
+        assert_eq!(restored.input_device, cfg.input_device);
+        assert_eq!(restored.output_device, cfg.output_device);
+        assert_eq!(restored.cue_volume, 27);
         assert_eq!(restored.suppression_percentages(), (37, 0));
     }
 }

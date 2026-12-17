@@ -1,4 +1,4 @@
-//! Lightweight synthesized call audio cues (incoming ringtone + participant-left chime)
+//! Lightweight synthesized call audio cues and incoming ringtone
 //! played via native PipeWire (`PwPlayoutStream`) with automatic `cpal` fallback.
 
 #[cfg(feature = "livekit-rtc")]
@@ -8,7 +8,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
 
     use crate::pipewire::{self, PwPlayoutStream};
 
@@ -41,26 +41,6 @@ mod imp {
         acc.clamp(-0.6, 0.6)
     }
 
-    /// Generates one stereo sample of a crisp 360 ms descending 2-note "participant left" chime.
-    fn leave_chime_sample(sample_idx: u64) -> Option<f32> {
-        let total = (SAMPLE_RATE * 0.36) as u64;
-        if sample_idx >= total {
-            return None;
-        }
-        let pos = sample_idx as f32 / SAMPLE_RATE;
-        let mut acc = 0.0f32;
-        for (start, dur, freq) in [(0.00f32, 0.16f32, 523.25f32), (0.12, 0.24, 392.00)] {
-            if pos >= start && pos < start + dur {
-                let t = pos - start;
-                let attack = (t / 0.008).min(1.0);
-                let decay = (-t * 11.0).exp();
-                let tone = (TAU * freq * t).sin() + 0.18 * (TAU * freq * 2.0 * t).sin();
-                acc += tone * attack * decay * 0.24;
-            }
-        }
-        Some(acc.clamp(-0.6, 0.6))
-    }
-
     pub struct RingtoneHandle {
         stop: Arc<AtomicBool>,
         pw: Option<PwPlayoutStream>,
@@ -80,7 +60,7 @@ mod imp {
                         let s = if stopped {
                             0.0
                         } else {
-                            let v = ringtone_sample(idx);
+                            let v = ringtone_sample(idx) * super::gain();
                             idx = idx.wrapping_add(1);
                             v
                         };
@@ -103,7 +83,7 @@ mod imp {
             let th_stop = stop.clone();
             let th = std::thread::spawn(move || {
                 let host = cpal::default_host();
-                let Some(dev) = host.default_output_device() else {
+                let Some(dev) = crate::devices::fallback(&host, false) else {
                     return;
                 };
                 let cfg = cpal::StreamConfig {
@@ -116,7 +96,7 @@ mod imp {
                     cfg,
                     move |data: &mut [f32], _| {
                         for pair in data.as_chunks_mut::<2>().0 {
-                            let v = ringtone_sample(idx);
+                            let v = ringtone_sample(idx) * super::gain();
                             idx = idx.wrapping_add(1);
                             pair[0] = v;
                             pair[1] = v;
@@ -153,9 +133,12 @@ mod imp {
         }
     }
 
-    /// Plays a brief descending chime on a background thread when a peer leaves a call.
-    pub fn play_leave_chime() {
-        std::thread::spawn(|| {
+    /// Keep device startup off the UI thread.
+    pub fn play(cue: super::Cue) {
+        if super::gain() == 0. {
+            return;
+        }
+        std::thread::spawn(move || {
             let done = Arc::new(AtomicBool::new(false));
             if pipewire::is_available() {
                 let mut idx: u64 = 0;
@@ -163,7 +146,7 @@ mod imp {
                 if let Ok(pw) = PwPlayoutStream::start(move |out: &mut [f32], max_frames: u32| {
                     let frames = max_frames as usize;
                     for i in 0..frames {
-                        let s = match leave_chime_sample(idx) {
+                        let s = match super::sample(cue, idx) {
                             Some(v) => {
                                 idx += 1;
                                 v
@@ -194,7 +177,7 @@ mod imp {
             }
 
             let host = cpal::default_host();
-            let Some(dev) = host.default_output_device() else {
+            let Some(dev) = crate::devices::fallback(&host, false) else {
                 return;
             };
             let cfg = cpal::StreamConfig {
@@ -208,7 +191,7 @@ mod imp {
                 cfg,
                 move |data: &mut [f32], _| {
                     for pair in data.as_chunks_mut::<2>().0 {
-                        let s = match leave_chime_sample(idx) {
+                        let s = match super::sample(cue, idx) {
                             Some(v) => {
                                 idx += 1;
                                 v
@@ -244,7 +227,79 @@ mod imp {
         }
     }
 
-    pub fn play_leave_chime() {}
+    pub fn play(_: super::Cue) {}
 }
 
-pub use imp::{RingtoneHandle, play_leave_chime};
+pub use imp::{RingtoneHandle, play};
+
+use std::sync::atomic::{AtomicU8, Ordering};
+static VOLUME: AtomicU8 = AtomicU8::new(50);
+pub fn set_volume(volume: u8) {
+    VOLUME.store(volume.min(100), Ordering::Relaxed);
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Cue {
+    Call,
+    Hangup,
+    Mute,
+    Unmute,
+    Share,
+    StopShare,
+    Camera,
+    StopCamera,
+    Joined,
+    Left,
+}
+pub fn play_leave_chime() {
+    play(Cue::Left);
+}
+#[cfg(feature = "livekit-rtc")]
+fn gain() -> f32 {
+    f32::from(VOLUME.load(Ordering::Relaxed)) / 100.
+}
+#[cfg(feature = "livekit-rtc")]
+fn sample(cue: Cue, index: u64) -> Option<f32> {
+    use Cue::*;
+    let (notes, length): (&[f32], f32) = match cue {
+        Call => (&[440., 659.25], 0.27),
+        Hangup => (&[493.88, 329.63], 0.28),
+        Mute => (&[294.], 0.12),
+        Unmute => (&[587.33], 0.14),
+        Share => (&[392., 493.88, 659.25], 0.34),
+        StopShare => (&[659.25, 493.88, 392.], 0.32),
+        Camera => (&[698.46, 880.], 0.16),
+        StopCamera => (&[622.25, 466.16], 0.17),
+        Joined => (&[392., 523.25], 0.25),
+        Left => (&[523.25, 392.], 0.33),
+    };
+    let t = index as f32 / 48000.;
+    if t >= length {
+        return None;
+    }
+    let span = length / (1. + (notes.len() - 1) as f32 * 0.55);
+    let mut value = 0.;
+    for (i, freq) in notes.iter().enumerate() {
+        let dt = t - i as f32 * span * 0.55;
+        if dt >= 0. && dt < span {
+            let phase = std::f32::consts::TAU * freq * dt;
+            let env = (dt / 0.006).min(1.) * (-4. * dt / span).exp() * ((span - dt) / 0.01).min(1.);
+            value += (phase.sin() + 0.16 * (phase * 2.).sin()) * env;
+        }
+    }
+    Some(value * 0.28 * gain())
+}
+
+#[cfg(all(test, feature = "livekit-rtc"))]
+#[test]
+fn cues_are_distinct_short_and_bounded() {
+    use Cue::*;
+    let mut signals = std::collections::HashSet::new();
+    for cue in [
+        Call, Hangup, Mute, Unmute, Share, StopShare, Camera, StopCamera, Joined, Left,
+    ] {
+        let signal: Vec<_> = (0..19200).map_while(|i| sample(cue, i)).collect();
+        assert!(signal.len() < 19200 && signal.iter().any(|s| s.abs() > 0.02));
+        assert!(signal.iter().all(|s| s.abs() < 1.));
+        assert!(signals.insert(signal.iter().map(|s| s.to_bits()).collect::<Vec<_>>()));
+    }
+}

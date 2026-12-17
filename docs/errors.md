@@ -21,6 +21,9 @@
 | `SEIKA-DESK-4005` | The local microphone test lost capture or playback. |
 | `SEIKA-DESK-4006` | Failed to deliver the screen stop request to the other participant. |
 | `SEIKA-DESK-4007` | GPUI could not open the picture-in-picture window. |
+| `SEIKA-DESK-4008` | Repeated ringing was rejected or the participant could not be contacted. |
+| `SEIKA-DESK-4009` | Camera capture or publication failed. |
+| `SEIKA-DESK-4010` | LiveKit disconnected an active call. |
 | `SEIKA-DESK-5001` | Failed to read or persist local application preferences (`config.json`). |
 | `SEIKA-DESK-5002` | Localization catalog missing, unreadable, or rejected by path safety check. |
 | `SEIKA-DESK-5003` | Failed to persist or reset numeric UI settings. |

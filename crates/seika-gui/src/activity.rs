@@ -1,0 +1,272 @@
+use super::*;
+use chrono::{DateTime, Utc};
+use seika_core::models::ChatMember;
+
+#[derive(Default)]
+pub(crate) struct Activity {
+    pub read: Option<Uuid>,
+    last_read: Option<oneshot::Receiver<bool>>,
+    retry: Option<Instant>,
+    pub typing: HashMap<(Uuid, Uuid), (&'static str, Instant)>,
+    draft: Option<(Uuid, usize, &'static str, Instant)>,
+    animation: usize,
+    pub hover: Option<Uuid>,
+    pub avatars: HashMap<Uuid, Arc<RenderImage>>,
+    fetching: HashMap<Uuid, oneshot::Receiver<Option<Arc<RenderImage>>>>,
+    attempted: HashSet<Uuid>,
+}
+impl SeikaApp {
+    pub(super) fn activity_event(&mut self, ev: WsEvent) {
+        let data = ev.payload;
+        let (Ok(chat), Ok(user)) = (
+            serde_json::from_value::<Uuid>(data["chat_id"].clone()),
+            serde_json::from_value::<Uuid>(data["user_id"].clone()),
+        ) else {
+            return;
+        };
+        if ev.event_type == "chat.read" {
+            if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat)
+                && let Some(m) = chat.members.iter_mut().find(|m| m.user_id == user)
+                && let Ok(at) = serde_json::from_value::<DateTime<Utc>>(data["at"].clone())
+            {
+                m.last_read_at = m.last_read_at.max(Some(at));
+            }
+        } else {
+            let action = match data["action"].as_str() {
+                Some("typing") => "typing",
+                Some("erasing") => "erasing",
+                _ => {
+                    self.activity.typing.remove(&(chat, user));
+                    return;
+                }
+            };
+            self.activity
+                .typing
+                .insert((chat, user), (action, Instant::now()));
+        }
+    }
+
+    pub(super) fn read_visible(&mut self) {
+        let (Some(chat), Some(msg), Some(client)) = (
+            self.selected_chat_id,
+            self.messages.last(),
+            self.client.as_ref(),
+        ) else {
+            return;
+        };
+        if msg.chat_id != chat
+            || self.activity.read == Some(msg.id)
+            || self.activity.last_read.is_some()
+            || self.activity.retry.is_some()
+        {
+            return;
+        }
+        let through = msg.id;
+        self.activity.read = Some(through);
+        let client = client.clone();
+        let (tx, rx) = oneshot::channel();
+        self.activity.last_read = Some(rx);
+        self.rt.spawn(async move {
+            let _ = tx.send(client.mark_chat_read(chat, through).await.is_ok());
+        });
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat)
+            && chat.unread_count > 0
+        {
+            chat.unread_count = 0;
+            self.sync_taskbar_badge();
+        }
+    }
+
+    pub(super) fn finish_typing(&mut self, chat: Uuid) {
+        if let Some((id, _, action, _)) = self.activity.draft.take()
+            && id == chat
+            && action != "idle"
+        {
+            self.send_activity(chat, "idle");
+        }
+    }
+
+    fn send_activity(&self, chat: Uuid, action: &'static str) {
+        if let Some(client) = self.client.clone() {
+            self.rt.spawn(async move {
+                let _ = client.typing(chat, action).await;
+            });
+        }
+    }
+
+    pub(super) fn tick_activity(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.activity.last_read.as_mut()
+            && let result = rx.try_recv()
+            && !matches!(result, Err(TryRecvError::Empty))
+        {
+            if !matches!(result, Ok(true)) {
+                self.activity.read = None;
+                self.activity.retry = Some(Instant::now());
+            }
+            self.activity.last_read = None;
+            changed = true;
+        }
+        if self
+            .activity
+            .retry
+            .is_some_and(|t| t.elapsed().as_secs() >= 4)
+        {
+            self.activity.retry = None;
+            changed = true;
+        }
+        if !self.activity.typing.is_empty() {
+            let size = self.activity.typing.len();
+            self.activity
+                .typing
+                .retain(|_, (_, t)| t.elapsed().as_secs() < 3);
+            let phase = (Utc::now().timestamp_millis() / 350 % 3) as usize;
+            changed |= size != self.activity.typing.len() || self.activity.animation != phase;
+            self.activity.animation = phase;
+        }
+        if let Some(chat) = self.selected_chat_id {
+            let len = self.message_draft.chars().count();
+            let (old, n, action, t) =
+                self.activity
+                    .draft
+                    .unwrap_or((chat, 0, "idle", Instant::now()));
+            if old != chat {
+                if action != "idle" {
+                    self.send_activity(old, "idle");
+                }
+                self.activity.draft = Some((chat, len, "idle", Instant::now()));
+            } else if n != len {
+                let next = if len < n { "erasing" } else { "typing" };
+                let send = next != action || t.elapsed().as_millis() > 900;
+                if send {
+                    self.send_activity(chat, next);
+                }
+                self.activity.draft =
+                    Some((chat, len, next, if send { Instant::now() } else { t }));
+            }
+        }
+        let act = &mut self.activity;
+        act.fetching.retain(|id, rx| match rx.try_recv() {
+            Ok(Some(image)) => {
+                act.avatars.insert(*id, image);
+                changed = true;
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            _ => false,
+        });
+        changed
+    }
+
+    pub(crate) fn load_faces(&mut self, ids: Vec<Uuid>) {
+        let Some(client) = &self.client else { return };
+        for id in ids {
+            if !self.activity.attempted.insert(id) {
+                continue;
+            }
+            let (tx, rx) = oneshot::channel();
+            self.activity.fetching.insert(id, rx);
+            let c = client.clone();
+            self.rt.spawn(async move {
+                static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+                let Ok(_permit) = LIMIT.acquire().await else {
+                    return;
+                };
+                if tx.is_closed() {
+                    return;
+                }
+                let image = match c.fetch_user_avatar(id).await {
+                    Ok(bytes) => image::load_from_memory(&bytes).ok().map(|img| {
+                        let mut pixels = img.thumbnail(160, 160).to_rgba8();
+                        for p in pixels.pixels_mut() {
+                            p.0.swap(0, 2);
+                        }
+                        Arc::new(RenderImage::new(smallvec![Frame::new(pixels)]))
+                    }),
+                    _ => None,
+                };
+                let _ = tx.send(image);
+            });
+        }
+    }
+
+    pub(crate) fn typing_status(&self, chat: &ChatSummary) -> Option<String> {
+        let mut parts = vec![];
+        for m in &chat.members {
+            if let Some((action, _)) = self.activity.typing.get(&(chat.id, m.user_id)) {
+                let label = self.i18n.t(if *action == "typing" { 242 } else { 243 });
+                parts.push(if chat.kind == "group" {
+                    format!("{} {label}", m.display_name)
+                } else {
+                    label.to_string()
+                });
+            }
+        }
+        (!parts.is_empty()).then(|| {
+            format!(
+                "{}{}",
+                parts.join(", "),
+                ".".repeat(1 + self.activity.animation)
+            )
+        })
+    }
+}
+
+pub(crate) fn readers<'a>(
+    members: &'a [ChatMember],
+    msg: &ChatMessage,
+    group: bool,
+) -> (&'static str, Vec<&'a ChatMember>) {
+    let targets: Vec<_> = members
+        .iter()
+        .filter(|m| {
+            Some(m.user_id) != msg.sender_user_id && m.joined_at.is_none_or(|t| t <= msg.created_at)
+        })
+        .collect();
+    let total = targets.len();
+    let read: Vec<_> = targets
+        .into_iter()
+        .filter(|m| m.last_read_at.is_some_and(|t| t >= msg.created_at))
+        .collect();
+    let mark = if read.is_empty() {
+        "−"
+    } else if group && read.len() == total {
+        "✓✓"
+    } else {
+        "✓"
+    };
+    (mark, read)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json};
+    #[test]
+    fn read_receipts_exclude_author_and_newcomers() {
+        let now = Utc::now();
+        let author = Uuid::now_v7();
+        let msg:ChatMessage=from_value(json!({"chat_id":Uuid::now_v7(),"id":Uuid::now_v7(),"sender_user_id":author,"content":"ok","created_at":now})).unwrap();
+        let person = |id| {
+            from_value::<ChatMember>(json!({"user_id":id,"username":"peer","display_name":"Peer","online":false,"is_founder":false,"eligible_owner_successor":false})).unwrap()
+        };
+        let mut members = vec![
+            person(author),
+            person(Uuid::now_v7()),
+            person(Uuid::now_v7()),
+            person(Uuid::now_v7()),
+        ];
+        members[0].last_read_at = Some(now);
+        members[3].joined_at = Some(now + chrono::Duration::seconds(1));
+        members[1].last_read_at = Some(now - chrono::Duration::seconds(1));
+        assert_eq!(readers(&members, &msg, true).0, "−");
+        members[1].last_read_at = Some(now);
+        assert_eq!(readers(&members[..2], &msg, false).0, "✓");
+        let (mark, read) = readers(&members, &msg, true);
+        assert_eq!(mark, "✓");
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].user_id, members[1].user_id);
+        members[2].last_read_at = Some(now);
+        assert_eq!(readers(&members, &msg, true).0, "✓✓");
+    }
+}

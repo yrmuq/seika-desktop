@@ -1,4 +1,6 @@
 pub mod audio_dsp;
+pub mod camera;
+pub mod devices;
 pub mod gst_hw_enc;
 pub mod pipewire;
 pub mod rtc;

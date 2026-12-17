@@ -94,7 +94,7 @@ Input => ("input",15,8,26,236),
 Composer => ("composer",15,8,26,237),
 Code => ("code",13,8,32,238),
 Heading => ("heading",22,10,40,239),
-Plus => ("plus",16,8,36,240),
+Plus => ("plus",24,8,36,240),
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics([u16; Metric::ALL.len()]);
