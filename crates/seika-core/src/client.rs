@@ -246,6 +246,15 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-2001").await
     }
 
+    /// Only authenticated Seika file IDs may reach this client.
+    pub async fn preview_file(&self, id: Uuid) -> reqwest::Result<reqwest::Response> {
+        self.auth_header(self.http.get(self.url(&format!("/api/v1/files/{id}"))))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?
+            .error_for_status()
+    }
+
     pub async fn download_file(&self, id: Uuid, size: i64, path: &Path) -> ClientResult<()> {
         use tokio::io::AsyncWriteExt;
         let network = |e: reqwest::Error| ClientError::new("SEIKA-DESK-2004", e.to_string());

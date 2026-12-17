@@ -372,7 +372,7 @@ mod live {
         mic_gain_x100: Arc<AtomicU32>,
         call_volume_x100: Arc<AtomicU32>,
         ns_level: Arc<AtomicU8>,
-        click_suppression: Arc<AtomicBool>,
+        click_suppression: Arc<AtomicU8>,
         local_speaking: Arc<AtomicBool>,
         audio_settings: AudioSettings,
         mic_handle: Option<StopHandle>,
@@ -446,7 +446,7 @@ mod live {
 
             let audio_stop = Arc::new(AtomicBool::new(false));
             let call_volume_x100 = Arc::new(AtomicU32::new(u32::from(
-                audio_settings.call_volume_percent.min(250),
+                audio_settings.call_volume_percent.min(200),
             )));
             let mixer_tracks: SharedAudioMixer = Arc::new(Mutex::new(HashMap::new()));
             let remote_audio_tasks: RemoteTaskMap = Arc::new(Mutex::new(HashMap::new()));
@@ -511,10 +511,18 @@ mod live {
                             }
                             crate::sound_cues::play_leave_chime();
                         }
-                        RoomEvent::DataReceived { payload, topic, .. } => {
+                        RoomEvent::DataReceived {
+                            payload,
+                            topic,
+                            participant: Some(sender),
+                            ..
+                        } => {
                             if topic.as_deref() == Some("seika-ctrl")
                                 && payload.as_slice() == b"seika:stop_screen"
                                 && let Ok(mut s) = ev_snapshot.lock()
+                                && let [peer] = s.participants.as_slice()
+                                && peer.identity == sender.identity().0
+                                && s.screen_sharing
                             {
                                 s.remote_stop_screen_requested = true;
                             }
@@ -791,8 +799,10 @@ mod live {
             let mic_gain_x100 = Arc::new(AtomicU32::new(u32::from(
                 audio_settings.mic_volume_percent.min(200),
             )));
-            let ns_level = Arc::new(AtomicU8::new(audio_settings.noise_suppression_level.min(4)));
-            let click_suppression = Arc::new(AtomicBool::new(audio_settings.click_suppression));
+            let ns_level = Arc::new(AtomicU8::new(
+                audio_settings.noise_suppression_level.min(100),
+            ));
+            let click_suppression = Arc::new(AtomicU8::new(audio_settings.click_suppression));
             let local_speaking = Arc::new(AtomicBool::new(false));
             let active_screen_fps = Arc::new(AtomicU32::new(initial_fps));
             let mic_handle = match start_mic_publisher(
@@ -878,20 +888,20 @@ mod live {
         }
 
         pub fn set_call_volume(&mut self, percent: u16) {
-            let clamped = percent.min(250);
+            let clamped = percent.min(200);
             self.audio_settings.call_volume_percent = clamped;
             self.call_volume_x100
                 .store(u32::from(clamped), Ordering::Relaxed);
         }
 
         pub fn set_noise_suppression_level(&mut self, level: u8) {
-            let clamped = level.min(4);
+            let clamped = level.min(100);
             self.audio_settings.noise_suppression_level = clamped;
             self.audio_settings.noise_suppression = clamped > 0;
             self.ns_level.store(clamped, Ordering::Relaxed);
         }
 
-        pub fn set_click_suppression(&mut self, enabled: bool) {
+        pub fn set_click_suppression(&mut self, enabled: u8) {
             self.audio_settings.click_suppression = enabled;
             self.click_suppression.store(enabled, Ordering::Relaxed);
         }
@@ -1281,7 +1291,7 @@ mod live {
             muted: bool,
             mic_vol_pct: u8,
             ns: u8,
-            click_suppression: bool,
+            click_suppression: u8,
             local_speaking: &AtomicBool,
             tx_cb: &tokio::sync::mpsc::Sender<Vec<i16>>,
         ) {
@@ -1380,7 +1390,7 @@ mod live {
                 let scale = auto_gain * trim;
 
                 let voice_present = block_rms * scale > 0.030
-                    && ((ns == 0 && !click_suppression) || vad >= 0.40 || block_rms > 0.015);
+                    && ((ns == 0 && click_suppression == 0) || vad >= 0.40 || block_rms > 0.015);
                 if voice_present {
                     self.speak_hold = 25;
                 } else {
@@ -1402,49 +1412,15 @@ mod live {
         }
     }
 
-    async fn start_mic_publisher(
-        room: Arc<Room>,
+    fn start_capture(
+        stop: Arc<AtomicBool>,
         mic_enabled: Arc<AtomicBool>,
         mic_gain_x100: Arc<AtomicU32>,
         ns_level: Arc<AtomicU8>,
-        click_suppression: Arc<AtomicBool>,
+        click_suppression: Arc<AtomicU8>,
         local_speaking: Arc<AtomicBool>,
-        snapshot: Arc<Mutex<CallSnapshot>>,
-    ) -> Result<StopHandle, String> {
-        // Disable WebRTC APM completely: playout runs natively outside WebRTC APM, and our
-        // 48 kHz RNNoise + click suppressor + StudioVoiceLeveler DSP runs cleanly pre-Opus.
-        let src_opts = AudioSourceOptions {
-            echo_cancellation: false,
-            auto_gain_control: false,
-            noise_suppression: false,
-        };
-
-        // 48 kHz STEREO + queue_size_ms = 0, locked to maximum studio Opus 510 kbps.
-        let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 0);
-        let track = LocalAudioTrack::create_audio_track(
-            "microphone",
-            RtcAudioSource::Native(source.clone()),
-        );
-
-        let publish_opts = TrackPublishOptions {
-            source: TrackSource::Microphone,
-            audio_encoding: Some(AudioEncoding {
-                max_bitrate: STUDIO_OPUS_BITRATE_BPS,
-            }),
-            dtx: false,
-            red: false,
-            ..Default::default()
-        };
-
-        let pub_res = room
-            .local_participant()
-            .publish_track(LocalTrack::Audio(track.clone()), publish_opts)
-            .await
-            .map_err(|e| format!("failed to publish microphone: {e}"))?;
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
-
+        tx: tokio::sync::mpsc::Sender<Vec<i16>>,
+    ) -> (Option<PwMicStream>, Option<std::thread::JoinHandle<()>>) {
         let mut pw_mic_handle: Option<PwMicStream> = None;
         let mut cpal_thread: Option<std::thread::JoinHandle<()>> = None;
 
@@ -1580,6 +1556,157 @@ mod live {
             }));
         }
 
+        (pw_mic_handle, cpal_thread)
+    }
+
+    pub struct MicTest {
+        stop: Arc<AtomicBool>,
+        gain: Arc<AtomicU32>,
+        noise: Arc<AtomicU8>,
+        clicks: Arc<AtomicU8>,
+        delay: Arc<AtomicU32>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MicTest {
+        pub fn start(audio: &AudioSettings, delay: u16) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let gain = Arc::new(AtomicU32::new(u32::from(audio.mic_volume_percent)));
+            let noise = Arc::new(AtomicU8::new(audio.noise_suppression_level));
+            let clicks = Arc::new(AtomicU8::new(audio.click_suppression));
+            let delay = Arc::new(AtomicU32::new(u32::from(delay)));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let (mic, thread) = start_capture(
+                stop.clone(),
+                Arc::new(AtomicBool::new(true)),
+                gain.clone(),
+                noise.clone(),
+                clicks.clone(),
+                Arc::new(AtomicBool::new(false)),
+                tx,
+            );
+            let mixer = Arc::new(Mutex::new(HashMap::new()));
+            let output =
+                start_audio_playout(mixer.clone(), Arc::new(AtomicU32::new(100)), stop.clone());
+            let lag = delay.clone();
+            let stopped = stop.clone();
+            let task = tokio::spawn(async move {
+                let mut queue = VecDeque::new();
+                while let Ok(Some(packet)) =
+                    tokio::time::timeout(Duration::from_secs(3), rx.recv()).await
+                {
+                    if stopped.load(Ordering::Relaxed)
+                        || output.cpal_thread.as_ref().is_some_and(|t| t.is_finished())
+                    {
+                        break;
+                    }
+                    queue.push_back(packet);
+                    let blocks = lag.load(Ordering::Relaxed).min(3000) as usize / 10;
+                    if queue.len() <= blocks {
+                        continue;
+                    }
+                    queue.drain(..queue.len() - blocks - 1);
+                    if let Some(pcm) = queue.pop_front()
+                        && let Ok(mut tracks) = mixer.lock()
+                    {
+                        let track = tracks
+                            .entry(String::new())
+                            .or_insert_with(AudioTrackBuffer::new);
+                        track.frames.extend(pcm.as_chunks::<2>().0.iter().copied());
+                        while track.frames.len() > MAX_TRACK_FRAMES {
+                            track.frames.pop_front();
+                        }
+                        track.primed = true;
+                    }
+                }
+                stopped.store(true, Ordering::Relaxed);
+                drop(mic);
+                if let Some(thread) = thread {
+                    let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+                }
+                output.shutdown().await;
+            });
+            Self {
+                stop,
+                gain,
+                noise,
+                clicks,
+                delay,
+                task,
+            }
+        }
+        pub fn update(&self, audio: &AudioSettings, delay: u16) {
+            self.gain
+                .store(u32::from(audio.mic_volume_percent), Ordering::Relaxed);
+            self.noise
+                .store(audio.noise_suppression_level, Ordering::Relaxed);
+            self.clicks
+                .store(audio.click_suppression, Ordering::Relaxed);
+            self.delay.store(u32::from(delay), Ordering::Relaxed);
+        }
+        pub fn failed(&self) -> bool {
+            self.task.is_finished()
+        }
+    }
+    impl Drop for MicTest {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.task.abort();
+        }
+    }
+
+    async fn start_mic_publisher(
+        room: Arc<Room>,
+        mic_enabled: Arc<AtomicBool>,
+        mic_gain_x100: Arc<AtomicU32>,
+        ns_level: Arc<AtomicU8>,
+        click_suppression: Arc<AtomicU8>,
+        local_speaking: Arc<AtomicBool>,
+        snapshot: Arc<Mutex<CallSnapshot>>,
+    ) -> Result<StopHandle, String> {
+        // Disable WebRTC APM completely: playout runs natively outside WebRTC APM, and our
+        // 48 kHz RNNoise + click suppressor + StudioVoiceLeveler DSP runs cleanly pre-Opus.
+        let src_opts = AudioSourceOptions {
+            echo_cancellation: false,
+            auto_gain_control: false,
+            noise_suppression: false,
+        };
+
+        // 48 kHz STEREO + queue_size_ms = 0, locked to maximum studio Opus 510 kbps.
+        let source = NativeAudioSource::new(src_opts, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 0);
+        let track = LocalAudioTrack::create_audio_track(
+            "microphone",
+            RtcAudioSource::Native(source.clone()),
+        );
+
+        let publish_opts = TrackPublishOptions {
+            source: TrackSource::Microphone,
+            audio_encoding: Some(AudioEncoding {
+                max_bitrate: STUDIO_OPUS_BITRATE_BPS,
+            }),
+            dtx: false,
+            red: false,
+            ..Default::default()
+        };
+
+        let pub_res = room
+            .local_participant()
+            .publish_track(LocalTrack::Audio(track.clone()), publish_opts)
+            .await
+            .map_err(|e| format!("failed to publish microphone: {e}"))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+
+        let (pw_mic_handle, cpal_thread) = start_capture(
+            stop.clone(),
+            mic_enabled,
+            mic_gain_x100,
+            ns_level,
+            click_suppression,
+            local_speaking.clone(),
+            tx,
+        );
         let task_stop = stop.clone();
         let task_speak = local_speaking;
         let task = tokio::spawn(async move {
@@ -2841,6 +2968,16 @@ mod stub {
     };
     use crate::{AudioSettings, ScreenQualityPreset};
 
+    pub struct MicTest;
+    impl MicTest {
+        pub fn start(_: &AudioSettings, _: u16) -> Self {
+            Self
+        }
+        pub fn update(&self, _: &AudioSettings, _: u16) {}
+        pub fn failed(&self) -> bool {
+            true
+        }
+    }
     pub fn list_capture_sources(_mode: ScreenShareMode) -> Vec<CaptureSourceInfo> {
         Vec::new()
     }
@@ -2900,7 +3037,7 @@ mod stub {
 
         pub fn set_noise_suppression_level(&mut self, _level: u8) {}
 
-        pub fn set_click_suppression(&mut self, _enabled: bool) {}
+        pub fn set_click_suppression(&mut self, _enabled: u8) {}
 
         pub fn set_screen_preset_live(&mut self, preset: ScreenQualityPreset) {
             if let Ok(mut s) = self.snapshot.lock() {
@@ -2974,6 +3111,6 @@ mod stub {
 }
 
 #[cfg(feature = "livekit-rtc")]
-pub use live::{LiveCallSession, list_audio_apps, list_capture_sources};
+pub use live::{LiveCallSession, MicTest, list_audio_apps, list_capture_sources};
 #[cfg(not(feature = "livekit-rtc"))]
-pub use stub::{LiveCallSession, list_audio_apps, list_capture_sources};
+pub use stub::{LiveCallSession, MicTest, list_audio_apps, list_capture_sources};

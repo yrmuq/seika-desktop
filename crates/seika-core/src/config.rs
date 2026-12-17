@@ -45,6 +45,24 @@ pub struct AppConfig {
     pub noise_suppression_level: u8,
     #[serde(default)]
     pub click_suppression: bool,
+    #[serde(default)]
+    pub noise_percent: Option<u8>,
+    #[serde(default)]
+    pub click_percent: Option<u8>,
+    #[serde(default = "default_delay")]
+    pub test_delay: u16,
+    #[serde(default)]
+    pub dev_visible: bool,
+    #[serde(default = "default_true")]
+    pub external_images: bool,
+    #[serde(default)]
+    pub auto_pip: bool,
+    #[serde(default)]
+    pub pip_corner: u8,
+    #[serde(default = "pip_width")]
+    pub pip_width: u16,
+    #[serde(default = "pip_height")]
+    pub pip_height: u16,
     #[serde(default = "default_mic_volume")]
     pub mic_volume: u8,
     #[serde(default = "default_call_volume")]
@@ -65,6 +83,15 @@ pub struct AppConfig {
     pub refresh_token: Option<String>,
 }
 
+fn default_delay() -> u16 {
+    500
+}
+fn pip_width() -> u16 {
+    640
+}
+fn pip_height() -> u16 {
+    360
+}
 fn default_server_url() -> String {
     "https://seika.example.com".to_string()
 }
@@ -114,6 +141,15 @@ impl Default for AppConfig {
             noise_suppression: false,
             noise_suppression_level: 0,
             click_suppression: false,
+            noise_percent: None,
+            click_percent: None,
+            test_delay: default_delay(),
+            dev_visible: false,
+            external_images: true,
+            auto_pip: false,
+            pip_corner: 0,
+            pip_width: pip_width(),
+            pip_height: pip_height(),
             mic_volume: default_mic_volume(),
             call_volume: default_call_volume(),
             sidebar_width: default_sidebar_width(),
@@ -128,6 +164,23 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    // Older clients saved 25% steps or a single toggle.
+    pub fn suppression_percentages(&self) -> (u8, u8) {
+        let legacy = if self.noise_suppression_level > 0 {
+            self.noise_suppression_level.min(4) * 25
+        } else if self.noise_suppression {
+            50
+        } else {
+            0
+        };
+        (
+            self.noise_percent.unwrap_or(legacy).min(100),
+            self.click_percent
+                .unwrap_or(if self.click_suppression { 100 } else { 0 })
+                .min(100),
+        )
+    }
+
     pub fn set_server_url(&mut self, raw: &str) {
         self.server_url = raw.trim().trim_end_matches('/').to_string();
     }
@@ -164,5 +217,23 @@ impl AppConfig {
         })?;
         fs::write(&path, raw)
             .map_err(|e| ClientError::new("SEIKA-DESK-5001", format!("write config failed: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn old_audio_preferences_and_new_defaults_survive_restart() {
+        let mut cfg:AppConfig=serde_json::from_value(serde_json::json!({"server_url":"","noise_suppression_level":1,"click_suppression":true})).unwrap();
+        assert_eq!(cfg.suppression_percentages(), (25, 100));
+        assert!(cfg.external_images && !cfg.auto_pip && !cfg.dev_visible);
+        cfg.dev_visible = true;
+        cfg.noise_percent = Some(37);
+        cfg.click_percent = Some(0);
+        let restored: AppConfig =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(restored.dev_visible);
+        assert_eq!(restored.suppression_percentages(), (37, 0));
     }
 }

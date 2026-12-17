@@ -33,13 +33,13 @@ pub fn mic_trim_gain(percent: u8) -> f32 {
     }
 }
 
-/// Converts call playback volume percentage (`0..=250`) into linear gain:
+/// Converts call playback volume percentage (`0..=200`) into linear gain:
 /// - `0%` -> `0.0`
 /// - `100%` -> `1.0`
-/// - `250%` -> `2.5` (`+8 dB`)
+/// - `200%` -> `2.0` (`+6 dB`)
 #[inline]
 pub fn playback_gain(percent: u16) -> f32 {
-    f32::from(percent.min(250)) / 100.0
+    f32::from(percent.min(200)) / 100.0
 }
 
 /// Neural RNNoise denoiser (`nnnoiseless`) + impulsive mouse-click / keyboard-clack suppressor.
@@ -94,7 +94,7 @@ impl StudioNoiseSuppressor {
 
     /// Processes one 10 ms (`480`-frame) stereo slice in place.
     ///
-    /// - `ns_level`: `0` = off, `1` = 25%, `2` = 50%, `3` = 75%, `4` = 100% RNNoise.
+    /// - `ns_level`: 0 to 100 percent.
     /// - `click_suppression`: suppresses impulsive mouse clicks & mechanical keyboard strokes
     ///   using RNNoise neural VAD + high-frequency transient clamping.
     ///
@@ -103,10 +103,11 @@ impl StudioNoiseSuppressor {
         &mut self,
         frames: &mut [[f32; 2]; RNNOISE_FRAME_SIZE],
         ns_level: u8,
-        click_suppression: bool,
+        click_suppression: u8,
     ) -> f32 {
-        let level = ns_level.min(4);
-        if level == 0 && !click_suppression {
+        let level = ns_level.min(100);
+        let clicks = f32::from(click_suppression.min(100)) / 100.;
+        if level == 0 && clicks == 0. {
             self.dry_frame = *frames;
             self.gate_gain = 1.0;
             return 1.0;
@@ -133,13 +134,8 @@ impl StudioNoiseSuppressor {
 
         // Scale VAD threshold and wet blend with NS strength (matches PipeWire RNNoise plugin
         // tuning: steady fan/room hum often scores 0.2..0.6 VAD while human speech hits 0.85..0.99).
-        let vad_thresh = match level {
-            0 => 0.55f32, // used only when click_suppression is active alone
-            1 => 0.48,
-            2 => 0.60,
-            3 => 0.72,
-            _ => 0.82,
-        };
+        let wet = f32::from(level) / 100.;
+        let vad_thresh = 0.38 + 0.44 * wet;
 
         // Smooth VAD with fast attack, smooth release; keep 180 ms speech hold so words never cut.
         let vad_coeff = if vad > self.vad_smooth { 0.65 } else { 0.22 };
@@ -152,7 +148,7 @@ impl StudioNoiseSuppressor {
         let speech_active = self.speech_hold_blocks > 0;
 
         // Wet/dry blend by NS strength level (0%..100%).
-        let wet = f32::from(level) * 0.25;
+
         // RNNoise synthesis returns the previous 10 ms block.
         let aligned = std::mem::replace(&mut self.dry_frame, *frames);
         let dry = 1.0 - wet;
@@ -161,18 +157,8 @@ impl StudioNoiseSuppressor {
         let target_gate = if speech_active {
             1.0f32
         } else {
-            let ns_floor = match level {
-                0 => 1.0f32,
-                1 => 0.80,
-                2 => 0.45,
-                3 => 0.12,
-                _ => 0.005, // -46 dB dead-quiet floor on max NS
-            };
-            if click_suppression {
-                ns_floor.min(0.025)
-            } else {
-                ns_floor
-            }
+            let ns_floor = (1.0 - wet).powf(1.5).max(0.005);
+            ns_floor.min(1. - clicks * 0.975)
         };
 
         // High-pass coefficient (~2.2 kHz at 48 kHz) for click transient isolation.
@@ -183,14 +169,14 @@ impl StudioNoiseSuppressor {
             let mut l = left * dry + (self.out_l[i] / 32768.0) * wet;
             let mut r = right * dry + (self.out_r[i] / 32768.0) * wet;
 
-            if click_suppression {
+            if clicks > 0. {
                 // Limit the innovation before updating the filters so a click cannot raise its own threshold.
                 let hf_l = l - self.hf_lp_l;
                 let hf_r = r - self.hf_lp_r;
                 let hf_mag = hf_l.abs().max(hf_r.abs());
                 let threshold =
                     (self.hf_slow_env * if speech_active { 3.0 } else { 2.0 }).max(0.012);
-                let ratio = threshold / hf_mag.max(threshold);
+                let ratio = 1. - clicks * (1. - threshold / hf_mag.max(threshold));
                 l = self.hf_lp_l + hf_l * ratio;
                 r = self.hf_lp_r + hf_r * ratio;
                 self.hf_lp_l += (l - self.hf_lp_l) * LP_ALPHA;
@@ -290,7 +276,7 @@ impl StudioVoiceLeveler {
         let slew_tau = if desired < self.current_gain {
             0.025 // 25 ms fast pull-down on loud spikes
         } else {
-            0.25 // 250 ms smooth upward ride
+            0.25 // 200 ms smooth upward ride
         };
         let slew_coeff = 1.0 - (-dt_sec / slew_tau).exp();
         self.current_gain += (desired - self.current_gain) * slew_coeff;
@@ -378,7 +364,7 @@ mod tests {
             if blk == 79 {
                 in_rms = (buf.iter().map(|s| s[0] * s[0]).sum::<f32>() / 480.0).sqrt();
             }
-            ns.process_frame_in_place(&mut buf, 4, false);
+            ns.process_frame_in_place(&mut buf, 100, 0);
             if blk == 79 {
                 out_rms = (buf.iter().map(|s| s[0] * s[0]).sum::<f32>() / 480.0).sqrt();
             }
@@ -395,7 +381,7 @@ mod tests {
         // Warm up with 400 ms silence
         for _ in 0..40 {
             let mut quiet = [[0.0005f32; 2]; RNNOISE_FRAME_SIZE];
-            ns.process_frame_in_place(&mut quiet, 0, true);
+            ns.process_frame_in_place(&mut quiet, 0, 100);
         }
         // Inject a sharp 3 ms mouse click spike at 0.70 amplitude
         let mut click_buf = [[0.0f32; 2]; RNNOISE_FRAME_SIZE];
@@ -403,7 +389,7 @@ mod tests {
             let v = if i % 2 == 0 { 0.70 } else { -0.70 };
             *sample = [v, v];
         }
-        ns.process_frame_in_place(&mut click_buf, 0, true);
+        ns.process_frame_in_place(&mut click_buf, 0, 100);
         let peak_after = click_buf.iter().map(|s| s[0].abs()).fold(0.0f32, f32::max);
         assert!(
             peak_after < 0.08,
@@ -416,9 +402,9 @@ mod tests {
         let mut ns = StudioNoiseSuppressor::new();
         ns.speech_hold_blocks = 18;
         let mut first = [[0.1; 2]; RNNOISE_FRAME_SIZE];
-        ns.process_frame_in_place(&mut first, 1, false);
+        ns.process_frame_in_place(&mut first, 25, 0);
         let mut next = [[-0.1; 2]; RNNOISE_FRAME_SIZE];
-        ns.process_frame_in_place(&mut next, 1, false);
+        ns.process_frame_in_place(&mut next, 25, 0);
         for (frame, wet) in next.iter().zip(ns.out_l) {
             assert!((frame[0] - (0.075 + wet / 32768.0 * 0.25)).abs() < 1e-6);
         }
@@ -432,13 +418,13 @@ mod tests {
         for _ in 0..10 {
             let mut frame = tone;
             ns.speech_hold_blocks = 18;
-            ns.process_frame_in_place(&mut frame, 0, true);
+            ns.process_frame_in_place(&mut frame, 0, 100);
         }
         let mut frame = tone;
         for (i, sample) in frame[160..240].iter_mut().enumerate() {
             *sample = [sample[0] + if i % 2 == 0 { 0.5 } else { -0.5 }; 2];
         }
-        ns.process_frame_in_place(&mut frame, 0, true);
+        ns.process_frame_in_place(&mut frame, 0, 100);
         assert!(frame[160..240].iter().all(|s| s[0].abs() < 0.22));
         assert!(
             frame[280..]
@@ -455,6 +441,6 @@ mod tests {
         assert!((mic_trim_gain(200) - 2.5).abs() < 1e-6);
         assert_eq!(playback_gain(0), 0.0);
         assert!((playback_gain(100) - 1.0).abs() < 1e-6);
-        assert!((playback_gain(250) - 2.5).abs() < 1e-6);
+        assert!((playback_gain(200) - 2.0).abs() < 1e-6);
     }
 }

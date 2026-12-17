@@ -12,10 +12,16 @@
 | `SEIKA-DESK-2004` | Attachment request failed or the server rejected the download. |
 | `SEIKA-DESK-2005` | Cannot write or replace the selected local file. |
 | `SEIKA-DESK-2006` | Received file length differs from the attachment size. |
+| `SEIKA-DESK-2007` | Image preview rejected, unreachable, too large or unsupported. |
 | `SEIKA-DESK-3001` | Bot creation, token reroll, or interactive button callback failed. |
 | `SEIKA-DESK-4001` | Failed to start or join LiveKit call session. |
 | `SEIKA-DESK-4002` | Screen capture initialization failed (Wayland XDG Portal / PipeWire or X11 capture unavailable). |
 | `SEIKA-DESK-4003` | Hardware video encoder unavailable or pipeline startup failed (VA-API / NVENC / QSV). |
 | `SEIKA-DESK-4004` | Audio device initialization failed (PipeWire / ALSA capture or playback error). |
+| `SEIKA-DESK-4005` | The local microphone test lost capture or playback. |
+| `SEIKA-DESK-4006` | Failed to deliver the screen stop request to the other participant. |
+| `SEIKA-DESK-4007` | GPUI could not open the picture-in-picture window. |
 | `SEIKA-DESK-5001` | Failed to read or persist local application preferences (`config.json`). |
 | `SEIKA-DESK-5002` | Localization catalog missing, unreadable, or rejected by path safety check. |
+| `SEIKA-DESK-5003` | Failed to persist or reset numeric UI settings. |
+| `SEIKA-DESK-5004` | Dev overrides cannot be read. The original file is preserved until reset. |

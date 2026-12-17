@@ -17,7 +17,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 cpal = "0.18"
 futures-util = "0.3"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 livekit = { version = "0.13", default-features = false, features = ["native", "rustls-tls-webpki-roots"] }
 nnnoiseless = { version = "0.5", default-features = false }
 qrcode = { version = "0.15", default-features = false }

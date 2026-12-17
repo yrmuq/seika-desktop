@@ -27,3 +27,10 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+scraper = { version = "0.24", default-features = false }
+ego-tree = "0.10"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+url.workspace = true
+reqwest.workspace = true
+tempfile = "3"

@@ -1,0 +1,179 @@
+use seika_core::config::AppConfig;
+use std::{collections::BTreeMap, io, path::Path};
+
+macro_rules! metrics {
+    ($($name:ident => ($key:literal,$default:literal,$min:literal,$max:literal,$label:literal),)*) => {
+        #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+        pub enum Metric {$($name,)*}
+        impl Metric {
+            pub const ALL:&[Self]=&[$(Self::$name,)*];
+            pub fn spec(self)->(&'static str,u16,u16,u16,u32){
+                match self {$(Self::$name=>($key,$default,$min,$max,$label),)*}
+            }
+        }
+    }
+}
+metrics! {
+SettingsWidth => ("settings_width",620,540,1800,160),
+SettingsHeight => ("settings_height",640,300,1400,161),
+SelfAvatar => ("self_avatar",32,20,48,162),
+ChatAvatar => ("chat_avatar",42,20,64,163),
+HeaderAvatar => ("header_avatar",38,20,52,164),
+MessageAvatar => ("message_avatar",30,16,60,165),
+ProfileAvatar => ("profile_avatar",80,36,160,166),
+BotAvatar => ("bot_avatar",80,36,160,167),
+CreateAvatar => ("create_avatar",56,24,96,168),
+PeopleAvatar => ("people_avatar",38,16,56,169),
+GroupAvatar => ("group_avatar",30,16,56,170),
+CallAvatar => ("call_avatar",46,20,100,171),
+CardWidth => ("card_width",136,96,400,172),
+CardHeight => ("card_height",114,80,320,173),
+PipWidth => ("pip_width",640,200,7680,174),
+PipHeight => ("pip_height",360,120,4320,175),
+Menu => ("menu",14,8,36,176),
+Me => ("me",14,8,36,177),
+Section => ("section",12,8,36,178),
+ChatName => ("chat_name",14,8,36,179),
+ChatTime => ("chat_time",12,8,36,180),
+Preview => ("preview",12,8,36,181),
+Badge => ("badge",12,8,36,182),
+Ring => ("ring",14,8,36,183),
+Bar => ("bar",14,8,36,184),
+SmallButton => ("small_button",12,8,36,185),
+Error => ("error",14,8,36,186),
+Empty => ("empty",14,8,36,187),
+HeaderAction => ("header_action",14,8,36,188),
+Title => ("title",16,8,36,189),
+Status => ("status",12,8,36,190),
+CallStatus => ("call_status",14,8,36,191),
+Participant => ("participant",12,8,36,192),
+Video => ("video",12,8,36,193),
+Preset => ("preset",12,8,36,194),
+Volume => ("volume",12,8,36,195),
+Author => ("author",12,8,36,196),
+BotTag => ("bot_tag",12,8,36,197),
+Message => ("message",14,8,36,198),
+Filename => ("filename",12,8,36,199),
+Bytes => ("bytes",12,8,36,200),
+BotButton => ("bot_button",12,8,36,201),
+Time => ("time",12,8,36,202),
+ComposerButton => ("composer_button",24,8,36,203),
+Tab => ("tab",14,8,36,204),
+Dialog => ("dialog",18,8,36,205),
+People => ("people",14,8,36,206),
+Login => ("login",14,8,36,207),
+GroupInfo => ("group_info",12,8,36,208),
+GroupAction => ("group_action",14,8,36,209),
+Member => ("member",14,8,36,210),
+Poll => ("poll",12,8,36,211),
+BotAction => ("bot_action",14,8,36,212),
+BotInfo => ("bot_info",12,8,36,213),
+FieldLabel => ("field_label",12,8,36,214),
+BotName => ("bot_name",16,8,36,215),
+Token => ("token",14,8,36,216),
+ProfileAction => ("profile_action",14,8,36,217),
+Confirmation => ("confirmation",16,8,36,218),
+Action => ("action",14,8,36,219),
+Share => ("share",14,8,36,220),
+ShareLabel => ("share_label",12,8,36,221),
+Dropdown => ("dropdown",14,8,36,222),
+Arrow => ("arrow",12,8,36,223),
+About => ("about",20,8,36,224),
+License => ("license",14,8,36,225),
+Slider => ("slider",12,8,36,226),
+Setting => ("setting",14,8,36,227),
+Initials => ("initials",12,8,36,228),
+Field => ("field",14,8,36,229),
+Hint => ("hint",12,8,36,230),
+AuthTitle => ("auth_title",20,8,36,231),
+AuthAction => ("auth_action",16,8,36,232),
+AuthText => ("auth_text",14,8,36,233),
+AuthBack => ("auth_back",18,8,36,234),
+Brand => ("brand",24,8,36,235),
+Input => ("input",15,8,26,236),
+Composer => ("composer",15,8,26,237),
+Code => ("code",13,8,32,238),
+Heading => ("heading",22,10,40,239),
+Plus => ("plus",16,8,36,240),
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Metrics([u16; Metric::ALL.len()]);
+impl Default for Metrics {
+    fn default() -> Self {
+        Self([0; Metric::ALL.len()])
+    }
+}
+impl Metrics {
+    pub fn path() -> std::path::PathBuf {
+        AppConfig::config_path().with_file_name("dev.json")
+    }
+    pub fn get(&self, key: Metric) -> f32 {
+        let v = self.0[key as usize];
+        f32::from(if v == 0 { key.spec().1 } else { v })
+    }
+    pub fn set(&mut self, key: Metric, value: u16) {
+        let (_, default, min, max, _) = key.spec();
+        let v = value.clamp(min, max);
+        self.0[key as usize] = if v == default { 0 } else { v };
+    }
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let mut result = Self::default();
+        if path.try_exists()? {
+            let data: BTreeMap<String, u16> = serde_json::from_slice(&std::fs::read(path)?)?;
+            for &key in Metric::ALL {
+                if !matches!(key, Metric::PipWidth | Metric::PipHeight)
+                    && let Some(v) = data.get(key.spec().0)
+                {
+                    result.set(key, *v);
+                }
+            }
+        }
+        Ok(result)
+    }
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let data: BTreeMap<_, _> = Metric::ALL
+            .iter()
+            .filter_map(|&key| {
+                let v = self.0[key as usize];
+                (v != 0).then_some((key.spec().0, v))
+            })
+            .collect();
+        if data.is_empty() {
+            if path.try_exists()? {
+                std::fs::remove_file(path)?;
+            }
+            return Ok(());
+        }
+        let dir = path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(&mut temp, &data)?;
+        temp.persist(path)?;
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bad_overrides_are_preserved_for_explicit_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dev.json");
+        std::fs::write(&file, b"{").unwrap();
+        assert!(Metrics::load(&file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{");
+    }
+    #[test]
+    fn reset_deletes_file_and_defaults_stay_implicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dev.json");
+        let mut m = Metrics::default();
+        m.set(Metric::Message, 20);
+        m.set(Metric::Preview, 12);
+        m.save(&file).unwrap();
+        assert_eq!(Metrics::load(&file).unwrap().get(Metric::Message), 20.);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("preview"));
+        Metrics::default().save(&file).unwrap();
+        assert!(!file.exists());
+    }
+}

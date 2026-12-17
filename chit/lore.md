@@ -8,6 +8,10 @@
 - Media capture and hardware encoding support both Wayland (XDG Desktop Portal + PipeWire) and X11 across AMD/Intel VA-API, NVIDIA NVENC, and Intel QSV, with four screen-share presets (`low`, `medium`, `high`, `original`), live `livekit 0.13` + E2EE (`AES-GCM`), `cpal` 48 kHz stereo audio I/O, and V4L2 webcam capture.
 - `webrtc-sys` (used by `livekit`) links Chromium's hermetic `libc++` and requires `CC=clang CXX=clang++` (Clang 21+) during Linux builds; `AppImage` bundles only non-excluded X11 capture extensions (`libXcomposite`, `libXdamage`, `libXfixes`, `libXext`, `libXrandr`, `libXrender`) plus private `libxkbcommon-x11` helpers.
 
+- Keep Dev visibility separate from numeric overrides. Store only changed values and delete the override file on reset so upgrades can change defaults.
+- Keep external image requests separate from authenticated attachments to prevent message authors receiving Seika credentials. Disabling automatic external loading must leave attachment previews available.
+- In one-to-one calls a short press stops the other screen share, while a 1.5-second hold ends the call. Group viewers only hide a share locally.
+
 ## Compatibility Workarounds
 
 - For E2EE screen sharing, use hardware H.264 or software VP9. WebRTC a6e4448 encrypts the AV1 OBU headers needed by the RTP packetizer. Re-enable encrypted AV1 only after an SDK upgrade passes a two-client decode test.
