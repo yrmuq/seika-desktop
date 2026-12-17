@@ -2228,12 +2228,14 @@ impl SeikaApp {
         }
     }
 
-    fn handle_mouse_up(&mut self, _ev: &MouseUpEvent) {
+    fn handle_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
         self.dragging_field = None;
         if self.dragging_color.take().is_some() {
             let _ = self.config.save();
         }
-        if self.dragging_slider.take().is_some() {
+        if let Some(slider) = self.dragging_slider.take() {
+            self.update_slider_from_pos(slider, ev.position);
+            cx.notify();
             let _ = self.config.save();
         }
         if self.resizing_sidebar {
@@ -4363,21 +4365,14 @@ impl Render for SeikaApp {
 
         let view = cx.entity();
         let focus_handle = self.focus_handle.clone();
+        let drag = cx.listener(|app, ev: &MouseMoveEvent, _, cx| app.handle_mouse_move(ev, cx));
+        let release = cx.listener(|app, ev: &MouseUpEvent, _, cx| app.handle_mouse_up(ev, cx));
 
         div()
             .size_full()
             .bg(pal.bg)
             .text_color(pal.text)
             .track_focus(&self.focus_handle)
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                this.handle_mouse_move(event, cx);
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseUpEvent, _, _| {
-                    this.handle_mouse_up(event);
-                }),
-            )
             .on_key_down(cx.listener(|this, event, _, cx| {
                 this.handle_key_down(event, cx);
             }))
@@ -4385,6 +4380,19 @@ impl Render for SeikaApp {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, cx| {
+                        // Modal cards and call popovers occlude the root hitbox during a drag.
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture {
+                                drag(ev, window, cx);
+                            }
+                        });
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture
+                                && ev.button == MouseButton::Left
+                            {
+                                release(ev, window, cx);
+                            }
+                        });
                         window.handle_input(
                             &focus_handle,
                             ElementInputHandler::new(bounds, view),
