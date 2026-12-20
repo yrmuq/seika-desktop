@@ -1,4 +1,6 @@
 use crate::app::hardware::Kind;
+#[path = "chat_ui.rs"]
+mod chat_ui;
 #[path = "device_ui.rs"]
 mod device_ui;
 use crate::metrics::Metric;
@@ -38,6 +40,7 @@ impl SeikaApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.prefs.focused = false;
+                    this.chat.clear_selection();
                     let mut dirty = this.hardware.menu.take().is_some();
                     if this.active_field != ActiveField::None {
                         this.active_field = ActiveField::None;
@@ -182,6 +185,12 @@ impl SeikaApp {
                         }),
                     ),
             );
+        }
+        if self.chat.popup.is_some() {
+            root = root.child(self.chat_popup(pal, cx));
+        }
+        if self.chat.gallery.is_some() {
+            root = root.child(self.gallery_overlay(cx));
         }
         if self.prefs.embedded {
             root = root.child(self.render_modal_overlay(ActiveModal::Settings, pal, cx));
@@ -815,6 +824,16 @@ impl SeikaApp {
             .min_w_0()
             .h_full()
             .bg(pal.chat_bg)
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                style
+                    .border_2()
+                    .border_color(pal.accent)
+                    .bg(pal.surface_alt)
+            })
+            .on_drop(cx.listener(|app, files: &gpui::ExternalPaths, _, cx| {
+                app.add_files(files.paths());
+                cx.notify();
+            }))
             .flex()
             .flex_col();
 
@@ -1061,7 +1080,7 @@ impl SeikaApp {
         if !(in_this_call && self.call_fullscreen) {
             container = container
                 .child(self.render_messages_feed(chat, pal, cx))
-                .child(self.render_composer(pal, cx));
+                .child(self.chat_tail(chat, pal, cx));
         }
 
         container
@@ -2411,6 +2430,7 @@ impl SeikaApp {
             return feed;
         }
 
+        self.chat.rows.borrow_mut().clear();
         for msg in &self.messages {
             if let Some(history) = &msg.call_history {
                 let stamp = history
@@ -2493,9 +2513,29 @@ impl SeikaApp {
                     "User".to_string()
                 }
             });
-            let time_str = format_hhmm(msg.created_at);
+            let mut time_str = format_hhmm(msg.created_at);
+            if msg.edited_at.is_some() {
+                time_str = format!("{} · {time_str}", self.i18n.t(293));
+            }
+            let message_id = msg.id;
 
             let mut bubble = div()
+                .when(
+                    self.chat.highlight.is_some_and(|(id, _)| id == message_id),
+                    |d| d.border_2().border_color(pal.accent),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |app, e: &MouseDownEvent, _, cx| {
+                        if app.chat.selection.id != message_id {
+                            app.chat.clear_selection();
+                        }
+                        app.chat.popup =
+                            Some(crate::app::chat::Popup::Message(e.position, message_id));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .max_w(px(560.0))
                 .px(px(14.0))
                 .py(px(9.0))
@@ -2542,6 +2582,34 @@ impl SeikaApp {
                 pal.bubble_in_muted
             };
 
+            if let Some(target) = msg.reply_to {
+                let quote = div()
+                    .id(SharedString::from(format!("reply-{message_id}")))
+                    .border_l_2()
+                    .border_color(bubble_text_color)
+                    .pl(px(8.))
+                    .py(px(2.))
+                    .max_w(px(410.))
+                    .text_size(px(pal.metrics.get(Metric::Preview)))
+                    .text_color(bubble_muted_color);
+                bubble = bubble.child(if let Some(q) = &msg.quote {
+                    quote
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_color(bubble_text_color)
+                                .child(q.name.clone()),
+                        )
+                        .child(div().truncate().child(q.text.clone()))
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.jump_to(target);
+                            cx.notify();
+                        }))
+                } else {
+                    quote.child(self.i18n.t(294).to_owned())
+                });
+            }
             let legacy_caption = matches!(msg.attachments.as_slice(), [file]
                 if msg.content.strip_prefix("Uploaded ") == Some(file.filename.as_str()));
             if !legacy_caption && !msg.content.trim().is_empty() {
@@ -2555,23 +2623,13 @@ impl SeikaApp {
             }
 
             for (index, att) in msg.attachments.iter().enumerate() {
-                if att.content_type.starts_with("image/")
-                    || matches!(
-                        att.filename
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or("")
-                            .to_ascii_lowercase()
-                            .as_str(),
-                        "png" | "jpg" | "jpeg" | "gif" | "webp"
-                    )
+                if (att.content_type.starts_with("image/")
+                    || crate::app::chat::is_photo(&att.filename))
+                    && let Some(tile) =
+                        self.photo_tile(att, format!("attached-{}-{index}", msg.id), pal, cx)
                 {
-                    bubble = bubble.child(self.preview(
-                        crate::preview::Source::File(att.id),
-                        format!("attached-{}-{index}", msg.id),
-                        &att.filename,
-                        cx,
-                    ));
+                    bubble = bubble.child(tile);
+                    continue;
                 }
                 let pending = self.downloading(att.id);
                 let mut download = div()
@@ -2778,7 +2836,7 @@ impl SeikaApp {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.attach_and_send_file();
+                        this.pick_files();
                         cx.notify();
                     }))
                     .child("+"),
@@ -2807,7 +2865,24 @@ impl SeikaApp {
                         this.send_current_message();
                         cx.notify();
                     }))
-                    .child(render_arrow_up_icon(pal.accent_text)),
+                    .aria_label(
+                        self.i18n
+                            .t(if self.busy() {
+                                311
+                            } else if self.chat.draft.edit.is_some() {
+                                83
+                            } else {
+                                302
+                            })
+                            .to_string(),
+                    )
+                    .when(self.busy(), |b| b.child("…"))
+                    .when(!self.busy() && self.chat.draft.edit.is_some(), |b| {
+                        b.text_color(pal.accent_text).child("✓")
+                    })
+                    .when(!self.busy() && self.chat.draft.edit.is_none(), |b| {
+                        b.child(render_arrow_up_icon(pal.accent_text))
+                    }),
             )
     }
 

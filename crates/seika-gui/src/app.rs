@@ -225,6 +225,8 @@ enum CallConnectResult {
 
 #[path = "activity.rs"]
 pub(crate) mod activity;
+#[path = "chat.rs"]
+pub(crate) mod chat;
 #[derive(Default)]
 pub(crate) struct CallUi {
     pub pending: Option<Uuid>,
@@ -347,6 +349,7 @@ pub struct SeikaApp {
     stop_result: Option<oneshot::Receiver<bool>>,
 
     // Drafts & modals
+    pub(crate) chat: chat::ChatUi,
     pub(crate) message_draft: String,
     pub(crate) new_group_name: String,
     pub(crate) new_group_mode: String,
@@ -461,6 +464,7 @@ impl SeikaApp {
                     .read_with(cx, |app, _| {
                         (
                             app.live_session.is_some()
+                                || app.chat.animating
                                 || app.prefs.repeat.is_some()
                                 || app.hardware.testing
                                 || app.hardware.editing,
@@ -481,6 +485,7 @@ impl SeikaApp {
                 let ok = this.update(cx, |app, cx| {
                     if app.poll_live_state()
                         | app.poll_screens(cx)
+                        | app.tick_chat()
                         | app.tick_activity()
                         | app.tick_caret()
                         | app.repeat_metric()
@@ -497,6 +502,7 @@ impl SeikaApp {
         })
         .detach();
 
+        cx.on_release(|app, _| app.save_chat()).detach();
         let app_init = Self {
             phone: Default::default(),
             activity: Default::default(),
@@ -595,6 +601,7 @@ impl SeikaApp {
             stop_hold: None,
             stop_result: None,
             pip_close_req: Arc::new(AtomicBool::new(false)),
+            chat: Default::default(),
             message_draft: String::new(),
             new_group_name: String::new(),
             new_group_mode: "owner".to_string(),
@@ -1000,7 +1007,9 @@ impl SeikaApp {
                 s.remote_stop_screen_requested = false;
             }
             self.call_snapshot.remote_stop_screen_requested = false;
-            self.stop_screen_sharing_now();
+            if self.in_direct_call() {
+                self.stop_screen_sharing_now();
+            }
             changed = true;
         }
 
@@ -1114,7 +1123,9 @@ impl SeikaApp {
                     if is_open {
                         if !self.messages.iter().any(|m| m.id == msg.id) {
                             self.messages.push(msg.clone());
-                            self.messages_scroll_handle.scroll_to_bottom();
+                            if !self.chat.away {
+                                self.follow_bottom();
+                            }
                         }
                         if let Some(user) = msg.sender_user_id {
                             self.activity.typing.remove(&(msg.chat_id, user));
@@ -1124,11 +1135,29 @@ impl SeikaApp {
                 }
             }
             "message.updated" => {
-                if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload)
-                    && let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg.id)
+                if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
+                    self.update_message(msg);
+                }
+            }
+            "message.deleted" => {
+                if let (Ok(chat), Ok(id)) = (
+                    serde_json::from_value(ev.payload["chat_id"].clone()),
+                    serde_json::from_value(ev.payload["id"].clone()),
+                ) {
+                    self.remove_message(chat, id);
+                }
+            }
+            "call.stop_screen" => {
+                if let Some(call) = &self.active_call
+                    && ev.payload["call_id"] == call.call_id.to_string()
+                    && ev.payload["chat_id"] == call.chat_id.to_string()
+                    && self
+                        .chats
+                        .iter()
+                        .any(|c| c.id == call.chat_id && c.kind == "direct")
+                    && self.call_snapshot.screen_sharing
                 {
-                    existing.content = msg.content;
-                    existing.buttons = msg.buttons;
+                    self.stop_screen_sharing_now();
                 }
             }
             "chat.created" | "chat.updated" | "chat.member_joined" | "chat.member_left" => {
@@ -1305,14 +1334,22 @@ impl SeikaApp {
         }
     }
 
+    fn in_direct_call(&self) -> bool {
+        self.active_call.as_ref().is_some_and(|call| {
+            self.chats
+                .iter()
+                .any(|c| c.id == call.chat_id && c.kind == "direct")
+        })
+    }
+
     pub(crate) fn stop_target(&self) -> Option<&str> {
-        let [peer] = self.call_snapshot.participants.as_slice() else {
+        if !self.in_direct_call() {
             return None;
-        };
+        }
         self.video_tiles
             .values()
-            .any(|t| t.is_screen && t.id.strip_suffix(":screen") == Some(peer.identity.as_str()))
-            .then_some(peer.identity.as_str())
+            .find(|t| t.is_screen && !t.id.starts_with("local:"))
+            .and_then(|t| t.id.strip_suffix(":screen"))
     }
 
     fn poll_screens(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1363,16 +1400,54 @@ impl SeikaApp {
         if let Some(session_arc) = self.live_session.clone() {
             let (tx, rx) = oneshot::channel();
             self.stop_result = Some(rx);
+            let direct = self.in_direct_call();
+            let fallback = self
+                .client
+                .clone()
+                .zip(self.active_call.as_ref().map(|c| (c.chat_id, c.call_id)))
+                .zip(Uuid::parse_str(&sender_identity).ok());
+            let frames = self.call_frames_shared.clone();
             self.rt.spawn(async move {
-                let mut guard = session_arc.lock().await;
-                if let Some(session) = guard.as_mut() {
-                    let _ = tx.send(
+                let sent = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut guard = session_arc.lock().await;
+                    if let Some(session) = guard.as_mut() {
                         session
-                            .stop_or_hide_remote_screen(&sender_identity)
+                            .stop_or_hide_remote_screen(&sender_identity, direct)
                             .await
-                            .is_ok(),
-                    );
+                            .is_ok()
+                    } else {
+                        false
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                if !direct {
+                    let _ = tx.send(sent);
+                    return;
                 }
+                let key = format!("{sender_identity}:screen");
+                let still_visible = || {
+                    frames
+                        .as_ref()
+                        .and_then(|f| f.lock().ok())
+                        .is_some_and(|f| f.contains_key(&key))
+                };
+                for tick in 0..40 {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    if !still_visible() {
+                        let _ = tx.send(true);
+                        return;
+                    }
+                    if tick == if sent { 7 } else { 0 }
+                        && let Some(((client, (chat, call)), user)) = &fallback
+                    {
+                        let _ = client.stop_screen(*chat, *call, *user).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let _ = tx.send(!still_visible());
             });
         }
     }
@@ -1667,6 +1742,9 @@ impl SeikaApp {
     }
 
     fn sync_active_field(&mut self) {
+        if self.active_field == ActiveField::MessageDraft {
+            self.save_chat();
+        }
         match self.active_field {
             ActiveField::Number(key) => {
                 let Some(v) = self.numbers.get(&key).and_then(|v| v.parse::<u16>().ok()) else {
@@ -1796,6 +1874,22 @@ impl SeikaApp {
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
 
+        if self.chat.gallery.is_some() && !self.prefs.focused {
+            match key {
+                "escape" => self.close_photo(),
+                "left" => self.next_photo(false),
+                "right" => self.next_photo(true),
+                _ => {}
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.chat.popup.is_some() && key == "escape" {
+            self.chat.popup = None;
+            cx.notify();
+            return;
+        }
         if ctrl && (key == "a" || key == "ф") {
             let field = self.active_field;
             if field != ActiveField::None {
@@ -1813,18 +1907,16 @@ impl SeikaApp {
             return;
         }
         if ctrl && (key == "v" || key == "м") {
-            self.ensure_composer_focused_for_typing();
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                self.insert_text_at_cursor(text.trim_end_matches(['\r', '\n']));
-                cx.notify();
-            }
+            self.paste(cx);
+            cx.notify();
             cx.stop_propagation();
             return;
         }
         if ctrl && (key == "c" || key == "с") {
-            if let Some(copied) = self.selected_or_all_copyable()
+            if let Some(copied) = self
+                .chat
+                .selected()
+                .or_else(|| self.selected_or_all_copyable())
                 && !copied.is_empty()
             {
                 cx.write_to_clipboard(ClipboardItem::new_string(copied));
@@ -1929,6 +2021,8 @@ impl SeikaApp {
                     } else {
                         self.exit_settings_page();
                     }
+                } else if self.chat.draft.edit.is_some() || self.chat.draft.reply.is_some() {
+                    self.cancel_context();
                 } else if self.pending_confirm.is_some() {
                     self.pending_confirm = None;
                 } else if self.editing_inline.is_some() {
@@ -1968,7 +2062,8 @@ impl SeikaApp {
                     ActiveField::ColorPickerHex => self.close_color_picker(),
                     ActiveField::None
                         if self.can_auto_focus_composer()
-                            && !self.message_draft.trim().is_empty() =>
+                            && (!self.message_draft.trim().is_empty()
+                                || !self.chat.draft.files.is_empty()) =>
                     {
                         self.send_current_message();
                     }
@@ -2067,6 +2162,7 @@ impl SeikaApp {
     }
 
     fn insert_text_at_cursor(&mut self, text: &str) {
+        self.chat.clear_selection();
         if matches!(self.active_field, ActiveField::Number(_))
             && (!text.bytes().all(|c| c.is_ascii_digit()) || text.len() > 4)
         {
@@ -2297,6 +2393,19 @@ impl SeikaApp {
     }
 
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.drag_photo(ev) {
+            cx.notify();
+            return;
+        }
+        if self.chat.selection.dragging {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.chat.drag_text(ev.position);
+            } else {
+                self.chat.selection.dragging = false;
+            }
+            cx.notify();
+            return;
+        }
         if self.drag_crop(ev) {
             cx.notify();
             return;
@@ -2377,6 +2486,10 @@ impl SeikaApp {
     }
 
     fn handle_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        self.chat.selection.dragging = false;
+        if let Some(g) = self.chat.gallery.as_mut() {
+            g.drag = None;
+        }
         self.prefs.drag = None;
         self.prefs.repeat = None;
         self.end_crop();
@@ -2428,6 +2541,9 @@ impl SeikaApp {
     }
 
     fn active_input_mut(&mut self) -> Option<&mut String> {
+        if self.active_field == ActiveField::MessageDraft && self.busy() {
+            return None;
+        }
         match self.active_field {
             ActiveField::ServerUrl => Some(&mut self.server_url_input),
             ActiveField::Username => Some(&mut self.username_input),
@@ -2603,7 +2719,9 @@ impl SeikaApp {
     }
 
     pub(crate) fn select_chat(&mut self, chat_id: Uuid) {
+        self.error_banner = None;
         if self.selected_chat_id != Some(chat_id) {
+            self.open_chat_state(chat_id);
             self.rich = Default::default();
             self.previews.clear(&mut self.retired_images);
         }
@@ -2616,7 +2734,6 @@ impl SeikaApp {
         self.open_settings_dropdown = None;
         self.call_popover = None;
         self.show_owner_leave_prompt = false;
-        self.error_banner = None;
         self.activity.read = None;
         self.messages.clear();
         self.refresh_selected_chat();
@@ -2628,46 +2745,9 @@ impl SeikaApp {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
-        if let Ok(msgs) = self.rt.block_on(client.list_messages(chat_id)) {
-            self.messages = msgs;
-            self.messages_scroll_handle.scroll_to_bottom();
-        }
+        self.reload_messages(&client, chat_id);
         if let Ok(votes) = self.rt.block_on(client.list_votes(chat_id)) {
             self.votes = votes;
-        }
-    }
-
-    pub(crate) fn send_current_message(&mut self) {
-        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
-            return;
-        };
-        let text = self.message_draft.trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        match self.rt.block_on(client.send_message(chat_id, &text)) {
-            Ok(msg) => {
-                self.message_draft.clear();
-                self.finish_typing(chat_id);
-                self.input_selections
-                    .insert(ActiveField::MessageDraft, FieldSelection::caret(0));
-                if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) {
-                    chat.last_call_history = None;
-                    chat.last_message_preview = Some(text.chars().take(80).collect());
-                    chat.last_message_at = Some(msg.created_at);
-                    chat.unread_count = 0;
-                }
-                if !self.messages.iter().any(|m| m.id == msg.id) {
-                    self.messages.push(msg);
-                    self.messages_scroll_handle.scroll_to_bottom();
-                }
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
         }
     }
 
@@ -2696,45 +2776,6 @@ impl SeikaApp {
         self.rt.spawn(async move {
             let _ = tx.send(client.download_file(id, size, &path).await);
         });
-    }
-
-    pub(crate) fn attach_and_send_file(&mut self) {
-        let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
-            return;
-        };
-        let Some(path) = rfd::FileDialog::new().pick_file() else {
-            return;
-        };
-        match self.rt.block_on(client.upload_file(chat_id, &path)) {
-            Ok(att) => {
-                let caption = self.message_draft.trim();
-                match self.rt.block_on(client.send_message_with_attachments(
-                    chat_id,
-                    caption,
-                    &[att.id],
-                )) {
-                    Ok(msg) => {
-                        self.message_draft.clear();
-                        self.finish_typing(chat_id);
-                        if !self.messages.iter().any(|m| m.id == msg.id) {
-                            self.messages.push(msg);
-                        }
-                    }
-                    Err(e) => {
-                        self.error_banner = Some(
-                            self.i18n
-                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
     }
 
     pub(crate) fn load_my_avatar(&mut self) {
@@ -3920,6 +3961,10 @@ impl SeikaApp {
         self.retired_images
             .extend(self.activity.avatars.drain().map(|(_, v)| v));
         self.activity = Default::default();
+        self.save_chat();
+        self.chat = Default::default();
+        self.message_draft.clear();
+        self.selected_chat_id = None;
         self.chats.clear();
         self.rich = Default::default();
         self.previews.clear(&mut self.retired_images);
@@ -4052,7 +4097,14 @@ impl SeikaApp {
         let sel_start_byte = to_byte(sel_start_chars);
         let sel_end_byte = to_byte(sel_end_chars);
         let geometries = self.input_geometries.clone();
-        let text_color = pal.text;
+        let text_color = if let ActiveField::Number(k) = field
+            && !matches!(k, Metric::PipWidth | Metric::PipHeight)
+            && self.metrics.get(k) as u16 != k.spec().1
+        {
+            pal.accent
+        } else {
+            pal.text
+        };
         let muted_color = pal.muted;
         let accent_color = pal.accent;
 
@@ -4071,11 +4123,25 @@ impl SeikaApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.chat.clear_selection();
                     this.handle_input_mouse_down(field, ev, window, cx);
                     cx.stop_propagation();
                 }),
             );
 
+        if field == ActiveField::MessageDraft {
+            box_el = box_el.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|app, ev: &MouseDownEvent, _, cx| {
+                    if app.active_field != ActiveField::MessageDraft {
+                        app.select_field_end(ActiveField::MessageDraft);
+                    }
+                    app.chat.popup = Some(chat::Popup::Paste(ev.position));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        }
         if !borderless {
             box_el = box_el
                 .border_2()
@@ -4587,6 +4653,9 @@ impl EntityInputHandler for SeikaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.chat.gallery.is_some() && !self.prefs.focused {
+            return;
+        }
         self.reset_caret();
         let cleaned = text.trim_end_matches(['\r', '\n']);
         if !cleaned.is_empty() {
@@ -4604,6 +4673,9 @@ impl EntityInputHandler for SeikaApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.chat.gallery.is_some() && !self.prefs.focused {
+            return;
+        }
         self.reset_caret();
         let cleaned = new_text.trim_end_matches(['\r', '\n']);
         if !cleaned.is_empty() {

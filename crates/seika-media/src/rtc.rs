@@ -360,6 +360,24 @@ mod live {
         rhs.parse::<u32>().ok().filter(|&pid| pid > 0)
     }
 
+    #[derive(Default)]
+    struct VideoTasks(HashMap<String, (TrackSid, JoinHandle<()>)>);
+    impl VideoTasks {
+        async fn stop(&mut self, key: &str) {
+            if let Some((_, task)) = self.0.remove(key) {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
+    impl Drop for VideoTasks {
+        fn drop(&mut self) {
+            for (_, task) in self.0.values() {
+                task.abort();
+            }
+        }
+    }
+
     pub struct LiveCallSession {
         room: Arc<Room>,
         room_events_task: JoinHandle<()>,
@@ -489,6 +507,7 @@ mod live {
                 }
             });
             let room_events_task = tokio::spawn(async move {
+                let mut videos = VideoTasks::default();
                 while let Some(event) = events.recv().await {
                     match event {
                         RoomEvent::Reconnected => relay.send_modify(|_| {}),
@@ -518,6 +537,8 @@ mod live {
                         RoomEvent::ParticipantDisconnected(p) => {
                             let id = p.identity().0.clone();
                             let prefix = format!("{id}:");
+                            videos.stop(&format!("{id}:screen")).await;
+                            videos.stop(&format!("{id}:cam")).await;
                             if let Ok(mut s) = ev_snapshot.lock() {
                                 s.participants.retain(|x| x.identity != id);
                                 s.hidden_screen_senders.retain(|x| x != &id);
@@ -721,7 +742,9 @@ mod live {
                                     let mut stream =
                                         NativeVideoStream::new(video_track.rtc_track());
                                     let frames_ref = ev_frames.clone();
-                                    tokio::spawn(async move {
+                                    let video_key = key.clone();
+                                    videos.stop(&key).await;
+                                    let worker = tokio::spawn(async move {
                                         while let Some(frame) = stream.next().await {
                                             let i420 = frame.buffer.to_i420();
                                             let w = i420.width();
@@ -764,6 +787,7 @@ mod live {
                                             map.remove(&key);
                                         }
                                     });
+                                    videos.0.insert(video_key, (publication.sid(), worker));
                                 }
                             }
                         }
@@ -771,9 +795,32 @@ mod live {
                             publication,
                             participant,
                             ..
+                        }
+                        | RoomEvent::TrackUnpublished {
+                            publication,
+                            participant,
                         } => {
                             let pid = participant.identity().0.clone();
                             let source = publication.source();
+                            if matches!(source, TrackSource::Screenshare | TrackSource::Camera) {
+                                let key = format!(
+                                    "{pid}:{}",
+                                    if source == TrackSource::Screenshare {
+                                        "screen"
+                                    } else {
+                                        "cam"
+                                    }
+                                );
+                                if videos
+                                    .0
+                                    .get(&key)
+                                    .is_some_and(|(sid, _)| sid != &publication.sid())
+                                {
+                                    continue;
+                                }
+                                // A final decoded frame must not recreate a removed screen or PiP.
+                                videos.stop(&key).await;
+                            }
                             let audio_key = format!("{pid}:{}", publication.sid());
                             if let Ok(mut tasks) = ev_audio_tasks.lock()
                                 && let Some(handle) = tasks.remove(&audio_key)
@@ -983,15 +1030,15 @@ mod live {
         }
 
         /// Stops or hides a remote participant's screen share:
-        /// - In a 2-person call (<= 1 remote participant), sends a reliable control packet asking
+        /// - In a direct call, sends a reliable control packet asking
         ///   the sharer to stop their screen share too.
-        /// - In a >2-person call, unsubscribes locally for this viewer only (can be resumed anytime).
+        /// - In a group call, unsubscribes locally for this viewer only (can be resumed anytime).
         pub async fn stop_or_hide_remote_screen(
             &mut self,
             sender_identity: &str,
+            direct: bool,
         ) -> Result<bool, String> {
-            let remote_count = self.room.remote_participants().len();
-            if remote_count <= 1 {
+            if direct {
                 let packet = DataPacket {
                     payload: b"seika:stop_screen".to_vec(),
                     topic: Some("seika-ctrl".to_string()),
@@ -1113,6 +1160,11 @@ mod live {
             )
             .await?;
 
+            // The remote peer can request a stop while system audio is still starting.
+            self.screen_handle = Some(video_handle);
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.screen_sharing = true;
+            }
             let mut audio_active = false;
             let mut audio_warning: Option<String> = None;
             if req.capture_audio {
@@ -1134,9 +1186,7 @@ mod live {
                 }
             }
 
-            self.screen_handle = Some(video_handle);
             if let Ok(mut s) = self.snapshot.lock() {
-                s.screen_sharing = true;
                 s.screen_audio_enabled = audio_active;
                 s.screen_mode = req.mode;
                 s.active_preset = req.preset;
@@ -3063,6 +3113,7 @@ mod stub {
         pub async fn stop_or_hide_remote_screen(
             &mut self,
             sender_identity: &str,
+            _direct: bool,
         ) -> Result<bool, String> {
             if let Ok(mut s) = self.snapshot.lock()
                 && !s

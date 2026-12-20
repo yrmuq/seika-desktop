@@ -6182,6 +6182,7 @@ dependencies = [
  "scraper",
  "seika-core",
  "seika-media",
+ "serde",
  "serde_json",
  "smallvec",
  "syntect",

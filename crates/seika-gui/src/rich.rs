@@ -10,8 +10,9 @@ use std::{
 use ego_tree::NodeRef;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveText, ParentElement, Rgba,
-    SharedString, StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, px, rgb,
+    Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement, InteractiveText,
+    MouseButton, MouseDownEvent, ParentElement, Rgba, SharedString, StrikethroughStyle, Styled,
+    StyledText, UnderlineStyle, div, px, rgb,
 };
 use pulldown_cmark::{Event, Options, Parser, html};
 use scraper::{ElementRef, Html, Node};
@@ -35,6 +36,7 @@ struct Style {
     indent: u8,
     heading: u8,
     code: bool,
+    literal: bool,
     size: Option<u8>,
 }
 #[derive(Default)]
@@ -47,6 +49,45 @@ struct Line {
 }
 impl Line {
     fn push(&mut self, text: &str, style: &Style) {
+        if style.code
+            || style.literal
+            || style.link.is_some()
+            || !text.contains('.') && !text.contains("://")
+        {
+            self.span(text, style);
+            return;
+        }
+        for token in text.split_inclusive(char::is_whitespace) {
+            let clean = token
+                .trim()
+                .trim_start_matches(['(', '[', '{', '«', '"'])
+                .trim_end_matches([',', '.', '!', '?', ';', ':', '»', '"', ']', '}']);
+            let excess = clean
+                .matches(')')
+                .count()
+                .saturating_sub(clean.matches('(').count());
+            let suffix = (clean.len() - clean.trim_end_matches(')').len()).min(excess);
+            let last = &clean[..clean.len() - suffix];
+            let lower = last.to_ascii_lowercase();
+            let url = if lower.starts_with("www.") {
+                web_url(&format!("https://{last}"))
+            } else {
+                web_url(last)
+            };
+            if let Some(url) = url {
+                let p = token.find(last).unwrap_or_default();
+                self.span(&token[..p], style);
+                let mut link = style.clone();
+                link.link = Some(url.into());
+                link.highlight.underline = Some(UnderlineStyle::default());
+                self.span(last, &link);
+                self.span(&token[p + last.len()..], style);
+            } else {
+                self.span(token, style);
+            }
+        }
+    }
+    fn span(&mut self, text: &str, style: &Style) {
         if text.is_empty() {
             return;
         }
@@ -171,7 +212,7 @@ impl Document {
             if self.line.text.is_empty() && t.trim().is_empty() {
                 return;
             }
-            if style.code || !t.contains("||") {
+            if style.code || style.literal || !t.contains("||") {
                 style.spoiler |= self.in_spoiler;
                 self.line.push(t, &style);
             } else {
@@ -232,6 +273,7 @@ impl Document {
                 style.highlight.font_weight = Some(FontWeight::BOLD);
             }
             "code" | "kbd" | "samp" => {
+                style.literal = true;
                 style.highlight.background_color = Some(gpui::rgba(0x80808045).into())
             }
             "pre" => {
@@ -308,6 +350,7 @@ impl Document {
                 return;
             }
             "a" => {
+                style.literal = true;
                 style.link = el.attr("href").and_then(web_url).map(Into::into);
                 if style.link.is_some() {
                     style.highlight.underline = Some(UnderlineStyle::default());
@@ -434,6 +477,7 @@ impl SeikaApp {
         if cached.pending.is_some() {
             return body.child("…");
         }
+        let mut rows = Vec::new();
         for (i, line) in cached.rows.iter().enumerate() {
             let key = format!("message-{id}-{i}");
             if let Some((url, alt)) = &line.image {
@@ -476,14 +520,67 @@ impl SeikaApp {
                 } else {
                     text.push_str(&line.text[range.clone()]);
                     if let Some(url) = &style.link {
+                        h.color = Some(pal.accent.into());
                         actions.push((range.start, Some(url.clone())));
                         ranges.push(start..text.len());
                     }
                 }
                 highlights.push((start..text.len(), h));
             }
-            let styled = StyledText::new(text).with_highlights(highlights);
+            let selection = self.chat.selection.range(id, i, text.len());
+            if !selection.is_empty()
+                && text.is_char_boundary(selection.start)
+                && text.is_char_boundary(selection.end)
+            {
+                let mut styled = Vec::new();
+                for (range, h) in highlights {
+                    let a = selection.start.clamp(range.start, range.end);
+                    let b = selection.end.clamp(range.start, range.end);
+                    if range.start < a {
+                        styled.push((range.start..a, h));
+                    }
+                    if a < b {
+                        styled.push((
+                            a..b,
+                            HighlightStyle {
+                                background_color: Some(pal.accent.into()),
+                                color: Some(pal.accent_text.into()),
+                                ..h
+                            },
+                        ));
+                    }
+                    if b < range.end {
+                        styled.push((b..range.end, h));
+                    }
+                }
+                highlights = styled;
+            }
+            let styled = StyledText::new(text.clone()).with_highlights(highlights);
+            let layout = styled.layout().clone();
+            rows.push(crate::app::chat::TextRow {
+                line: i,
+                text,
+                layout: layout.clone(),
+            });
             let block = div()
+                .cursor_text()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                        let index = layout
+                            .index_for_position(ev.position)
+                            .unwrap_or_else(|ix| ix);
+                        app.active_field = crate::app::ActiveField::None;
+                        app.chat.selection = crate::app::chat::Selection {
+                            id,
+                            start: (i, index),
+                            end: (i, index),
+                            dragging: true,
+                        };
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .max_w(px(532.))
                 .text_size(px(size))
                 .pl(px(f32::from(first.indent.min(8)) * 12.))
@@ -504,6 +601,12 @@ impl SeikaApp {
                     InteractiveText::new(SharedString::from(key), styled).on_click(
                         ranges,
                         move |index, _, cx| {
+                            if this
+                                .upgrade()
+                                .is_none_or(|app| app.read(cx).chat.selected().is_some())
+                            {
+                                return;
+                            }
                             let (start, action) = &actions[index];
                             if let Some(link) = action {
                                 cx.open_url(link);
@@ -518,6 +621,7 @@ impl SeikaApp {
                 ));
             }
         }
+        self.chat.rows.borrow_mut().insert(id, rows);
         body
     }
 }
@@ -544,6 +648,23 @@ mod tests {
                 .spans
                 .iter()
                 .any(|(_, s)| s.highlight.font_weight.is_some())
+        );
+    }
+    #[test]
+    fn automatic_links_preserve_text_and_ignore_code() {
+        let lines =
+            parse("Сайт (https://example.org/x_(y)), www.example.org. `https://example.org/code`");
+        let links: Vec<_> = lines[0]
+            .spans
+            .iter()
+            .filter_map(|(range, style)| style.link.as_ref().map(|_| &lines[0].text[range.clone()]))
+            .collect();
+        assert_eq!(links, ["https://example.org/x_(y)", "www.example.org"]);
+        assert!(
+            parse("file:///etc/hosts javascript:alert(1)")[0]
+                .spans
+                .iter()
+                .all(|(_, s)| s.link.is_none())
         );
     }
     #[test]

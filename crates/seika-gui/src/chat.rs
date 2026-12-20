@@ -1,0 +1,838 @@
+use super::*;
+use crate::preview::{Gallery, Source};
+use gpui::{ClipboardEntry, TextLayout};
+use seika_core::models::{MessageAttachment, Quote};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::Path;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) enum File {
+    Local(PathBuf),
+    Pasted(Uuid, String),
+    Remote(MessageAttachment),
+}
+impl File {
+    fn path(&self, dir: &Path) -> Option<PathBuf> {
+        match self {
+            Self::Local(path) => Some(path.clone()),
+            Self::Pasted(id, ext) if ["png", "jpg", "webp", "gif"].contains(&ext.as_str()) => {
+                Some(dir.join(format!("{id}.{ext}")))
+            }
+            _ => None,
+        }
+    }
+    pub fn details(&self, dir: &Path) -> (String, i64, Option<Source>) {
+        if let Self::Remote(att) = self {
+            return (
+                att.filename.clone(),
+                att.size_bytes,
+                is_photo(&att.filename).then_some(Source::File(att.id)),
+            );
+        }
+        let path = self.path(dir).unwrap_or_default();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let bytes = path.metadata().map_or(0, |m| m.len() as i64);
+        let source = is_photo(&name).then_some(Source::Local(path));
+        (name, bytes, source)
+    }
+}
+pub(crate) fn is_photo(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp"
+        )
+    })
+}
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+pub(crate) struct Draft {
+    pub text: String,
+    pub files: Vec<File>,
+    pub reply: Option<Uuid>,
+    pub edit: Option<Uuid>,
+    pub original: Option<Box<Draft>>,
+}
+#[derive(Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
+struct Anchor {
+    id: Uuid,
+    offset: f32,
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    draft: Draft,
+    anchor: Option<Anchor>,
+}
+fn persist(path: &Path, state: &Saved) -> io::Result<()> {
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, state)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+pub(crate) enum Popup {
+    Paste(Point<Pixels>),
+    Message(Point<Pixels>, Uuid),
+    Delete(Uuid),
+}
+pub(crate) struct TextRow {
+    pub line: usize,
+    pub text: String,
+    pub layout: TextLayout,
+}
+#[derive(Default)]
+pub(crate) struct Selection {
+    pub id: Uuid,
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    pub dragging: bool,
+}
+impl Selection {
+    pub fn range(&self, id: Uuid, row: usize, len: usize) -> Range<usize> {
+        let lo = self.start.min(self.end);
+        let hi = self.start.max(self.end);
+        if id != self.id || row < lo.0 || row > hi.0 {
+            return 0..0;
+        }
+        let from = if row == lo.0 { lo.1.min(len) } else { 0 };
+        let to = if row == hi.0 { hi.1.min(len) } else { len };
+        from..to
+    }
+}
+#[derive(Default)]
+pub(crate) struct ChatUi {
+    pub popup: Option<Popup>,
+    pub gallery: Option<Gallery>,
+    pub draft: Draft,
+    pub dir: PathBuf,
+    path: Option<PathBuf>,
+    anchor: Option<Anchor>,
+    pub away: bool,
+    pub highlight: Option<(Uuid, Instant)>,
+    pub animating: bool,
+    restore: bool,
+    last_position: Option<Pixels>,
+    last_save: Option<Instant>,
+    dirty: bool,
+    more: bool,
+    pub rows: RefCell<HashMap<Uuid, Vec<TextRow>>>,
+    pub selection: Selection,
+    pub pending: HashMap<Uuid, oneshot::Receiver<Result<ChatMessage, String>>>,
+}
+impl ChatUi {
+    pub fn selected(&self) -> Option<String> {
+        let rows = self.rows.borrow();
+        let s = &self.selection;
+        if s.start == s.end {
+            return None;
+        }
+        let result = rows
+            .get(&s.id)?
+            .iter()
+            .filter_map(|row| {
+                let range = s.range(s.id, row.line, row.text.len());
+                (!range.is_empty()).then(|| row.text.get(range)).flatten()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!result.is_empty()).then_some(result)
+    }
+    pub fn drag_text(&mut self, point: Point<Pixels>) {
+        let s = &mut self.selection;
+        let rows = self.rows.borrow();
+        if let Some(lines) = rows.get(&s.id)
+            && let Some(row) = lines
+                .iter()
+                .find(|r| r.layout.bounds().bottom() >= point.y)
+                .or_else(|| lines.last())
+        {
+            let at = row.layout.index_for_position(point).unwrap_or_else(|i| i);
+            s.end = (row.line, at);
+        }
+    }
+    pub fn clear_selection(&mut self) {
+        self.selection = Selection::default();
+    }
+}
+
+impl SeikaApp {
+    pub(crate) fn save_chat(&mut self) {
+        let Some(path) = &self.chat.path else { return };
+        self.chat.draft.text.clone_from(&self.message_draft);
+        let state = Saved {
+            draft: self.chat.draft.clone(),
+            anchor: self.chat.anchor,
+        };
+        if persist(path, &state).is_err() {
+            self.error_banner = Some(format!("[SEIKA-DESK-5006] {}", self.i18n.t(299)));
+        }
+        self.chat.last_save = Some(Instant::now());
+        self.chat.dirty = false;
+    }
+
+    pub(super) fn open_chat_state(&mut self, id: Uuid) {
+        self.save_chat();
+        self.close_photo();
+        let pending = std::mem::take(&mut self.chat.pending);
+        self.chat = ChatUi {
+            pending,
+            ..Default::default()
+        };
+        self.message_draft.clear();
+        self.messages_scroll_handle = ScrollHandle::new();
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let mut dir = AppConfig::config_path().with_file_name("chats");
+        dir.push(session.user.id.to_string());
+        dir.push(id.to_string());
+        let path = dir.join("draft.json");
+        self.chat.dir = dir;
+        let saved = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<Saved>(&bytes).ok(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Saved::default()),
+            _ => None,
+        };
+        let Some(saved) = saved else {
+            self.error_banner = Some(format!("[SEIKA-DESK-5007] {}", self.i18n.t(306)));
+            return;
+        };
+        self.chat.path = Some(path);
+        self.chat.anchor = saved.anchor;
+        self.chat.draft = saved.draft;
+        self.message_draft.clone_from(&self.chat.draft.text);
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.selected_chat_id
+            .is_some_and(|id| self.chat.pending.contains_key(&id))
+    }
+    pub(crate) fn add_files(&mut self, paths: &[PathBuf]) {
+        if self.busy() || self.selected_chat_id.is_none() {
+            return;
+        }
+        for path in paths {
+            if path.is_file() {
+                if !self
+                    .chat
+                    .draft
+                    .files
+                    .iter()
+                    .any(|file| matches!(file,File::Local(p) if p==path))
+                {
+                    self.chat.draft.files.push(File::Local(path.clone()));
+                }
+            } else {
+                self.error_banner = Some(format!("[SEIKA-DESK-5008] {}", self.i18n.t(300)));
+            }
+        }
+        self.select_field_end(ActiveField::MessageDraft);
+        self.save_chat();
+    }
+    pub(crate) fn pick_files(&mut self) {
+        if !self.busy()
+            && let Some(paths) = rfd::FileDialog::new().pick_files()
+        {
+            self.add_files(&paths);
+        }
+    }
+    pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
+        self.chat.popup = None;
+        self.ensure_composer_focused_for_typing();
+        let item = cx.read_from_clipboard();
+        if self.active_field == ActiveField::MessageDraft
+            && !self.busy()
+            && (item.is_none()
+                || item
+                    .as_ref()
+                    .and_then(|i| i.text())
+                    .is_some_and(|s| s.starts_with('/')))
+            && let Some(paths) = native_file_list(self.is_wayland_session())
+        {
+            self.add_files(&paths);
+            return;
+        }
+        let Some(item) = item else {
+            return;
+        };
+        if self.active_field == ActiveField::MessageDraft {
+            if self.busy() {
+                return;
+            }
+            for entry in item.entries() {
+                match entry {
+                    ClipboardEntry::ExternalPaths(p) => {
+                        self.add_files(p.paths());
+                        return;
+                    }
+                    ClipboardEntry::Image(img) => {
+                        if self.paste_image(&img.bytes).is_err() {
+                            self.error_banner =
+                                Some(format!("[SEIKA-DESK-5008] {}", self.i18n.t(300)));
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(text) = item.text() {
+            if self.active_field == ActiveField::MessageDraft
+                && let Some(paths) = file_urls(&text)
+            {
+                self.add_files(&paths);
+                return;
+            }
+            self.insert_text_at_cursor(text.trim_end_matches(['\r', '\n']));
+        }
+    }
+    fn paste_image(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let ext = match image::guess_format(bytes) {
+            Ok(image::ImageFormat::Png) => "png",
+            Ok(image::ImageFormat::Jpeg) => "jpg",
+            Ok(image::ImageFormat::Gif) => "gif",
+            Ok(image::ImageFormat::WebP) => "webp",
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let file = File::Pasted(Uuid::now_v7(), ext.into());
+        let dir = &self.chat.dir;
+        std::fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        use std::io::Write;
+        tmp.write_all(bytes)?;
+        tmp.persist(file.path(dir).unwrap())?;
+        self.chat.draft.files.push(file);
+        self.save_chat();
+        Ok(())
+    }
+    pub(crate) fn remove_file(&mut self, i: usize) {
+        if self.busy() || i >= self.chat.draft.files.len() {
+            return;
+        }
+        let removed = self.chat.draft.files.remove(i);
+        self.save_chat();
+        cleanup(&self.chat.dir, &[removed]);
+    }
+    pub(crate) fn compose_for(&mut self, id: Uuid, edit: bool) {
+        if self.busy() {
+            return;
+        }
+        let Some(msg) = self.messages.iter().find(|m| m.id == id).cloned() else {
+            return;
+        };
+        if self.chat.draft.edit.is_some() {
+            self.cancel_context();
+        }
+        if edit {
+            self.chat.draft.text.clone_from(&self.message_draft);
+            let original = Box::new(std::mem::take(&mut self.chat.draft));
+            self.message_draft = msg.content;
+            self.chat.draft = Draft {
+                edit: Some(id),
+                files: msg.attachments.into_iter().map(File::Remote).collect(),
+                original: Some(original),
+                ..Default::default()
+            };
+        } else {
+            self.chat.draft.reply = Some(id);
+        }
+        self.select_field_end(ActiveField::MessageDraft);
+        self.save_chat();
+    }
+    pub(crate) fn cancel_context(&mut self) {
+        if self.busy() {
+            return;
+        }
+        if let Some(original) = self.chat.draft.original.take() {
+            cleanup(&self.chat.dir, &self.chat.draft.files);
+            self.chat.draft = *original;
+            self.message_draft.clone_from(&self.chat.draft.text);
+        } else {
+            self.chat.draft.reply = None;
+        }
+        self.save_chat();
+        self.select_field_end(ActiveField::MessageDraft);
+    }
+
+    pub(crate) fn send_current_message(&mut self) {
+        let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        if self.busy() || (self.message_draft.trim().is_empty() && self.chat.draft.files.is_empty())
+        {
+            return;
+        }
+        self.save_chat();
+        let mut draft = self.chat.draft.clone();
+        draft.text.clone_from(&self.message_draft);
+        let dir = self.chat.dir.clone();
+        let (tx, rx) = oneshot::channel();
+        self.chat.pending.insert(chat, rx);
+        self.finish_typing(chat);
+        self.rt.spawn(async move {
+            let result = async {
+                let mut ids = Vec::new();
+                for file in &draft.files {
+                    if let File::Remote(att) = file {
+                        ids.push(att.id);
+                    } else if let Some(path) = file.path(&dir) {
+                        ids.push(client.upload_file(chat, &path).await?.id);
+                    } else {
+                        return Err(seika_core::errors::ClientError::new(
+                            "SEIKA-DESK-5008",
+                            "Invalid file",
+                        ));
+                    }
+                }
+                client
+                    .write_message(chat, &draft.text, &ids, draft.reply, draft.edit)
+                    .await
+            }
+            .await;
+            let _ = tx.send(result.map_err(|e| e.code.to_string()));
+        });
+    }
+
+    fn poll_send(&mut self) -> bool {
+        let Some((chat, result)) =
+            self.chat
+                .pending
+                .iter_mut()
+                .find_map(|(&chat, rx)| match rx.try_recv() {
+                    Ok(msg) => Some((chat, msg)),
+                    Err(oneshot::error::TryRecvError::Empty) => None,
+                    Err(_) => Some((chat, Err("SEIKA-DESK-2001".into()))),
+                })
+        else {
+            return false;
+        };
+        self.chat.pending.remove(&chat);
+        let msg = match result {
+            Ok(m) => m,
+            Err(code) => {
+                let label = if code == "SEIKA-SRV-2008" {
+                    303
+                } else if self.chat.draft.edit.is_some() {
+                    313
+                } else {
+                    312
+                };
+                self.error_banner = Some(format!("[{code}] {}", self.i18n.t(label)));
+                return true;
+            }
+        };
+        let open = self.selected_chat_id == Some(chat);
+        if open {
+            let mut draft = std::mem::take(&mut self.chat.draft);
+            cleanup(&self.chat.dir, &draft.files);
+            self.chat.draft = draft.original.take().map(|d| *d).unwrap_or_default();
+            self.message_draft.clone_from(&self.chat.draft.text);
+            self.select_field_end(ActiveField::MessageDraft);
+            self.save_chat();
+        } else if let Some(session) = &self.session {
+            let dir = AppConfig::config_path()
+                .with_file_name("chats")
+                .join(session.user.id.to_string())
+                .join(chat.to_string());
+            let path = dir.join("draft.json");
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Ok(mut state) = serde_json::from_slice::<Saved>(&bytes)
+            {
+                cleanup(&dir, &state.draft.files);
+                state.draft = state.draft.original.take().map(|d| *d).unwrap_or_default();
+                if persist(&path, &state).is_err() {
+                    self.error_banner = Some(format!("[SEIKA-DESK-5006] {}", self.i18n.t(299)));
+                }
+            }
+        }
+        if msg.edited_at.is_some() {
+            self.update_message(msg);
+        } else {
+            self.preview_message(&msg);
+            if open {
+                if !self.messages.iter().any(|m| m.id == msg.id) {
+                    self.messages.push(msg);
+                }
+                self.follow_bottom();
+            }
+        }
+        true
+    }
+
+    fn preview_message(&mut self, msg: &ChatMessage) {
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.id == msg.chat_id)
+            && chat.last_message_at.is_none_or(|t| t <= msg.created_at)
+        {
+            chat.last_call_history = None;
+            chat.last_message_at = Some(msg.created_at);
+            chat.last_message_preview = Some(if msg.content.is_empty() {
+                "[File]".to_string()
+            } else {
+                msg.content.chars().take(80).collect()
+            });
+            chat.last_message_from_bot = msg.sender_bot_id.is_some();
+        }
+    }
+    pub(super) fn update_message(&mut self, msg: ChatMessage) {
+        self.preview_message(&msg);
+        if self.selected_chat_id != Some(msg.chat_id) {
+            return;
+        }
+        self.chat.clear_selection();
+        for m in &mut self.messages {
+            if m.reply_to == Some(msg.id) {
+                m.quote = Some(Quote {
+                    name: msg.sender_name.clone().unwrap_or_default(),
+                    text: summary(&msg),
+                });
+            }
+            if m.id == msg.id && msg.edited_at >= m.edited_at {
+                *m = msg.clone();
+            }
+        }
+    }
+    pub(crate) fn confirm_delete(&mut self, id: Uuid) {
+        if let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id) {
+            match self.rt.block_on(client.delete_message(chat, id)) {
+                Ok(()) => self.remove_message(chat, id),
+                Err(e) => self.error_banner = Some(format!("[{}] {}", e.code, self.i18n.t(307))),
+            }
+        }
+    }
+    pub(super) fn remove_message(&mut self, chat: Uuid, id: Uuid) {
+        if self.selected_chat_id == Some(chat) {
+            self.messages.retain(|m| m.id != id);
+            for msg in &mut self.messages {
+                if msg.reply_to == Some(id) {
+                    msg.quote = None;
+                }
+            }
+            self.chat.rows.borrow_mut().remove(&id);
+            if self.messages.is_empty() {
+                self.chat.anchor = None;
+                self.chat.away = false;
+                self.save_chat();
+            }
+            self.chat.clear_selection();
+            self.chat.popup = None;
+            if self.chat.draft.edit == Some(id) || self.chat.draft.reply == Some(id) {
+                self.cancel_context();
+            }
+            self.close_photo();
+        }
+        if let Some(client) = &self.client
+            && let Ok(list) = self.rt.block_on(client.list_chats())
+        {
+            self.chats = list;
+            self.sync_taskbar_badge();
+        }
+    }
+    pub(super) fn reload_messages(&mut self, client: &SeikaClient, id: Uuid) {
+        let Ok(mut rows) = self.rt.block_on(client.list_messages(id)) else {
+            self.error_banner = Some(format!("[SEIKA-DESK-2001] {}", self.i18n.t(304)));
+            return;
+        };
+        self.chat.more = rows.len() == 100;
+        let target = [
+            self.chat.anchor.map(|a| a.id),
+            self.chat.draft.reply,
+            self.chat.draft.edit,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        while self.chat.more && target.is_some_and(|id| rows.first().is_some_and(|m| m.id > id)) {
+            if !self.older(client, id, &mut rows) {
+                break;
+            }
+        }
+        self.messages = rows;
+        self.chat.restore = true;
+        self.chat.last_position = None;
+        self.chat.away = self.chat.anchor.is_some();
+        if self.chat.anchor.is_none() {
+            self.messages_scroll_handle.scroll_to_bottom();
+        }
+    }
+    fn older(&mut self, client: &SeikaClient, id: Uuid, rows: &mut Vec<ChatMessage>) -> bool {
+        let Some(first) = rows.first().map(|m| m.id) else {
+            return false;
+        };
+        match self.rt.block_on(client.messages_before(id, Some(first))) {
+            Ok(mut page) => {
+                self.chat.more = page.len() == 100;
+                page.append(rows);
+                *rows = page;
+                true
+            }
+            Err(_) => {
+                self.chat.more = false;
+                self.error_banner = Some(format!("[SEIKA-DESK-2001] {}", self.i18n.t(304)));
+                false
+            }
+        }
+    }
+    pub(crate) fn jump_to(&mut self, id: Uuid) {
+        let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id) else {
+            return;
+        };
+        let mut rows = std::mem::take(&mut self.messages);
+        while self.chat.more && rows.first().is_some_and(|m| m.id > id) {
+            if !self.older(&client, chat, &mut rows) {
+                break;
+            }
+        }
+        self.messages = rows;
+        if self.messages.iter().any(|m| m.id == id) {
+            self.chat.highlight = Some((id, Instant::now()));
+            self.chat.anchor = Some(Anchor { id, offset: 24. });
+            self.chat.restore = true;
+            self.chat.animating = false;
+            self.chat.dirty = true;
+        }
+    }
+    pub(crate) fn follow_bottom(&mut self) {
+        self.chat.anchor = None;
+        self.chat.dirty = true;
+        self.chat.away = false;
+        self.chat.restore = true;
+        self.messages_scroll_handle.scroll_to_bottom();
+    }
+    pub(super) fn visible_end(&self) -> Option<usize> {
+        let h = &self.messages_scroll_handle;
+        if self.chat.restore
+            || self.chat.animating
+            || self.chat.gallery.is_some()
+            || h.bounds().size.height <= px(0.)
+        {
+            return None;
+        }
+        let mut i = h.bottom_item().min(self.messages.len().checked_sub(1)?);
+        if h.bounds_for_item(i)?.bottom() + h.offset().y > h.bounds().bottom() + px(1.) {
+            i = i.checked_sub(1)?;
+        }
+        Some(i)
+    }
+
+    pub(super) fn tick_chat(&mut self) -> bool {
+        let mut dirty = self.poll_send() | self.poll_gallery();
+        if self
+            .chat
+            .highlight
+            .is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(1300))
+        {
+            self.chat.highlight = None;
+            dirty = true;
+        }
+        if self.selected_chat_id.is_none() || self.messages.is_empty() || self.call_fullscreen {
+            return dirty;
+        }
+        let h = self.messages_scroll_handle.clone();
+        if h.bounds_for_item(self.messages.len() - 1).is_none() || h.bounds().size.height <= px(0.)
+        {
+            return dirty;
+        }
+        let y = h.offset().y;
+        let max = h.max_offset().y;
+        let was_away = self.chat.away;
+        if self.chat.animating {
+            let left = max + y;
+            if left <= px(2.) {
+                self.chat.animating = false;
+                self.follow_bottom();
+            } else {
+                h.set_offset(point(px(0.), y - left * 0.3));
+            }
+            return true;
+        }
+        let moved = self
+            .chat
+            .last_position
+            .is_some_and(|prev| (prev - y).abs() > px(0.5));
+        if self.chat.restore || !moved {
+            let dest = if let Some(anchor) = self.chat.anchor {
+                let ix = self
+                    .messages
+                    .partition_point(|m| m.id < anchor.id)
+                    .min(self.messages.len() - 1);
+                h.bounds_for_item(ix)
+                    .map_or(-max, |b| h.bounds().top() - b.top() + px(anchor.offset))
+            } else {
+                -max
+            };
+            let dest = dest.clamp(-max, px(0.));
+            if (y - dest).abs() > px(0.5) {
+                h.set_offset(point(px(0.), dest));
+                self.chat.last_position = Some(dest);
+                return true;
+            }
+            dirty |= self.chat.restore;
+            self.chat.restore = false;
+        }
+        self.chat.last_position = Some(y);
+        self.chat.away = max + y > px(3.);
+        let top = h.top_item().min(self.messages.len() - 1);
+        if moved || self.chat.anchor.is_none() && self.chat.away {
+            self.chat.anchor = if self.chat.away {
+                h.bounds_for_item(top).map(|b| Anchor {
+                    id: self.messages[top].id,
+                    offset: (b.top() + y - h.bounds().top()).into(),
+                })
+            } else {
+                None
+            };
+            self.chat.dirty = true;
+            dirty = true;
+        }
+        if self.chat.away
+            && y >= px(-8.)
+            && self.chat.more
+            && let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id)
+        {
+            let mut rows = std::mem::take(&mut self.messages);
+            self.chat.restore = self.older(&client, chat, &mut rows);
+            self.messages = rows;
+            dirty = true;
+        }
+        if self.chat.dirty
+            && self
+                .chat
+                .last_save
+                .is_none_or(|t| t.elapsed() > Duration::from_millis(240))
+        {
+            self.save_chat();
+        }
+        dirty || was_away != self.chat.away
+    }
+}
+
+pub(crate) fn summary(msg: &ChatMessage) -> String {
+    if msg.content.is_empty() {
+        msg.attachments
+            .first()
+            .map(|a| a.filename.clone())
+            .unwrap_or_default()
+    } else {
+        msg.content.chars().take(240).collect()
+    }
+}
+fn cleanup(dir: &Path, files: &[File]) {
+    for file in files {
+        if matches!(file, File::Pasted(..))
+            && let Some(path) = file.path(dir)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+// Some file managers advertise only text/uri-list, which GPUI may omit.
+fn native_file_list(wayland: bool) -> Option<Vec<PathBuf>> {
+    let mut command = std::process::Command::new("timeout");
+    command.arg("1");
+    if wayland {
+        command.args(["wl-paste", "--no-newline", "--type", "text/uri-list"]);
+    } else {
+        command.args([
+            "xclip",
+            "-selection",
+            "clipboard",
+            "-out",
+            "-target",
+            "text/uri-list",
+        ]);
+    }
+    let result = command.output().ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    file_urls(std::str::from_utf8(&result.stdout).ok()?)
+}
+fn file_urls(text: &str) -> Option<Vec<PathBuf>> {
+    let paths = text
+        .lines()
+        .filter(|s| !matches!(*s, "copy" | "cut" | ""))
+        .map(|s| url::Url::parse(s).ok()?.to_file_path().ok())
+        .collect::<Option<Vec<_>>>()?;
+    (!paths.is_empty() && paths.iter().all(|p| p.is_file())).then_some(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn backwards_selection_is_limited_to_one_message() {
+        let id = Uuid::now_v7();
+        let selection = Selection {
+            id,
+            start: (3, 4),
+            end: (1, 2),
+            dragging: false,
+        };
+        assert_eq!(selection.range(id, 1, 6), 2..6);
+        assert_eq!(selection.range(id, 2, 6), 0..6);
+        assert_eq!(selection.range(id, 3, 6), 0..4);
+        assert!(selection.range(id, 4, 6).is_empty());
+        assert!(selection.range(Uuid::now_v7(), 2, 6).is_empty());
+    }
+    #[test]
+    fn copied_files_decode_spaces_and_reject_mixed_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("Мой файл.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let uri = url::Url::from_file_path(&file).unwrap();
+        assert_eq!(
+            file_urls(&format!("copy\r\n{uri}\r\n")).unwrap(),
+            vec![file]
+        );
+        assert!(file_urls(&format!("text\n{uri}")).is_none());
+        assert!(file_urls("https://example.org/a.png").is_none());
+    }
+    #[test]
+    fn draft_keeps_original_and_scroll_anchor_on_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("draft.json");
+        let id = Uuid::now_v7();
+        let pasted = File::Pasted(Uuid::now_v7(), "png".into());
+        let original = Draft {
+            text: "черновик".to_string(),
+            files: vec![pasted],
+            reply: Some(id),
+            ..Default::default()
+        };
+        let state = Saved {
+            anchor: Some(Anchor { id, offset: -10.5 }),
+            draft: Draft {
+                edit: Some(id),
+                text: "правка".into(),
+                original: Some(Box::new(original)),
+                ..Default::default()
+            },
+        };
+        persist(&path, &state).unwrap();
+        let saved: Saved = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.anchor.unwrap().offset, -10.5);
+        assert_eq!(saved.draft.edit, Some(id));
+        let restored = saved.draft.original.unwrap();
+        assert_eq!(restored.text, "черновик");
+        assert_eq!(restored.reply, Some(id));
+        assert_eq!(restored.files.len(), 1);
+    }
+    #[test]
+    fn removing_an_attachment_never_deletes_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.jpg");
+        let pasted = File::Pasted(Uuid::now_v7(), "png".into());
+        let staged = pasted.path(dir.path()).unwrap();
+        std::fs::write(&path, b"local").unwrap();
+        std::fs::write(&staged, b"paste").unwrap();
+        cleanup(dir.path(), &[File::Local(path.clone()), pasted]);
+        assert!(path.exists());
+        assert!(!staged.exists());
+    }
+}

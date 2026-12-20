@@ -154,7 +154,16 @@ impl CallHistory {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Quote {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
+    pub reply_to: Option<Uuid>,
+    pub quote: Option<Quote>,
+    pub edited_at: Option<DateTime<Utc>>,
     pub call_history: Option<CallHistory>,
     pub id: Uuid,
     pub chat_id: Uuid,

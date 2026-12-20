@@ -29,3 +29,7 @@
 | `SEIKA-DESK-5003` | Failed to persist or reset numeric UI settings. |
 | `SEIKA-DESK-5004` | Dev overrides cannot be read. The original file is preserved until reset. |
 | `SEIKA-DESK-5005` | GPUI could not create the settings window. |
+| `SEIKA-DESK-5006` | Could not persist local chat draft or reading position. |
+| `SEIKA-DESK-5007` | Could not read a saved chat draft. The original file is preserved. |
+| `SEIKA-DESK-5008` | Attachment path or clipboard image cannot be read or staged. |
+| `SEIKA-DESK-5009` | Full-size photo download or decoding failed. |

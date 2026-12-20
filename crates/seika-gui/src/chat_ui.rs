@@ -1,0 +1,421 @@
+use super::*;
+use crate::{
+    app::chat::{self, Popup},
+    preview::Source,
+};
+use gpui::{Div, rgba};
+use uuid::Uuid;
+
+impl SeikaApp {
+    pub(super) fn chat_popup(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let layer = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| {
+                    app.chat.popup = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|app, _, _, cx| {
+                    app.chat.popup = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+        let mut menu = div()
+            .occlude()
+            .min_w(px(174.))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .shadow_lg()
+            .p(px(5.))
+            .rounded(px(11.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .text_size(px(pal.metrics.get(Metric::Menu)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let Some(popup) = self.chat.popup.as_ref() else {
+            return div();
+        };
+        let (position, id, actions) = match *popup {
+            Popup::Paste(pos) => (pos, Uuid::nil(), vec![289]),
+            Popup::Message(pos, id) => {
+                let Some(msg) = self.messages.iter().find(|m| m.id == id) else {
+                    return div();
+                };
+                let mut actions = vec![290, 291];
+                if msg.sender_user_id.is_some()
+                    && msg.sender_user_id == self.session.as_ref().map(|s| s.user.id)
+                    && msg.sender_bot_id.is_none()
+                {
+                    if Utc::now() - msg.created_at < chrono::Duration::hours(3) {
+                        actions.push(292);
+                    }
+                    actions.push(89);
+                }
+                (pos, id, actions)
+            }
+            Popup::Delete(id) => {
+                let mut buttons = div().flex().justify_end().gap(px(10.));
+                for code in [101, 89] {
+                    buttons = buttons.child(
+                        div()
+                            .id(("confirm-msg", code as usize))
+                            .rounded(px(8.))
+                            .py(px(9.))
+                            .px(px(15.))
+                            .bg(if code == 89 {
+                                pal.danger
+                            } else {
+                                pal.surface_alt
+                            })
+                            .text_color(if code == 89 { rgb(0xffffff) } else { pal.text })
+                            .cursor_pointer()
+                            .child(self.i18n.t(code).to_owned())
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.chat.popup = None;
+                                if code == 89 {
+                                    app.confirm_delete(id);
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                return layer
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(pal.modal_backdrop)
+                    .child(
+                        menu.p(px(20.))
+                            .gap(px(18.))
+                            .child(self.i18n.t(295).to_owned())
+                            .child(buttons),
+                    );
+            }
+        };
+        for code in actions {
+            menu = menu.child(
+                div()
+                    .id(("chat-context", code as usize))
+                    .py(px(8.))
+                    .px(px(12.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_color(if code == 89 { pal.danger } else { pal.text })
+                    .hover(|b| b.bg(pal.item_hover))
+                    .child(self.i18n.t(code).to_owned())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.chat.popup = None;
+                        match code {
+                            289 => app.paste(cx),
+                            290 | 292 => app.compose_for(id, code == 292),
+                            291 => {
+                                let selected = app.chat.selected().or_else(|| {
+                                    app.messages.iter().find(|m| m.id == id).map(|m| {
+                                        if m.content.is_empty() {
+                                            chat::summary(m)
+                                        } else {
+                                            m.content.clone()
+                                        }
+                                    })
+                                });
+                                if let Some(text) = selected {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                            }
+                            89 => app.chat.popup = Some(Popup::Delete(id)),
+                            _ => {}
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                    })),
+            );
+        }
+        layer.child(
+            gpui::anchored()
+                .position(position)
+                .snap_to_window()
+                .child(menu),
+        )
+    }
+    pub(super) fn chat_tail(
+        &self,
+        chat: &ChatSummary,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut panel = div()
+            .relative()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(pal.surface);
+        if self.chat.away {
+            let mut arrow = div()
+                .id("jump-latest")
+                .relative()
+                .size(px(38.))
+                .rounded_full()
+                .shadow_md()
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.divider)
+                .text_color(pal.text)
+                .flex()
+                .items_center()
+                .justify_center()
+                .aria_label(self.i18n.t(298).to_owned())
+                .cursor_pointer()
+                .hover(|el| el.bg(pal.surface_alt))
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.chat.animating = true;
+                    cx.notify();
+                }))
+                .text_size(px(23.))
+                .child("↓");
+            if chat.unread_count > 0 {
+                arrow = arrow.child(
+                    div()
+                        .absolute()
+                        .top(px(-14.))
+                        .rounded_full()
+                        .bg(pal.accent)
+                        .text_color(pal.accent_text)
+                        .text_size(px(pal.metrics.get(Metric::Badge)))
+                        .px(px(7.))
+                        .child(chat.unread_count.to_string()),
+                );
+            }
+            panel = panel.child(
+                div()
+                    .absolute()
+                    .bottom_full()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .pb(px(10.))
+                    .child(arrow),
+            );
+        }
+        let draft = &self.chat.draft;
+        if let Some(id) = draft.edit.or(draft.reply) {
+            let mut text = div()
+                .flex_1()
+                .min_w_0()
+                .pl(px(10.))
+                .border_l_2()
+                .border_color(pal.accent);
+            if draft.edit.is_some() {
+                text = text.child(self.i18n.t(296).to_owned());
+            } else if let Some(msg) = self.messages.iter().find(|m| m.id == id) {
+                text = text
+                    .child(
+                        div()
+                            .text_color(pal.accent)
+                            .truncate()
+                            .child(msg.sender_name.clone().unwrap_or_default()),
+                    )
+                    .child(div().truncate().child(chat::summary(msg)));
+            } else {
+                text = text.child(self.i18n.t(294).to_owned());
+            }
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(16.))
+                    .py(px(8.))
+                    .text_size(px(pal.metrics.get(Metric::Preview)))
+                    .child(text)
+                    .child(
+                        div()
+                            .id("cancel-context")
+                            .cursor_pointer()
+                            .text_size(px(22.))
+                            .child("×")
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.cancel_context();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if !draft.files.is_empty() {
+            let files = draft
+                .files
+                .iter()
+                .map(|f| f.details(&self.chat.dir))
+                .collect::<Vec<_>>();
+            let mut tray = div()
+                .id("draft-files")
+                .overflow_x_scroll()
+                .flex()
+                .px(px(14.))
+                .py(px(10.))
+                .gap(px(10.));
+            for (i, (name, bytes, source)) in files.iter().enumerate() {
+                let mut card = div()
+                    .relative()
+                    .flex_shrink_0()
+                    .min_h(px(88.))
+                    .rounded(px(10.))
+                    .bg(pal.surface_alt)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden();
+                if let Some(key) = source.clone()
+                    && let Some((image, ..)) = self.image_ready(key.clone())
+                {
+                    card = card.child(
+                        div()
+                            .id(("draft-photo", i))
+                            .w(px(112.))
+                            .h(px(88.))
+                            .cursor_pointer()
+                            .child(
+                                img(image)
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                let items = app
+                                    .chat
+                                    .draft
+                                    .files
+                                    .iter()
+                                    .filter_map(|f| f.details(&app.chat.dir).2)
+                                    .collect();
+                                app.open_photos(items, key.clone());
+                                cx.notify();
+                            })),
+                    );
+                } else {
+                    card = card
+                        .w(px(152.))
+                        .p(px(8.))
+                        .flex_col()
+                        .gap(px(3.))
+                        .text_size(px(pal.metrics.get(Metric::Filename)))
+                        .child(render_file_icon(false, pal.text))
+                        .child(div().w_full().truncate().child(name.clone()))
+                        .child(div().text_color(pal.muted).child(format_bytes(*bytes)));
+                }
+                tray = tray.child(
+                    card.child(
+                        div()
+                            .id(("remove-file", i))
+                            .absolute()
+                            .right(px(4.))
+                            .top(px(4.))
+                            .size(px(21.))
+                            .rounded_full()
+                            .aria_label(self.i18n.t(305).to_owned())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(0xd83345))
+                            .text_color(rgb(0xffffff))
+                            .cursor_pointer()
+                            .text_size(px(18.))
+                            .child("×")
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                app.remove_file(i);
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    ),
+                );
+            }
+            panel = panel.child(tray);
+        }
+        panel.child(self.render_composer(pal, cx))
+    }
+    pub(super) fn photo_tile(
+        &self,
+        att: &seika_core::models::MessageAttachment,
+        token: String,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let key = Source::File(att.id);
+        let (image, width, height) = self.image_ready(key.clone())?;
+        let attachment = att.clone();
+        let pending = self.downloading(att.id);
+        let download = div()
+            .id(SharedString::from(format!("save-{token}")))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .rounded(px(7.))
+            .bg(rgba(0x12141ac9))
+            .hover(|b| b.bg(rgba(0x101116ef)))
+            .absolute()
+            .bottom(px(7.))
+            .right(px(7.))
+            .px(px(8.))
+            .py(px(4.))
+            .text_color(rgb(0xffffff))
+            .text_size(px(pal.metrics.get(Metric::Bytes)))
+            .child(format_bytes(att.size_bytes))
+            .when(pending, |el| el.child("…"))
+            .when(!pending, |el| {
+                el.child(render_file_icon(true, rgb(0xffffff)))
+            })
+            .on_click(cx.listener(move |app, _, _, cx| {
+                app.save_attachment(&attachment);
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        Some(
+            div()
+                .relative()
+                .rounded(px(10.))
+                .overflow_hidden()
+                .w(px(width.max(126.)))
+                .max_w_full()
+                .h(px(height.max(56.)))
+                .child(
+                    div()
+                        .id(SharedString::from(token))
+                        .size_full()
+                        .cursor_pointer()
+                        .child(
+                            img(image)
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            let items = app
+                                .messages
+                                .iter()
+                                .flat_map(|m| &m.attachments)
+                                .filter(|file| {
+                                    file.content_type.starts_with("image/")
+                                        || chat::is_photo(&file.filename)
+                                })
+                                .map(|file| Source::File(file.id))
+                                .collect();
+                            app.open_photos(items, key.clone());
+                            cx.notify();
+                        })),
+                )
+                .child(download),
+        )
+    }
+}

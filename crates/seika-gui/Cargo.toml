@@ -22,6 +22,7 @@ rfd.workspace = true
 seika-core = { path = "../seika-core" }
 seika-media = { path = "../seika-media", default-features = false }
 serde_json.workspace = true
+serde.workspace = true
 smallvec.workspace = true
 tokio.workspace = true
 tracing.workspace = true

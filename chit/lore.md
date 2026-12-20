@@ -12,12 +12,16 @@
 - Keep external image requests separate from authenticated attachments to prevent message authors receiving Seika credentials. Disabling automatic external loading must leave attachment previews available.
 - In one-to-one calls a short press stops the other screen share, while a 1.5-second hold ends the call. Group viewers only hide a share locally.
 
-- Advance receipts only for the open conversation while the main window is active. Send typing actions without draft content to keep unsent text private.
+- Send typing actions without draft content to keep unsent text private.
 - Confirm attendance only after LiveKit connects so unanswered calls do not count as conversations.
 - Use the same processed camera frames for the test and outgoing video so the crop and mirror settings match what other participants see.
 
 - Preserve each call card's original position and ignore older updates so completed calls stay stopped and later chat messages keep their preview.
 - Share only mute and zero playback flags with call participants to keep exact volume levels private.
+
+- Stage files locally until explicit send. Preserve drafts and scroll anchors separately by account and chat so switching conversations cannot mix attachments.
+- Advance the read cursor only through visible messages in the active main window and keep the reading position stable while the user is browsing history.
+- Decide remote screen control from the chat type. A group with two connected users is still a group.
 
 ## Compatibility Workarounds
 

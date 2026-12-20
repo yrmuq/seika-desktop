@@ -15,6 +15,7 @@ use crate::app::SeikaApp;
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(crate) enum Source {
     File(Uuid),
+    Local(std::path::PathBuf),
     External(Url),
 }
 
@@ -88,6 +89,12 @@ async fn external(mut url: Url) -> Option<reqwest::Response> {
 async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
     const MAX: usize = 16 * 1024 * 1024;
     let mut response = match source {
+        Source::Local(path) => {
+            if tokio::fs::metadata(&path).await.ok()?.len() > MAX as u64 {
+                return None;
+            }
+            return tokio::fs::read(path).await.ok();
+        }
         Source::File(id) => client?.preview_file(id).await.ok()?,
         Source::External(url) => external(url).await?,
     };
@@ -108,7 +115,7 @@ async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
 }
 
 type Preview = (Arc<RenderImage>, f32, f32);
-fn decode(bytes: Vec<u8>) -> Option<Preview> {
+fn decode(bytes: Vec<u8>, full: bool) -> Option<Preview> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -134,7 +141,7 @@ fn decode(bytes: Vec<u8>) -> Option<Preview> {
         picture.width() as f32 / scale,
         picture.height() as f32 / scale,
     );
-    let mut rgba = if scale > 1. {
+    let mut rgba = if !full && scale > 1. {
         picture.thumbnail(660, 450).to_rgba8()
     } else {
         picture.into_rgba8()
@@ -193,7 +200,7 @@ impl SeikaApp {
         cache.insert(key.clone(), State::Loading(rx));
         let client = match key {
             Source::File(_) => self.client.clone(),
-            Source::External(_) => None,
+            Source::External(_) | Source::Local(_) => None,
         };
         self.rt.spawn(async move {
             let job = async {
@@ -201,12 +208,20 @@ impl SeikaApp {
                 let bytes = tokio::time::timeout(Duration::from_secs(20), fetch(key, client))
                     .await
                     .ok()??;
-                tokio::task::spawn_blocking(move || decode(bytes))
+                tokio::task::spawn_blocking(move || decode(bytes, false))
                     .await
                     .ok()?
             };
             tokio::select! {_ = tx.closed()=>{},result=job=>{let _=tx.send(result);}}
         });
+    }
+
+    pub(crate) fn image_ready(&self, source: Source) -> Option<Preview> {
+        self.fetch_preview(source.clone());
+        match self.previews.0.borrow().get(&source) {
+            Some(State::Ready(data)) => Some(data.clone()),
+            _ => None,
+        }
     }
 
     pub(crate) fn preview(
@@ -216,7 +231,7 @@ impl SeikaApp {
         alt: &str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let automatic = matches!(key, Source::File(_)) || self.config.external_images;
+        let automatic = !matches!(key, Source::External(_)) || self.config.external_images;
         if automatic {
             self.fetch_preview(key.clone());
         }
@@ -227,7 +242,22 @@ impl SeikaApp {
                 .max_w_full()
                 .h(px(*h))
                 .overflow_hidden()
-                .child(img(data.clone()).size_full().object_fit(ObjectFit::Contain)),
+                .cursor_pointer()
+                .child(
+                    img(data.clone())
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |app, _, _, cx| {
+                        app.open_photos(vec![key.clone()], key.clone());
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                ),
             Some(State::Loading(_)) => div().child("…"),
             None if !automatic && cache.len() < 128 => div().child(
                 div()
@@ -242,6 +272,197 @@ impl SeikaApp {
             ),
             _ => div().child(format!("[SEIKA-DESK-2007] {} {alt}", self.i18n.t(148))),
         }
+    }
+}
+
+use gpui::{
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollEvent, Window, point, rgb,
+    rgba,
+};
+
+pub(crate) struct Gallery {
+    items: Vec<Source>,
+    index: usize,
+    state: State,
+    zoom: f32,
+    offset: Point<Pixels>,
+    pub drag: Option<Point<Pixels>>,
+}
+impl SeikaApp {
+    pub(crate) fn close_photo(&mut self) {
+        if let Some(Gallery {
+            state: State::Ready((img, ..)),
+            ..
+        }) = self.chat.gallery.take()
+        {
+            self.retired_images.push(img);
+        }
+    }
+    pub(crate) fn open_photos(&mut self, items: Vec<Source>, key: Source) {
+        self.close_photo();
+        let Some(index) = items.iter().position(|k| k == &key) else {
+            return;
+        };
+        let (mut tx, rx) = oneshot::channel();
+        let client = matches!(key, Source::File(_))
+            .then(|| self.client.clone())
+            .flatten();
+        self.rt.spawn(async move {
+            let job = async {
+                let bytes = tokio::time::timeout(Duration::from_secs(30), fetch(key, client))
+                    .await
+                    .ok()??;
+                tokio::task::spawn_blocking(move || decode(bytes, true))
+                    .await
+                    .ok()?
+            };
+            tokio::select! {_=tx.closed()=>{},data=job=>{let _=tx.send(data);}}
+        });
+        self.chat.gallery = Some(Gallery {
+            items,
+            index,
+            state: State::Loading(rx),
+            zoom: 1.,
+            offset: Point::default(),
+            drag: None,
+        });
+    }
+    pub(crate) fn next_photo(&mut self, forward: bool) {
+        if let Some(g) = &self.chat.gallery
+            && g.items.len() > 1
+        {
+            let n = g.items.len();
+            let index = (g.index + if forward { 1 } else { n - 1 }) % n;
+            self.open_photos(g.items.clone(), g.items[index].clone());
+        }
+    }
+    pub(crate) fn poll_gallery(&mut self) -> bool {
+        if let Some(g) = &mut self.chat.gallery
+            && let State::Loading(rx) = &mut g.state
+        {
+            g.state = match rx.try_recv() {
+                Ok(Some(img)) => State::Ready(img),
+                Err(oneshot::error::TryRecvError::Empty) => return false,
+                _ => State::Failed,
+            };
+            return true;
+        }
+        false
+    }
+    pub(crate) fn drag_photo(&mut self, ev: &MouseMoveEvent) -> bool {
+        let Some(g) = &mut self.chat.gallery else {
+            return false;
+        };
+        if let Some(p) = g.drag
+            && ev.pressed_button == Some(MouseButton::Left)
+        {
+            g.offset += ev.position - p;
+            g.drag = Some(ev.position);
+        }
+        true
+    }
+
+    pub(crate) fn gallery_overlay(&self, cx: &mut Context<Self>) -> Div {
+        let Some(g) = &self.chat.gallery else {
+            return div();
+        };
+        let mut layer = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x08090bf0))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(0xffffff))
+            .on_scroll(cx.listener(|app, ev: &ScrollEvent, w: &mut Window, cx| {
+                if let Some(g) = &mut app.chat.gallery {
+                    let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
+                    let zoom = (g.zoom * (dy * 0.006).exp()).clamp(0.25, 12.);
+                    let size = w.viewport_size();
+                    let cursor = ev.position - point(size.width / 2., size.height / 2.);
+                    let ratio = zoom / g.zoom;
+                    let delta = cursor - g.offset;
+                    g.offset = cursor - point(delta.x * ratio, delta.y * ratio);
+                    g.zoom = zoom;
+                    if zoom <= 1. {
+                        g.offset = Point::default();
+                    }
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, e: &MouseDownEvent, _, cx| {
+                    if let Some(g) = &mut app.chat.gallery {
+                        g.drag = Some(e.position);
+                    }
+                    cx.stop_propagation();
+                }),
+            );
+        layer = match &g.state {
+            State::Loading(_) => layer.child("…"),
+            State::Failed => layer.child(format!("[SEIKA-DESK-5009] {}", self.i18n.t(301))),
+            State::Ready((data, ..)) => layer.child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .left(g.offset.x)
+                    .top(g.offset.y)
+                    .w(gpui::relative(g.zoom))
+                    .h(gpui::relative(g.zoom))
+                    .child(
+                        img(data.clone())
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            ),
+        };
+        for (i, symbol) in ["‹", "›", "×"].into_iter().enumerate() {
+            if i < 2 && g.items.len() < 2 {
+                continue;
+            }
+            let mut btn = div()
+                .id(("photo-action", i))
+                .absolute()
+                .size(px(42.))
+                .rounded_full()
+                .bg(rgba(0x24252bce))
+                .aria_label(self.i18n.t(308 + i as u32).to_string())
+                .text_size(px(29.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|b| b.bg(rgb(0x484950)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, _, _, cx| {
+                        if i == 2 {
+                            app.close_photo();
+                        } else {
+                            app.next_photo(i == 1);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(symbol);
+            btn = if i == 0 {
+                btn.left(px(16.))
+            } else {
+                btn.right(px(16.))
+            };
+            if i == 2 {
+                btn = btn.top(px(16.));
+            }
+            layer = layer.child(btn);
+        }
+        layer
     }
 }
 
@@ -271,6 +492,6 @@ mod tests {
         }
         assert!(public_ip("1.1.1.1".parse().unwrap()));
         assert!(web_url("https://example.org/a.png").is_some());
-        assert!(decode(crate::APP_ICON_PNG.to_vec()).is_some());
+        assert!(decode(crate::APP_ICON_PNG.to_vec(), false).is_some());
     }
 }

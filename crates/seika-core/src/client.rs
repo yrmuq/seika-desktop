@@ -81,7 +81,12 @@ impl SeikaClient {
                     }
                 })
                 .unwrap_or_else(|| format!("HTTP {status}: {text}"));
-            return Err(ClientError::new(err_code, msg));
+            let code = if msg.starts_with("SEIKA-SRV-2008:") {
+                "SEIKA-SRV-2008"
+            } else {
+                err_code
+            };
+            return Err(ClientError::new(code, msg));
         }
         serde_json::from_str(&text)
             .map_err(|e| ClientError::new(err_code, format!("invalid JSON: {e}")))
@@ -412,42 +417,75 @@ impl SeikaClient {
         Ok(())
     }
 
-    pub async fn list_messages(&self, chat_id: Uuid) -> ClientResult<Vec<ChatMessage>> {
+    pub async fn list_messages(&self, chat: Uuid) -> ClientResult<Vec<ChatMessage>> {
+        self.messages_before(chat, None).await
+    }
+
+    pub async fn send_message(&self, chat: Uuid, content: &str) -> ClientResult<ChatMessage> {
+        self.send_message_with_attachments(chat, content, &[]).await
+    }
+    pub async fn send_message_with_attachments(
+        &self,
+        chat: Uuid,
+        content: &str,
+        ids: &[Uuid],
+    ) -> ClientResult<ChatMessage> {
+        self.write_message(chat, content, ids, None, None).await
+    }
+
+    pub async fn messages_before(
+        &self,
+        chat_id: Uuid,
+        before: Option<Uuid>,
+    ) -> ClientResult<Vec<ChatMessage>> {
+        let path = format!("/api/v1/chats/{chat_id}/messages");
+        let mut req = self.http.get(self.url(&path)).query(&[("limit", 100)]);
+        if let Some(id) = before {
+            req = req.query(&[("before", id)]);
+        }
         let resp = self
-            .auth_header(
-                self.http
-                    .get(self.url(&format!("/api/v1/chats/{chat_id}/messages"))),
-            )
+            .auth_header(req)
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
         self.decode_response(resp, "SEIKA-DESK-2001").await
     }
 
-    pub async fn send_message(&self, chat_id: Uuid, content: &str) -> ClientResult<ChatMessage> {
-        self.send_message_with_attachments(chat_id, content, &[])
-            .await
-    }
-
-    pub async fn send_message_with_attachments(
+    pub async fn write_message(
         &self,
         chat_id: Uuid,
         content: &str,
         attachment_ids: &[Uuid],
+        reply_to: Option<Uuid>,
+        edit: Option<Uuid>,
     ) -> ClientResult<ChatMessage> {
+        let path = format!("/api/v1/chats/{chat_id}/messages");
+        let req = match edit {
+            Some(id) => self.http.patch(self.url(&format!("{path}/{id}"))),
+            None => self.http.post(self.url(&path)),
+        };
+        let resp=self.auth_header(req).json(&serde_json::json!({"content":content,"attachment_ids":attachment_ids,"reply_to":reply_to})).send().await.map_err(|e|ClientError::new("SEIKA-DESK-2001",e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+    pub async fn delete_message(&self, chat: Uuid, id: Uuid) -> ClientResult<()> {
         let resp = self
             .auth_header(
                 self.http
-                    .post(self.url(&format!("/api/v1/chats/{chat_id}/messages"))),
+                    .delete(self.url(&format!("/api/v1/chats/{chat}/messages/{id}"))),
             )
-            .json(&serde_json::json!({
-                "content": content,
-                "attachment_ids": attachment_ids,
-            }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
-        self.decode_response(resp, "SEIKA-DESK-2001").await
+        let _: serde_json::Value = self.decode_response(resp, "SEIKA-DESK-2001").await?;
+        Ok(())
+    }
+
+    pub async fn stop_screen(&self, chat: Uuid, call: Uuid, user: Uuid) -> ClientResult<()> {
+        self.activity(
+            &format!("/api/v1/chats/{chat}/call/stop-screen/{user}?call={call}"),
+            serde_json::json!({}),
+        )
+        .await
     }
 
     pub async fn list_votes(&self, chat_id: Uuid) -> ClientResult<Vec<GroupVote>> {

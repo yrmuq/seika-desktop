@@ -50,8 +50,8 @@ impl SeikaApp {
         } else {
             let i = self.messages.partition_point(|m| m.id < msg.id);
             self.messages.insert(i, msg);
-            if i + 1 == self.messages.len() {
-                self.messages_scroll_handle.scroll_to_bottom();
+            if i + 1 == self.messages.len() && !self.chat.away {
+                self.follow_bottom();
             }
         }
     }
@@ -87,9 +87,12 @@ impl SeikaApp {
     }
 
     pub(super) fn read_visible(&mut self) {
+        let Some(end) = self.visible_end() else {
+            return;
+        };
         let (Some(chat), Some(msg), Some(client)) = (
             self.selected_chat_id,
-            self.messages.last(),
+            self.messages.get(end),
             self.client.as_ref(),
         ) else {
             return;
@@ -101,6 +104,8 @@ impl SeikaApp {
         {
             return;
         }
+        let me = self.session.as_ref().map(|s| s.user.id);
+        let at = msg.created_at;
         let through = msg.id;
         self.activity.read = Some(through);
         let client = client.clone();
@@ -112,7 +117,14 @@ impl SeikaApp {
         if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat)
             && chat.unread_count > 0
         {
-            chat.unread_count = 0;
+            chat.unread_count = chat.unread_count.min(
+                self.messages[end + 1..]
+                    .iter()
+                    .filter(|m| {
+                        m.created_at > at && m.sender_user_id != me && m.call_history.is_none()
+                    })
+                    .count() as i64,
+            );
             self.sync_taskbar_badge();
         }
     }
