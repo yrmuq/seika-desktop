@@ -604,6 +604,9 @@ impl SeikaApp {
         if let Some(bar) = search_bar {
             sidebar = sidebar.child(bar);
         }
+        if self.idle.values().any(|a| a.unread > 0 || a.ring.is_some()) {
+            sidebar = sidebar.child(self.account_list(pal, cx, false));
+        }
         sidebar = sidebar.child(list);
 
         sidebar
@@ -2635,6 +2638,14 @@ impl SeikaApp {
                     bubble = bubble.child(tile);
                     continue;
                 }
+                if cfg!(feature = "livekit-rtc") && crate::app::voice::is_voice(&att.filename) {
+                    bubble = bubble.child(self.voice_player(
+                        crate::app::chat::File::Remote(att.clone()),
+                        pal,
+                        cx,
+                    ));
+                    continue;
+                }
                 let pending = self.downloading(att.id);
                 let mut download = div()
                     .id(SharedString::from(format!("save-{}-{index}", msg.id)))
@@ -2816,6 +2827,48 @@ impl SeikaApp {
         feed
     }
 
+    pub(super) fn voice_player(
+        &self,
+        file: crate::app::chat::File,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let name = file.details(&self.chat.dir).0;
+        let active = self.chat.voice.playing(&name);
+        let mut row = div().flex().items_center().gap(px(8.));
+        if let crate::app::chat::File::Remote(att) = file.clone() {
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("voice-save-{}", att.id)))
+                    .cursor_pointer()
+                    .aria_label(self.i18n.t(125).to_string())
+                    .child(render_file_icon(true, pal.text))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        app.save_attachment(&att);
+                        cx.notify();
+                    })),
+            );
+        }
+        row.child(
+            div()
+                .id(SharedString::from(format!("voice-play-{name}")))
+                .cursor_pointer()
+                .flex()
+                .gap(px(8.))
+                .child(if active { "■" } else { "▶" })
+                .child(if active {
+                    self.chat.voice.timer()
+                } else {
+                    self.i18n.t(315).to_string()
+                })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.play_voice(file.clone());
+                    cx.notify();
+                })),
+        )
+    }
     fn render_composer(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_shrink_0()
@@ -2856,7 +2909,11 @@ impl SeikaApp {
             .child(
                 div()
                     .id("btn-composer-send")
-                    .w(px(40.0))
+                    .w(px(if self.chat.voice.recording() {
+                        72.
+                    } else {
+                        40.
+                    }))
                     .h(px(40.0))
                     .rounded(px(20.0))
                     .flex_shrink_0()
@@ -2865,8 +2922,17 @@ impl SeikaApp {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|app, _, _, cx| {
+                            app.press_voice();
+                            cx.notify();
+                        }),
+                    )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.send_current_message();
+                        if !this.chat.voice.consume_click() {
+                            this.send_current_message();
+                        }
                         cx.notify();
                     }))
                     .aria_label(
@@ -2881,12 +2947,23 @@ impl SeikaApp {
                             .to_string(),
                     )
                     .when(self.busy(), |b| b.child("…"))
-                    .when(!self.busy() && self.chat.draft.edit.is_some(), |b| {
-                        b.text_color(pal.accent_text).child("✓")
+                    .when(
+                        !self.busy()
+                            && !self.chat.voice.recording()
+                            && self.chat.draft.edit.is_some(),
+                        |b| b.text_color(pal.accent_text).child("✓"),
+                    )
+                    .when(self.chat.voice.recording(), |b| {
+                        b.bg(pal.danger)
+                            .text_color(pal.accent_text)
+                            .child(self.chat.voice.timer())
                     })
-                    .when(!self.busy() && self.chat.draft.edit.is_none(), |b| {
-                        b.child(render_arrow_up_icon(pal.accent_text))
-                    }),
+                    .when(
+                        !self.busy()
+                            && !self.chat.voice.recording()
+                            && self.chat.draft.edit.is_none(),
+                        |b| b.child(render_arrow_up_icon(pal.accent_text)),
+                    ),
             )
     }
 
@@ -4205,6 +4282,7 @@ impl SeikaApp {
                     ),
             )
             .child(div().h(px(1.0)).bg(pal.divider))
+            .child(self.account_list(pal, cx, true))
             .child(
                 div()
                     .id("profile-btn-signout")
@@ -5374,6 +5452,47 @@ impl SeikaApp {
                     cx.notify();
                 })),
         );
+        let mut tools = div()
+            .flex()
+            .gap(px(18.))
+            .text_size(px(pal.metrics.get(Metric::Action)));
+        for (export, id, label) in [(true, "export-dev", 318), (false, "import-dev", 319)] {
+            tools = tools.child(
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .text_color(pal.accent)
+                    .child(self.i18n.t(label).to_string())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        use crate::metrics::Metrics;
+                        let dialog = rfd::FileDialog::new().add_filter("JSON", &["json"]);
+                        if export {
+                            if let Some(path) = dialog.set_file_name("Seika-Dev.json").save_file()
+                                && (path == Metrics::path() || app.metrics.export(&path).is_err())
+                            {
+                                app.error_banner =
+                                    Some(format!("[SEIKA-DESK-5012] {}", app.i18n.t(320)));
+                            }
+                        } else if let Some(path) = dialog.pick_file() {
+                            match Metrics::import(&path)
+                                .and_then(|next| next.save(&Metrics::path()).map(|_| next))
+                            {
+                                Ok(next) => {
+                                    app.metrics = next;
+                                    app.dev_invalid = false;
+                                    app.reset_numbers();
+                                }
+                                Err(_) => {
+                                    app.error_banner =
+                                        Some(format!("[SEIKA-DESK-5013] {}", app.i18n.t(320)))
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        body = body.child(tools);
         if self.dev_invalid {
             body = body.child(
                 div()

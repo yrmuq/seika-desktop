@@ -33,3 +33,9 @@
 | `SEIKA-DESK-5007` | Could not read a saved chat draft. The original file is preserved. |
 | `SEIKA-DESK-5008` | Attachment path or clipboard image cannot be read or staged. |
 | `SEIKA-DESK-5009` | Full-size photo download or decoding failed. |
+| `SEIKA-DESK-5010` | Audio input, Opus encoding or private draft staging failed. |
+| `SEIKA-DESK-5011` | Voice attachment unavailable, invalid Ogg Opus or output device failed. |
+| `SEIKA-DESK-5012` | Could not save an exported Dev bundle. |
+| `SEIKA-DESK-5013` | Unsupported or unreadable Dev bundle, or local settings could not be saved. |
+| `SEIKA-DESK-5014` | Call, recording, sign-in or send pending during an account switch. |
+| `SEIKA-DESK-5015` | An inactive account is refreshing its session. |

@@ -274,7 +274,11 @@ impl SeikaApp {
                     .items_center()
                     .justify_center()
                     .overflow_hidden();
-                if let Some(key) = source.clone()
+                if cfg!(feature = "livekit-rtc") && crate::app::voice::is_voice(name) {
+                    card =
+                        card.w(px(198.))
+                            .child(self.voice_player(draft.files[i].clone(), pal, cx));
+                } else if let Some(key) = source.clone()
                     && let Some((image, ..)) = self.image_ready(key.clone())
                 {
                     card = card.child(

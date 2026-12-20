@@ -23,6 +23,18 @@ pub enum LanguagePref {
     Ru,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedAccount {
+    pub server: String,
+    pub user: uuid::Uuid,
+    pub username: String,
+    pub token: String,
+}
+impl std::fmt::Debug for SavedAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SavedAccount(..)")
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_server_url")]
@@ -91,6 +103,8 @@ pub struct AppConfig {
     pub saved_username: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub accounts: Vec<SavedAccount>,
 }
 
 fn default_delay() -> u16 {
@@ -174,6 +188,7 @@ impl Default for AppConfig {
             bubble_in_color: None,
             saved_username: String::new(),
             refresh_token: None,
+            accounts: vec![],
         }
     }
 }
@@ -230,8 +245,18 @@ impl AppConfig {
         let raw = serde_json::to_string_pretty(self).map_err(|e| {
             ClientError::new("SEIKA-DESK-5001", format!("serialize config failed: {e}"))
         })?;
-        fs::write(&path, raw)
-            .map_err(|e| ClientError::new("SEIKA-DESK-5001", format!("write config failed: {e}")))
+        {
+            use std::io::Write;
+            let write = || -> std::io::Result<()> {
+                let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+                file.write_all(raw.as_bytes())?;
+                file.as_file().sync_all()?;
+                file.persist(&path)?;
+                Ok(())
+            };
+            write()
+        }
+        .map_err(|e| ClientError::new("SEIKA-DESK-5001", format!("write config failed: {e}")))
     }
 }
 
@@ -241,6 +266,23 @@ fn default_cue_volume() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_session_survives_adding_another_account() {
+        let mut cfg: AppConfig = serde_json::from_value(
+            serde_json::json!({"server_url":"https://one.example","refresh_token":"active"}),
+        )
+        .unwrap();
+        assert!(cfg.accounts.is_empty());
+        cfg.accounts.push(SavedAccount {
+            server: "https://two.example".into(),
+            user: uuid::Uuid::now_v7(),
+            username: "demo".into(),
+            token: "standby".into(),
+        });
+        let loaded: AppConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(loaded.refresh_token.as_deref(), Some("active"));
+        assert_eq!(loaded.accounts[0].token, "standby");
+    }
     #[test]
     fn old_audio_preferences_and_new_defaults_survive_restart() {
         let mut cfg:AppConfig=serde_json::from_value(serde_json::json!({"server_url":"","noise_suppression_level":1,"click_suppression":true})).unwrap();

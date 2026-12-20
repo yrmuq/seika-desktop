@@ -146,14 +146,51 @@ impl Metrics {
         }
         Ok(result)
     }
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        let data: BTreeMap<_, _> = Metric::ALL
+    fn overrides(&self) -> BTreeMap<&'static str, u16> {
+        Metric::ALL
             .iter()
             .filter_map(|&key| {
                 let v = self.0[key as usize];
                 (v != 0).then_some((key.spec().0, v))
             })
-            .collect();
+            .collect()
+    }
+    pub fn export(&self, path: &Path) -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        serde_json::to_writer_pretty(
+            &file,
+            &serde_json::json!({"version":1,"platform":"desktop","values":self.overrides()}),
+        )?;
+        file.persist(path)?;
+        Ok(())
+    }
+    pub fn import(path: &Path) -> io::Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Bundle {
+            version: u8,
+            platform: String,
+            values: BTreeMap<String, u16>,
+        }
+        let data = std::fs::File::open(path)?;
+        if data.metadata()?.len() > 65536 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let bundle: Bundle = serde_json::from_reader(data)?;
+        if bundle.version != 1 || !matches!(bundle.platform.as_str(), "android" | "desktop") {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut result = Self::default();
+        for &key in Metric::ALL {
+            if !matches!(key, Metric::PipHeight | Metric::PipWidth)
+                && let Some(n) = bundle.values.get(key.spec().0)
+            {
+                result.set(key, *n);
+            }
+        }
+        Ok(result)
+    }
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let data = self.overrides();
         if data.is_empty() {
             if path.try_exists()? {
                 std::fs::remove_file(path)?;
@@ -171,6 +208,23 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portable_format_and_bad_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.json");
+        let mut metrics = Metrics::default();
+        metrics.set(Metric::ChatAvatar, 52);
+        metrics.export(&path).unwrap();
+        assert_eq!(Metrics::import(&path).unwrap().get(Metric::ChatAvatar), 52.);
+        std::fs::write(
+            &path,
+            r#"{"version":1,"platform":"android","values":{"chat_avatar":88,"unknown":9}}"#,
+        )
+        .unwrap();
+        assert_eq!(Metrics::import(&path).unwrap().get(Metric::ChatAvatar), 64.);
+        std::fs::write(&path, r#"{"version":2,"platform":"android","values":{}}"#).unwrap();
+        assert!(Metrics::import(&path).is_err());
+    }
     #[test]
     fn dev_steps_use_the_current_value_and_stop_at_limits() {
         for (metric, step) in [

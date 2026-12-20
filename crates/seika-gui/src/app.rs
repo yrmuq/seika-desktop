@@ -223,10 +223,14 @@ enum CallConnectResult {
     },
 }
 
+#[path = "accounts.rs"]
+mod accounts;
 #[path = "activity.rs"]
 pub(crate) mod activity;
 #[path = "chat.rs"]
 pub(crate) mod chat;
+#[path = "voice.rs"]
+pub(crate) mod voice;
 #[derive(Default)]
 pub(crate) struct CallUi {
     pub pending: Option<Uuid>,
@@ -296,6 +300,7 @@ pub struct SeikaApp {
     totp_qr_image: Option<Arc<RenderImage>>,
     pub(crate) session: Option<AuthSession>,
     pub(crate) client: Option<SeikaClient>,
+    pub(crate) idle: HashMap<(String, Uuid), accounts::Idle>,
     ws_rx: Option<UnboundedReceiver<WsEvent>>,
     downloads: HashMap<Uuid, oneshot::Receiver<seika_core::errors::ClientResult<()>>>,
     pending_auth_rx: Option<oneshot::Receiver<AuthTaskResult>>,
@@ -486,6 +491,8 @@ impl SeikaApp {
                     if app.poll_live_state()
                         | app.poll_screens(cx)
                         | app.tick_chat()
+                        | app.tick_accounts()
+                        | app.tick_voice()
                         | app.tick_activity()
                         | app.tick_caret()
                         | app.repeat_metric()
@@ -553,6 +560,7 @@ impl SeikaApp {
             session: None,
             client: None,
             ws_rx: None,
+            idle: HashMap::new(),
             downloads: HashMap::new(),
             pending_auth_rx: None,
             pending_call_rx: None,
@@ -669,7 +677,7 @@ impl SeikaApp {
         match self.rt.block_on(client.refresh(&rtok)) {
             Ok(session) => {
                 client.set_access_token(Some(session.access_token.clone()));
-                self.config.refresh_token = Some(session.refresh_token.clone());
+                self.activated(&session);
                 let _ = self.config.save();
                 self.ws_rx = client.spawn_websocket(self.rt.handle()).ok();
                 self.client = Some(client);
@@ -789,7 +797,7 @@ impl SeikaApp {
                             session,
                         } => {
                             client.set_access_token(Some(session.access_token.clone()));
-                            self.config.refresh_token = Some(session.refresh_token.clone());
+                            self.activated(&session);
                             let _ = self.config.save();
                             self.ws_rx = client.spawn_websocket(self.rt.handle()).ok();
                             self.client = Some(client);
@@ -1201,6 +1209,15 @@ impl SeikaApp {
                         }
                         self.sync_taskbar_badge();
                     }
+                }
+            }
+            "call.answered" => {
+                if self
+                    .incoming_call
+                    .as_ref()
+                    .is_some_and(|inc| ev.payload["chat_id"] == inc.chat_id.to_string())
+                {
+                    self.dismiss_incoming_call();
                 }
             }
             "call.ended" => {
@@ -1869,6 +1886,11 @@ impl SeikaApp {
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && self.chat.voice.recording() {
+            self.chat.voice = Default::default();
+            cx.notify();
+            return;
+        }
         self.reset_caret();
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -2486,6 +2508,10 @@ impl SeikaApp {
     }
 
     fn handle_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if ev.button == MouseButton::Left {
+            self.release_voice();
+            cx.notify();
+        }
         self.chat.selection.dragging = false;
         if let Some(g) = self.chat.gallery.as_mut() {
             g.drag = None;
@@ -3922,9 +3948,14 @@ impl SeikaApp {
     }
 
     pub(crate) fn sign_out(&mut self) {
+        self.detach(true);
+    }
+    fn detach(&mut self, revoke: bool) {
         self.leave_active_call();
         self.pending_auth_rx = None;
-        if let (Some(client), Some(rtok)) = (self.client.clone(), self.config.refresh_token.clone())
+        if revoke
+            && let (Some(client), Some(rtok)) =
+                (self.client.clone(), self.config.refresh_token.clone())
         {
             let _ = self.rt.block_on(client.logout(&rtok));
         }
@@ -3973,6 +4004,13 @@ impl SeikaApp {
         self.bots.clear();
         self.users.clear();
         self.config.refresh_token = None;
+        self.client = None;
+        self.chat_search.clear();
+        self.downloads.clear();
+        self.pending_call_rx = None;
+        self.password_input.clear();
+        self.totp_input.clear();
+        self.error_banner = None;
         let _ = self.config.save();
         self.sync_taskbar_badge();
     }
@@ -4407,6 +4445,7 @@ impl SeikaApp {
 
             card = card
                 .child(header)
+                .child(self.account_list(pal, cx, false))
                 .child(
                     div()
                         .id("btn-choose-login")

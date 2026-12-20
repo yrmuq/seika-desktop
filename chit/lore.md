@@ -24,6 +24,9 @@
 - Advance the read cursor only through visible messages in the active main window and keep the reading position stable while the user is browsing history.
 - Decide remote screen control from the chat type. A group with two connected users is still a group.
 
+- Voice notes use mono Ogg Opus at 48 kHz with voice-*.ogg names for recognition across clients. Releasing the button stages a draft, and only a separate send action publishes it.
+- Switching accounts keeps the previous session available. Revoke a session only on explicit sign-out.
+
 ## Compatibility Workarounds
 
 - Center settings inside the main window on Wayland until dragged outside. Keep this until the compositor supports explicit placement of independent windows.

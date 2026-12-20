@@ -1694,6 +1694,9 @@ mod live {
         (pw_mic_handle, cpal_thread)
     }
 
+    pub mod voice {
+        include!("voice.rs");
+    }
     pub struct MicTest {
         stop: Arc<AtomicBool>,
         gain: Arc<AtomicU32>,
@@ -3168,3 +3171,6 @@ mod stub {
 pub use live::{LiveCallSession, MicTest, list_audio_apps, list_capture_sources};
 #[cfg(not(feature = "livekit-rtc"))]
 pub use stub::{LiveCallSession, MicTest, list_audio_apps, list_capture_sources};
+
+#[cfg(feature = "livekit-rtc")]
+pub use live::voice;

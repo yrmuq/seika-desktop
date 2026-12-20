@@ -9,13 +9,15 @@ use std::path::Path;
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum File {
     Local(PathBuf),
+    Voice(Uuid),
     Pasted(Uuid, String),
     Remote(MessageAttachment),
 }
 impl File {
-    fn path(&self, dir: &Path) -> Option<PathBuf> {
+    pub(crate) fn path(&self, dir: &Path) -> Option<PathBuf> {
         match self {
             Self::Local(path) => Some(path.clone()),
+            Self::Voice(id) => Some(dir.join(format!("voice-{id}.ogg"))),
             Self::Pasted(id, ext) if ["png", "jpg", "webp", "gif"].contains(&ext.as_str()) => {
                 Some(dir.join(format!("{id}.{ext}")))
             }
@@ -108,6 +110,7 @@ impl Selection {
 }
 #[derive(Default)]
 pub(crate) struct ChatUi {
+    pub voice: super::voice::State,
     pub popup: Option<Popup>,
     pub gallery: Option<Gallery>,
     pub draft: Draft,
@@ -383,7 +386,9 @@ impl SeikaApp {
         let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
-        if self.busy() || (self.message_draft.trim().is_empty() && self.chat.draft.files.is_empty())
+        if self.chat.voice.recording()
+            || self.busy()
+            || (self.message_draft.trim().is_empty() && self.chat.draft.files.is_empty())
         {
             return;
         }
@@ -743,7 +748,7 @@ pub(crate) fn summary(msg: &ChatMessage) -> String {
 }
 fn cleanup(dir: &Path, files: &[File]) {
     for file in files {
-        if matches!(file, File::Pasted(..))
+        if matches!(file, File::Pasted(..) | File::Voice(_))
             && let Some(path) = file.path(dir)
         {
             let _ = std::fs::remove_file(path);

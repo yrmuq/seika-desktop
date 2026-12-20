@@ -798,7 +798,11 @@ impl SeikaClient {
                 }
                 if let Ok((stream, _)) = connect_async(&ws_url).await {
                     let (_, mut reader) = stream.split();
-                    while let Some(Ok(msg)) = reader.next().await {
+                    loop {
+                        let msg = tokio::select! {
+                            _=tx.closed()=>return,
+                            packet=reader.next()=>match packet{Some(Ok(msg))=>msg,_=>break}
+                        };
                         if let Ok(text) = msg.into_text()
                             && let Ok(ev) = serde_json::from_str::<WsEvent>(&text)
                             && tx.send(ev).is_err()
