@@ -51,7 +51,7 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn external(mut url: Url) -> Option<reqwest::Response> {
+pub(crate) async fn external(mut url: Url) -> Option<reqwest::Response> {
     // Resolve and pin every hop, including redirects. No cookies, proxy, referer or authorization.
     for _ in 0..5 {
         let host = url.host()?;
@@ -114,8 +114,11 @@ async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-type Preview = (Arc<RenderImage>, f32, f32);
+pub(crate) type Preview = (Arc<RenderImage>, f32, f32);
 fn decode(bytes: Vec<u8>, full: bool) -> Option<Preview> {
+    decode_image(bytes, full, false)
+}
+pub(crate) fn decode_image(bytes: Vec<u8>, full: bool, icon: bool) -> Option<Preview> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -125,7 +128,8 @@ fn decode(bytes: Vec<u8>, full: bool) -> Option<Preview> {
             | image::ImageFormat::Jpeg
             | image::ImageFormat::WebP
             | image::ImageFormat::Gif
-    ) {
+    ) && !(icon && reader.format()? == image::ImageFormat::Ico)
+    {
         return None;
     }
     let mut limits = image::Limits::default();
@@ -141,7 +145,9 @@ fn decode(bytes: Vec<u8>, full: bool) -> Option<Preview> {
         picture.width() as f32 / scale,
         picture.height() as f32 / scale,
     );
-    let mut rgba = if !full && scale > 1. {
+    let mut rgba = if icon {
+        picture.thumbnail(48, 48).to_rgba8()
+    } else if !full && scale > 1. {
         picture.thumbnail(660, 450).to_rgba8()
     } else {
         picture.into_rgba8()
@@ -164,18 +170,22 @@ enum State {
     Failed,
 }
 #[derive(Default)]
-pub(crate) struct Previews(RefCell<HashMap<Source, State>>);
+pub(crate) struct Previews {
+    images: RefCell<HashMap<Source, State>>,
+    pub links: crate::links::Cards,
+}
 impl Previews {
     pub fn clear(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
-        for (_, state) in self.0.get_mut().drain() {
+        self.links.clear(retired);
+        for (_, state) in self.images.get_mut().drain() {
             if let State::Ready((img, ..)) = state {
                 retired.push(img);
             }
         }
     }
     pub fn poll(&mut self) -> bool {
-        let mut dirty = false;
-        for state in self.0.get_mut().values_mut() {
+        let mut dirty = self.links.poll();
+        for state in self.images.get_mut().values_mut() {
             if let State::Loading(rx) = state {
                 *state = match rx.try_recv() {
                     Ok(Some(data)) => State::Ready(data),
@@ -192,7 +202,7 @@ impl Previews {
 impl SeikaApp {
     fn fetch_preview(&self, key: Source) {
         static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
-        let mut cache = self.previews.0.borrow_mut();
+        let mut cache = self.previews.images.borrow_mut();
         if cache.contains_key(&key) || cache.len() >= 128 {
             return;
         }
@@ -218,7 +228,7 @@ impl SeikaApp {
 
     pub(crate) fn image_ready(&self, source: Source) -> Option<Preview> {
         self.fetch_preview(source.clone());
-        match self.previews.0.borrow().get(&source) {
+        match self.previews.images.borrow().get(&source) {
             Some(State::Ready(data)) => Some(data.clone()),
             _ => None,
         }
@@ -235,7 +245,7 @@ impl SeikaApp {
         if automatic {
             self.fetch_preview(key.clone());
         }
-        let cache = self.previews.0.borrow();
+        let cache = self.previews.images.borrow();
         match cache.get(&key) {
             Some(State::Ready((data, w, h))) => div()
                 .w(px(*w))

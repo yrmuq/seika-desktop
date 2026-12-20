@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     app::SeikaApp,
+    links,
     metrics::Metric,
     preview::{Source, web_url},
     theme::Palette,
@@ -30,7 +31,7 @@ use crate::{
 #[derive(Clone, Default)]
 struct Style {
     highlight: HighlightStyle,
-    link: Option<String>,
+    link: Option<url::Url>,
     spoiler: bool,
     quote: bool,
     indent: u8,
@@ -68,18 +69,12 @@ impl Line {
                 .saturating_sub(clean.matches('(').count());
             let suffix = (clean.len() - clean.trim_end_matches(')').len()).min(excess);
             let last = &clean[..clean.len() - suffix];
-            let lower = last.to_ascii_lowercase();
-            let url = if lower.starts_with("www.") {
-                web_url(&format!("https://{last}"))
-            } else {
-                web_url(last)
-            };
+            let url = links::plain_url(last);
             if let Some(url) = url {
                 let p = token.find(last).unwrap_or_default();
                 self.span(&token[..p], style);
                 let mut link = style.clone();
-                link.link = Some(url.into());
-                link.highlight.underline = Some(UnderlineStyle::default());
+                link.link = Some(url);
                 self.span(last, &link);
                 self.span(&token[p + last.len()..], style);
             } else {
@@ -351,7 +346,7 @@ impl Document {
             }
             "a" => {
                 style.literal = true;
-                style.link = el.attr("href").and_then(web_url).map(Into::into);
+                style.link = el.attr("href").and_then(web_url);
                 if style.link.is_some() {
                     style.highlight.underline = Some(UnderlineStyle::default());
                 }
@@ -378,6 +373,16 @@ impl Document {
 }
 
 fn parse(src: &str) -> Vec<Line> {
+    // A standalone URL may contain Markdown delimiters in its path or query.
+    let raw = src.trim();
+    if !raw.contains(char::is_whitespace)
+        && !raw.contains(['<', '>'])
+        && links::plain_url(raw).is_some()
+    {
+        let mut line = Line::default();
+        line.push(raw, &Style::default());
+        return vec![line];
+    }
     let options = Options::ENABLE_GFM
         | Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
@@ -402,6 +407,39 @@ fn parse(src: &str) -> Vec<Line> {
     doc.finish();
     doc.rows
 }
+fn single_link(rows: &[Line]) -> Option<(&url::Url, &str)> {
+    let mut links = rows.iter().flat_map(|line| {
+        line.spans.iter().filter_map(move |(range, style)| {
+            Some((style.link.as_ref()?, &line.text[range.clone()], style))
+        })
+    });
+    let (url, raw, style) = links.next()?;
+    (!style.literal && !style.spoiler && links.next().is_none()).then_some((url, raw))
+}
+
+fn link_color(bg: Rgba) -> Rgba {
+    let channel = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = |c: Rgba| 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
+    let base = luminance(bg) + 0.05;
+    let light = base < 0.23;
+    let target = if light { rgb(0xffffff) } else { rgb(0x000000) };
+    let mut color = if light { rgb(0x78cdff) } else { rgb(0x0053b0) };
+    for _ in 0..16 {
+        let text = luminance(color) + 0.05;
+        if text.max(base) / text.min(base) >= 4.5 {
+            return color;
+        }
+        color = color.blend(target.opacity(0.2));
+    }
+    target
+}
+
 struct Cached {
     src: String,
     pending: Option<oneshot::Receiver<Vec<Line>>>,
@@ -439,6 +477,7 @@ impl SeikaApp {
         &self,
         id: Uuid,
         src: &str,
+        bg: Rgba,
         fg: Rgba,
         pal: Palette,
         cx: &mut Context<Self>,
@@ -477,6 +516,19 @@ impl SeikaApp {
         if cached.pending.is_some() {
             return body.child("…");
         }
+        let single = single_link(&cached.rows);
+        if let Some((url, raw)) = single
+            && raw == src.trim()
+        {
+            self.chat.rows.borrow_mut().remove(&id);
+            return body.children(self.link_card(
+                id,
+                url.clone(),
+                Some(links::label(raw, url)),
+                fg,
+                cx,
+            ));
+        }
         let mut rows = Vec::new();
         for (i, line) in cached.rows.iter().enumerate() {
             let key = format!("message-{id}-{i}");
@@ -505,6 +557,8 @@ impl SeikaApp {
             let mut actions = vec![];
             let mut text = String::new();
             let mut highlights = vec![];
+            let mut badges = vec![];
+            let mut originals = vec![];
             for (range, style) in &line.spans {
                 let start = text.len();
                 let mut h = style.highlight;
@@ -518,9 +572,36 @@ impl SeikaApp {
                     actions.push((range.start, None));
                     ranges.push(start..text.len());
                 } else {
-                    text.push_str(&line.text[range.clone()]);
+                    let raw = &line.text[range.clone()];
+                    if let Some(url) = &style.link
+                        && !style.literal
+                    {
+                        let icon = self
+                            .link_media(url.clone(), single.is_some(), false)
+                            .and_then(|v| v.icon);
+                        // Non-breaking padding reserves a square for the favicon inside the text run.
+                        text.push('\u{a0}');
+                        if icon.is_some() {
+                            text.extend(std::iter::repeat_n('\u{a0}', 5));
+                        }
+                        text.push_str(&links::label(raw, url));
+                        text.push_str("\u{a0}↗\u{a0}");
+                        badges.push(links::Badge {
+                            range: start..text.len(),
+                            icon,
+                        });
+                        originals.push((start..text.len(), raw.to_owned()));
+                        h.color = Some(fg.into());
+                        h.background_color = None;
+                    } else {
+                        text.push_str(raw);
+                    }
                     if let Some(url) = &style.link {
-                        h.color = Some(pal.accent.into());
+                        if style.literal {
+                            h.color = Some(
+                                link_color(h.background_color.map(Rgba::from).unwrap_or(bg)).into(),
+                            );
+                        }
                         actions.push((range.start, Some(url.clone())));
                         ranges.push(start..text.len());
                     }
@@ -560,9 +641,10 @@ impl SeikaApp {
             rows.push(crate::app::chat::TextRow {
                 line: i,
                 text,
+                links: originals,
                 layout: layout.clone(),
             });
-            let block = div()
+            let block = links::badges(div(), layout.clone(), badges, fg, size)
                 .cursor_text()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -609,7 +691,7 @@ impl SeikaApp {
                             }
                             let (start, action) = &actions[index];
                             if let Some(link) = action {
-                                cx.open_url(link);
+                                cx.open_url(link.as_str());
                             } else {
                                 let _ = this.update(cx, |app, cx| {
                                     app.rich.shown.insert((id, i, *start));
@@ -620,6 +702,9 @@ impl SeikaApp {
                     ),
                 ));
             }
+        }
+        if let Some((url, _)) = single {
+            body = body.children(self.link_card(id, url.clone(), None, fg, cx));
         }
         self.chat.rows.borrow_mut().insert(id, rows);
         body
@@ -665,6 +750,32 @@ mod tests {
                 .spans
                 .iter()
                 .all(|(_, s)| s.link.is_none())
+        );
+    }
+    #[test]
+    fn only_a_single_plain_link_produces_a_card() {
+        for src in [
+            "https://one.org и https://two.org",
+            "[текст](https://example.org)",
+            "<a href='https://example.org'>https://example.org</a>",
+            "www.a.org [ссылка](https://b.org)",
+            "||https://example.org||",
+            "`https://example.org`",
+        ] {
+            assert!(single_link(&parse(src)).is_none(), "{src}");
+        }
+        for src in [
+            "https://youtu.be/_123456789_",
+            "https://Example.org/a~b~c?x=5&y=4",
+            "www.Example.org",
+        ] {
+            let rows = parse(src);
+            assert_eq!(single_link(&rows).unwrap().1, src);
+        }
+        let rows = parse("Посмотри тут https://youtu.be/7lCDEYXw3mM?t=8, интересно!");
+        assert_eq!(
+            single_link(&rows).unwrap().1,
+            "https://youtu.be/7lCDEYXw3mM?t=8"
         );
     }
     #[test]

@@ -2460,11 +2460,10 @@ impl SeikaApp {
                 let mut details = format!("{} · {}", history.name, stamp);
                 if is_group {
                     details.push_str(&format!(" · {}", duration(total)));
-                } else {
+                } else if history.answered {
+                    details.push_str(&format!(" · {} {}", self.i18n.t(248), duration(talk)));
+                } else if !history.active && !outgoing {
                     details.push_str(&format!(" · {} {}", self.i18n.t(247), duration(wait)));
-                    if history.answered {
-                        details.push_str(&format!(" · {} {}", self.i18n.t(248), duration(talk)));
-                    }
                 }
                 feed = feed.child(
                     div().flex().justify_center().flex_shrink_0().child(
@@ -2616,6 +2615,11 @@ impl SeikaApp {
                 bubble = bubble.child(self.rich_message(
                     msg.id,
                     &msg.content,
+                    if is_mine {
+                        pal.bubble_out
+                    } else {
+                        pal.bubble_in
+                    },
                     bubble_text_color,
                     pal,
                     cx,
@@ -2741,7 +2745,7 @@ impl SeikaApp {
                 .items_center()
                 .justify_between()
                 .gap(px(18.))
-                .text_color(bubble_muted_color)
+                .text_color(bubble_text_color)
                 .text_size(px(pal.metrics.get(Metric::Time)));
             if is_mine && !chat.is_bot_dm {
                 let (mark, read) = crate::app::activity::readers(&chat.members, msg, is_group);

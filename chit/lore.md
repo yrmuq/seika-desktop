@@ -10,6 +10,7 @@
 
 - Keep Dev visibility separate from numeric overrides. Store only changed values and delete the override file on reset so upgrades can change defaults.
 - Keep external image requests separate from authenticated attachments to prevent message authors receiving Seika credentials. Disabling automatic external loading must leave attachment previews available.
+- Display the actual host for plain links, preserve the original URL on copy, and leave authored Markdown/HTML link text intact. Only a single plain link may request a page preview. External image consent also covers page metadata and favicons.
 - In one-to-one calls a short press stops the other screen share, while a 1.5-second hold ends the call. Group viewers only hide a share locally.
 
 - Send typing actions without draft content to keep unsent text private.

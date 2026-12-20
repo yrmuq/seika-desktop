@@ -85,6 +85,7 @@ pub(crate) struct TextRow {
     pub line: usize,
     pub text: String,
     pub layout: TextLayout,
+    pub links: Vec<(Range<usize>, String)>,
 }
 #[derive(Default)]
 pub(crate) struct Selection {
@@ -137,7 +138,25 @@ impl ChatUi {
             .iter()
             .filter_map(|row| {
                 let range = s.range(s.id, row.line, row.text.len());
-                (!range.is_empty()).then(|| row.text.get(range)).flatten()
+                if range.is_empty() {
+                    return None;
+                }
+                let mut part = String::new();
+                let mut cursor = range.start;
+                for (badge, raw) in &row.links {
+                    if badge.end <= range.start || badge.start >= range.end {
+                        continue;
+                    }
+                    if cursor < badge.start {
+                        part.push_str(row.text.get(cursor..badge.start)?);
+                    }
+                    part.push_str(raw);
+                    cursor = badge.end;
+                }
+                if cursor < range.end {
+                    part.push_str(row.text.get(cursor..range.end)?);
+                }
+                Some(part)
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -765,6 +784,33 @@ fn file_urls(text: &str) -> Option<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_badges_copy_full_urls_even_when_partially_selected() {
+        let id = Uuid::now_v7();
+        let mut chat = ChatUi::default();
+        chat.rows.get_mut().insert(
+            id,
+            vec![TextRow {
+                line: 0,
+                text: "a abc + xyz b".into(),
+                layout: TextLayout::default(),
+                links: vec![
+                    (2..5, "https://abc.org/a".into()),
+                    (8..11, "https://xyz.org/B".into()),
+                ],
+            }],
+        );
+        chat.selection = Selection {
+            id,
+            start: (0, 10),
+            end: (0, 3),
+            dragging: false,
+        };
+        assert_eq!(
+            chat.selected().unwrap(),
+            "https://abc.org/a + https://xyz.org/B"
+        );
+    }
     #[test]
     fn backwards_selection_is_limited_to_one_message() {
         let id = Uuid::now_v7();
