@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::errors::{ClientError, ClientResult};
 use crate::models::{
-    AuthChallenge, AuthSession, BotInfo, CallJoinInfo, ChatMessage, ChatSummary, GroupVote,
-    MessageAttachment, ServerMeta, UserInfo, WsEvent,
+    AuthChallenge, AuthSession, BotInfo, CallJoinInfo, ChatMessage, ChatSummary, DiscoverGroup,
+    GroupVote, MessageAttachment, ServerMeta, UserInfo, WsEvent,
 };
 
 #[derive(Clone)]
@@ -343,6 +343,8 @@ impl SeikaClient {
         name: &str,
         governance_mode: &str,
         member_ids: &[Uuid],
+        bot_ids: &[Uuid],
+        is_private: bool,
     ) -> ClientResult<ChatSummary> {
         let resp = self
             .auth_header(self.http.post(self.url("/api/v1/chats/group")))
@@ -350,11 +352,81 @@ impl SeikaClient {
                 "name": name,
                 "governance_mode": governance_mode,
                 "member_ids": member_ids,
+                "bot_ids": bot_ids,
+                "is_private": is_private,
             }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
         self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn update_group(
+        &self,
+        chat_id: Uuid,
+        name: Option<&str>,
+        is_private: Option<bool>,
+    ) -> ClientResult<ChatSummary> {
+        let resp = self
+            .auth_header(self.http.patch(self.url(&format!("/api/v1/chats/{chat_id}"))))
+            .json(&serde_json::json!({
+                "name": name,
+                "is_private": is_private,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn discover_groups(&self, q: &str) -> ClientResult<Vec<DiscoverGroup>> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .get(self.url("/api/v1/chats/discover"))
+                    .query(&[("q", q)]),
+            )
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn join_group(
+        &self,
+        chat_id: Uuid,
+        from_message_id: Option<Uuid>,
+    ) -> ClientResult<ChatSummary> {
+        let resp = self
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/join"))),
+            )
+            .json(&serde_json::json!({ "from_message_id": from_message_id }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2001").await
+    }
+
+    pub async fn chat_actions(
+        &self,
+        chat_ids: &[Uuid],
+        action: &str,
+        seconds: Option<i64>,
+    ) -> ClientResult<()> {
+        let mut body = serde_json::json!({ "action": action, "chat_ids": chat_ids });
+        if let Some(secs) = seconds {
+            body["seconds"] = serde_json::json!(secs);
+        }
+        let resp = self
+            .auth_header(self.http.post(self.url("/api/v1/chats/actions")))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2003", e.to_string()))?;
+        let _: serde_json::Value = self.decode_response(resp, "SEIKA-DESK-2003").await?;
+        Ok(())
     }
 
     pub async fn add_member(
@@ -445,7 +517,8 @@ impl SeikaClient {
         content: &str,
         ids: &[Uuid],
     ) -> ClientResult<ChatMessage> {
-        self.write_message(chat, content, ids, None, None).await
+        self.write_message(chat, content, ids, &[], None, None)
+            .await
     }
 
     pub async fn messages_before(
@@ -471,6 +544,7 @@ impl SeikaClient {
         chat_id: Uuid,
         content: &str,
         attachment_ids: &[Uuid],
+        shares: &[(String, Uuid)],
         reply_to: Option<Uuid>,
         edit: Option<Uuid>,
     ) -> ClientResult<ChatMessage> {
@@ -479,7 +553,21 @@ impl SeikaClient {
             Some(id) => self.http.patch(self.url(&format!("{path}/{id}"))),
             None => self.http.post(self.url(&path)),
         };
-        let resp=self.auth_header(req).json(&serde_json::json!({"content":content,"attachment_ids":attachment_ids,"reply_to":reply_to})).send().await.map_err(|e|ClientError::new("SEIKA-DESK-2001",e.to_string()))?;
+        let share_json: Vec<serde_json::Value> = shares
+            .iter()
+            .map(|(kind, id)| serde_json::json!({ "kind": kind, "id": id }))
+            .collect();
+        let resp = self
+            .auth_header(req)
+            .json(&serde_json::json!({
+                "content": content,
+                "attachment_ids": attachment_ids,
+                "shares": share_json,
+                "reply_to": reply_to,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
         self.decode_response(resp, "SEIKA-DESK-2001").await
     }
     pub async fn delete_message(&self, chat: Uuid, id: Uuid) -> ClientResult<()> {
@@ -582,9 +670,44 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-2002").await
     }
 
-    pub async fn list_bots(&self) -> ClientResult<Vec<BotInfo>> {
+    pub async fn create_privacy_vote(
+        &self,
+        chat_id: Uuid,
+        target_private: bool,
+    ) -> ClientResult<GroupVote> {
         let resp = self
-            .auth_header(self.http.get(self.url("/api/v1/bots")))
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/chats/{chat_id}/votes"))),
+            )
+            .json(&serde_json::json!({
+                "kind": "change_privacy",
+                "target_private": target_private,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2002", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-2002").await
+    }
+
+    pub async fn list_bots(&self) -> ClientResult<Vec<BotInfo>> {
+        self.list_bots_query("", false).await
+    }
+
+    pub async fn list_bots_query(
+        &self,
+        q: &str,
+        include_public: bool,
+    ) -> ClientResult<Vec<BotInfo>> {
+        let mut req = self.http.get(self.url("/api/v1/bots"));
+        if !q.is_empty() {
+            req = req.query(&[("q", q)]);
+        }
+        if include_public {
+            req = req.query(&[("include_public", "true")]);
+        }
+        let resp = self
+            .auth_header(req)
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
@@ -596,6 +719,7 @@ impl SeikaClient {
         username: &str,
         name: &str,
         outbound_webhook_url: Option<&str>,
+        is_private: bool,
     ) -> ClientResult<BotInfo> {
         let resp = self
             .auth_header(self.http.post(self.url("/api/v1/bots")))
@@ -603,11 +727,30 @@ impl SeikaClient {
                 "username": username,
                 "name": name,
                 "outbound_webhook_url": outbound_webhook_url,
+                "is_private": is_private,
             }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
         self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn open_bot_chat(
+        &self,
+        bot_id: Uuid,
+        from_message_id: Option<Uuid>,
+    ) -> ClientResult<Uuid> {
+        let resp = self
+            .auth_header(self.http.post(self.url(&format!("/api/v1/bots/{bot_id}/open"))))
+            .json(&serde_json::json!({ "from_message_id": from_message_id }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        let val: serde_json::Value = self.decode_response(resp, "SEIKA-DESK-3001").await?;
+        val.get("id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or_else(|| ClientError::new("SEIKA-DESK-3001", "Missing chat ID"))
     }
 
     pub async fn get_bot(&self, bot_id: Uuid) -> ClientResult<BotInfo> {
@@ -625,6 +768,7 @@ impl SeikaClient {
         username: Option<&str>,
         name: Option<&str>,
         outbound_webhook_url: Option<&str>,
+        is_private: Option<bool>,
     ) -> ClientResult<BotInfo> {
         let resp = self
             .auth_header(self.http.patch(self.url(&format!("/api/v1/bots/{bot_id}"))))
@@ -632,6 +776,7 @@ impl SeikaClient {
                 "username": username,
                 "name": name,
                 "outbound_webhook_url": outbound_webhook_url,
+                "is_private": is_private,
             }))
             .send()
             .await

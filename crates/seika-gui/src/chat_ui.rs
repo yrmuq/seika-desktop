@@ -250,7 +250,7 @@ impl SeikaApp {
                     ),
             );
         }
-        if !draft.files.is_empty() {
+        if !draft.files.is_empty() || !draft.shares.is_empty() {
             let files = draft
                 .files
                 .iter()
@@ -263,6 +263,73 @@ impl SeikaApp {
                 .px(px(14.))
                 .py(px(10.))
                 .gap(px(10.));
+            for (i, share) in draft.shares.iter().enumerate() {
+                let is_bot = share.kind == "bot";
+                let label = if share.name.is_empty() {
+                    self.i18n.t(if is_bot { 81 } else { 80 }).to_owned()
+                } else {
+                    share.name.clone()
+                };
+                let kind_label = self.i18n.t(if is_bot { 81 } else { 80 }).to_owned();
+                tray = tray.child(
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .h(px(62.))
+                        .pl(px(10.))
+                        .pr(px(34.))
+                        .rounded(px(12.))
+                        .bg(pal.surface_alt)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(render_avatar_circle(&label, 34., false, is_bot, pal))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .max_w(px(160.))
+                                        .truncate()
+                                        .text_size(px(pal.metrics.get(Metric::People)))
+                                        .text_color(pal.text)
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(pal.metrics.get(Metric::Bytes)))
+                                        .text_color(pal.muted)
+                                        .child(kind_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("remove-share", i))
+                                .absolute()
+                                .right(px(6.))
+                                .top(px(6.))
+                                .size(px(21.))
+                                .rounded_full()
+                                .aria_label(self.i18n.t(305).to_owned())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(0xd83345))
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .text_size(px(18.))
+                                .child("×")
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.remove_share(i);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
             for (i, (name, bytes, source)) in files.iter().enumerate() {
                 let mut card = div()
                     .relative()

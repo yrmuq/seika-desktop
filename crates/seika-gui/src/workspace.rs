@@ -3,6 +3,8 @@ use crate::app::hardware::Kind;
 mod chat_ui;
 #[path = "device_ui.rs"]
 mod device_ui;
+#[path = "fold_ui.rs"]
+mod fold_ui;
 use crate::metrics::Metric;
 use std::sync::atomic::Ordering;
 
@@ -10,9 +12,9 @@ use chrono::{DateTime, Local, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     BorderStyle, Bounds, ClipboardItem, Context, Edges, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathBuilder, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, canvas, div, fill, img, point, px, quad, rgb,
-    size,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathBuilder, ScrollWheelEvent,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, canvas, div, fill, img, point,
+    px, quad, rgb, size,
 };
 use seika_core::config::{LanguagePref, ThemePref};
 use seika_core::models::{ChatSummary, GroupVote};
@@ -48,6 +50,10 @@ impl SeikaApp {
                     }
                     if this.call_popover.is_some() {
                         this.call_popover = None;
+                        dirty = true;
+                    }
+                    if this.fold.composer_plus_menu {
+                        this.fold.composer_plus_menu = false;
                         dirty = true;
                     }
                     if dirty {
@@ -186,6 +192,15 @@ impl SeikaApp {
                     ),
             );
         }
+        if self.fold.chat_context_menu.is_some() {
+            root = root.child(self.render_chat_context_menu(pal, cx));
+        }
+        if self.fold.select_confirm_delete {
+            root = root.child(self.render_select_delete_confirm(pal, cx));
+        }
+        if self.fold.share_picker.is_some() {
+            root = root.child(self.render_share_picker_overlay(pal, cx));
+        }
         if self.chat.popup.is_some() {
             root = root.child(self.chat_popup(pal, cx));
         }
@@ -234,6 +249,9 @@ impl SeikaApp {
     }
 
     fn render_sidebar(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.fold.directory_open {
+            return self.render_directory_sidebar(pal, cx);
+        }
         let me_name = self
             .session
             .as_ref()
@@ -303,75 +321,20 @@ impl SeikaApp {
                             .id("btn-top-plus")
                             .size(px((pal.metrics.get(Metric::Plus) + 6.).max(30.)))
                             .rounded(px(8.0))
-                            .bg(if self.plus_menu_open {
-                                pal.accent
-                            } else {
-                                gpui::rgba(0)
-                            })
-                            .hover(|s| {
-                                s.bg(if self.plus_menu_open {
-                                    pal.accent
-                                } else {
-                                    pal.item_hover
-                                })
-                            })
-                            .text_color(if self.plus_menu_open {
-                                pal.accent_text
-                            } else {
-                                pal.text
-                            })
+                            .bg(gpui::rgba(0))
+                            .hover(|s| s.bg(pal.item_hover))
+                            .text_color(pal.text)
                             .text_size(px(pal.metrics.get(Metric::Plus)))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.plus_menu_open = !this.plus_menu_open;
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_directory();
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
                             .child("+"),
-                    )
-                    .child(
-                        div()
-                            .id("btn-top-search")
-                            .w(px(30.0))
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(if self.search_open {
-                                pal.accent
-                            } else {
-                                gpui::rgba(0)
-                            })
-                            .hover(|s| {
-                                s.bg(if self.search_open {
-                                    pal.accent
-                                } else {
-                                    pal.item_hover
-                                })
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.plus_menu_open = false;
-                                this.search_open = !this.search_open;
-                                if this.search_open {
-                                    this.select_field_end(ActiveField::ChatSearch);
-                                    window.focus(&this.focus_handle, cx);
-                                } else {
-                                    this.chat_search.clear();
-                                    if this.active_field == ActiveField::ChatSearch {
-                                        this.active_field = ActiveField::None;
-                                    }
-                                }
-                                cx.notify();
-                            }))
-                            .child(render_search_icon(if self.search_open {
-                                pal.accent_text
-                            } else {
-                                pal.text
-                            })),
                     )
                     .child(
                         div()
@@ -392,20 +355,65 @@ impl SeikaApp {
                     ),
             );
 
-        let search_bar = if self.search_open {
+        let top_bar = if self.fold.selected_chats.is_empty() {
+            top_bar
+        } else {
+            self.render_selection_header(pal, cx)
+        };
+
+        let search_open_amt = self.fold.search_h.value.clamp(0.0, 1.0);
+        let search_bar = if search_open_amt > 0.01 {
+            let full_h = pal.metrics.get(Metric::TabsHeight) + 12.0;
             Some(
                 div()
+                    .h(px(full_h * search_open_amt))
+                    .overflow_hidden()
+                    .flex_shrink_0()
                     .px(px(10.0))
-                    .py(px(8.0))
-                    .border_b_1()
-                    .border_color(pal.border)
-                    .child(self.render_compact_input(
+                    .py(px(6.0 * search_open_amt))
+                    .child(self.render_pill_search(
                         "input-chat-search",
                         self.i18n.t(61),
                         &self.chat_search,
-                        false,
                         ActiveField::ChatSearch,
                         pal,
+                        cx,
+                    )),
+            )
+        } else {
+            None
+        };
+
+        let categories = crate::app::motion::chat_categories(&self.chats);
+        let active_cat_idx = categories
+            .iter()
+            .position(|&c| c == self.fold.category)
+            .unwrap_or(0);
+        let active_cat = categories[active_cat_idx];
+        let cat_bar = if categories.len() > 1 {
+            let labels: Vec<String> = categories
+                .iter()
+                .map(|&cat| match cat {
+                    "Groups" => self.i18n.t(64).to_string(),
+                    "People" => self.i18n.t(65).to_string(),
+                    "Bots" => self.i18n.t(17).to_string(),
+                    _ => self.i18n.t(340).to_string(),
+                })
+                .collect();
+            Some(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .flex_shrink_0()
+                    .child(self.render_segmented_pill(
+                        "cat-pill",
+                        &labels,
+                        (active_cat_idx, self.fold.pill.value),
+                        pal,
+                        |this, i, _| {
+                            let cats = crate::app::motion::chat_categories(&this.chats);
+                            this.fold.select_category(&cats, i);
+                        },
                         cx,
                     )),
             )
@@ -421,171 +429,205 @@ impl SeikaApp {
             self.chat_display_title(c)
                 .to_ascii_lowercase()
                 .contains(&query)
+                || c.last_message_preview
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(&query))
         };
 
-        let mut unread_groups: Vec<&ChatSummary> = self
-            .chats
-            .iter()
-            .filter(|c| c.kind == "group" && c.has_unread() && matches_query(c))
-            .collect();
-        unread_groups.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
-
-        let mut unread_people: Vec<&ChatSummary> = self
-            .chats
-            .iter()
-            .filter(|c| c.kind == "direct" && !c.is_bot_dm && c.has_unread() && matches_query(c))
-            .collect();
-        unread_people.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
-
-        let mut unread_bots: Vec<&ChatSummary> = self
-            .chats
-            .iter()
-            .filter(|c| c.is_bot_dm && c.has_unread() && matches_query(c))
-            .collect();
-        unread_bots.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
-
-        let mut read_groups: Vec<&ChatSummary> = self
-            .chats
-            .iter()
-            .filter(|c| c.kind == "group" && !c.has_unread() && matches_query(c))
-            .collect();
-        read_groups.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
-
-        let mut read_people: Vec<&ChatSummary> = self
-            .chats
-            .iter()
-            .filter(|c| c.kind == "direct" && !c.is_bot_dm && !c.has_unread() && matches_query(c))
-            .collect();
-        read_people.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
-
-        let mut read_bots: Vec<&ChatSummary> = self
-            .chats
-            .iter()
-            .filter(|c| c.is_bot_dm && !c.has_unread() && matches_query(c))
-            .collect();
-        read_bots.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
-
-        let mut list = div()
-            .id("sidebar-chat-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+        let mut list_inner = div()
+            .relative()
+            .top(px(self.fold.sidebar_bounce.spring.value))
+            .left(px(self.fold.page_x.value))
             .flex()
             .flex_col()
             .py(px(6.0))
             .gap(px(2.0));
 
-        // 1. Collapsible Unread Groups block at the very top
-        if !unread_groups.is_empty() {
-            let total_group_unread: i64 = unread_groups.iter().map(|c| c.unread_total()).sum();
-            let collapsed = self.collapse_unread_groups;
-            list = list.child(render_section_header(
-                "sec-unread-groups",
-                self.i18n.t(62),
-                collapsed,
-                Some((total_group_unread, pal.accent)),
-                pal,
-                cx.listener(|this, _, _, cx| {
-                    this.collapse_unread_groups = !this.collapse_unread_groups;
-                    cx.notify();
-                }),
-            ));
-            if !collapsed {
-                for chat in &unread_groups {
-                    list = list.child(self.render_chat_row(chat, pal, cx));
+        if active_cat != "All" {
+            let mut filtered: Vec<&ChatSummary> = self
+                .chats
+                .iter()
+                .filter(|c| crate::app::motion::chat_category(c) == active_cat && matches_query(c))
+                .collect();
+            filtered.sort_by_key(|c| {
+                (
+                    std::cmp::Reverse(c.has_unread()),
+                    std::cmp::Reverse(c.last_message_at),
+                )
+            });
+            list_inner = list_inner.child(div().h(px(26.0)).flex_shrink_0());
+            for chat in filtered {
+                list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
+            }
+        } else {
+            let mut unread_groups: Vec<&ChatSummary> = self
+                .chats
+                .iter()
+                .filter(|c| c.kind == "group" && c.has_unread() && matches_query(c))
+                .collect();
+            unread_groups.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
+
+            let mut unread_people: Vec<&ChatSummary> = self
+                .chats
+                .iter()
+                .filter(|c| {
+                    c.kind == "direct" && !c.is_bot_dm && c.has_unread() && matches_query(c)
+                })
+                .collect();
+            unread_people.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
+
+            let mut unread_bots: Vec<&ChatSummary> = self
+                .chats
+                .iter()
+                .filter(|c| c.is_bot_dm && c.has_unread() && matches_query(c))
+                .collect();
+            unread_bots.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
+
+            let mut read_groups: Vec<&ChatSummary> = self
+                .chats
+                .iter()
+                .filter(|c| c.kind == "group" && !c.has_unread() && matches_query(c))
+                .collect();
+            read_groups.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
+
+            let mut read_people: Vec<&ChatSummary> = self
+                .chats
+                .iter()
+                .filter(|c| {
+                    c.kind == "direct" && !c.is_bot_dm && !c.has_unread() && matches_query(c)
+                })
+                .collect();
+            read_people.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
+
+            let mut read_bots: Vec<&ChatSummary> = self
+                .chats
+                .iter()
+                .filter(|c| c.is_bot_dm && !c.has_unread() && matches_query(c))
+                .collect();
+            read_bots.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
+
+            if !unread_groups.is_empty() {
+                let total_group_unread: i64 = unread_groups.iter().map(|c| c.unread_total()).sum();
+                let collapsed = self.collapse_unread_groups;
+                list_inner = list_inner.child(render_section_header(
+                    "sec-unread-groups",
+                    self.i18n.t(62),
+                    collapsed,
+                    Some((total_group_unread, pal.accent)),
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.collapse_unread_groups = !this.collapse_unread_groups;
+                        cx.notify();
+                    }),
+                ));
+                if !collapsed {
+                    for chat in &unread_groups {
+                        list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
+                    }
+                }
+                list_inner =
+                    list_inner.child(div().mx(px(12.0)).my(px(4.0)).h(px(1.0)).bg(pal.divider));
+            }
+
+            if !unread_people.is_empty() || !unread_bots.is_empty() {
+                list_inner = list_inner.child(
+                    div()
+                        .px(px(14.0))
+                        .pt(px(6.0))
+                        .pb(px(4.0))
+                        .text_size(px(pal.metrics.get(Metric::Section)))
+                        .text_color(pal.muted)
+                        .child(self.i18n.t(63).to_string()),
+                );
+
+                for chat in &unread_people {
+                    list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
+                }
+
+                if !unread_bots.is_empty() {
+                    list_inner =
+                        list_inner.child(div().mx(px(14.0)).my(px(5.0)).h(px(1.0)).bg(pal.divider));
+                    for chat in &unread_bots {
+                        list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
+                    }
+                }
+
+                list_inner =
+                    list_inner.child(div().mx(px(12.0)).my(px(6.0)).h(px(1.0)).bg(pal.divider));
+            }
+
+            if !read_groups.is_empty() {
+                let collapsed = self.collapse_groups;
+                list_inner = list_inner.child(render_section_header(
+                    "sec-groups",
+                    self.i18n.t(64),
+                    collapsed,
+                    None,
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.collapse_groups = !this.collapse_groups;
+                        cx.notify();
+                    }),
+                ));
+                if !collapsed {
+                    for chat in &read_groups {
+                        list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
+                    }
                 }
             }
-            list = list.child(div().mx(px(12.0)).my(px(4.0)).h(px(1.0)).bg(pal.divider));
-        }
 
-        // 2. Unread DMs: People sub-block, horizontal divider line, Bots sub-block
-        if !unread_people.is_empty() || !unread_bots.is_empty() {
-            list = list.child(
-                div()
-                    .px(px(14.0))
-                    .pt(px(6.0))
-                    .pb(px(4.0))
-                    .text_size(px(pal.metrics.get(Metric::Section)))
-                    .text_color(pal.muted)
-                    .child(self.i18n.t(63).to_string()),
-            );
-
-            for chat in &unread_people {
-                list = list.child(self.render_chat_row(chat, pal, cx));
-            }
-
-            if !unread_bots.is_empty() {
-                list = list.child(div().mx(px(14.0)).my(px(5.0)).h(px(1.0)).bg(pal.divider));
-                for chat in &unread_bots {
-                    list = list.child(self.render_chat_row(chat, pal, cx));
+            if !read_people.is_empty() {
+                let collapsed = self.collapse_people;
+                list_inner = list_inner.child(render_section_header(
+                    "sec-people",
+                    self.i18n.t(65),
+                    collapsed,
+                    None,
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.collapse_people = !this.collapse_people;
+                        cx.notify();
+                    }),
+                ));
+                if !collapsed {
+                    for chat in &read_people {
+                        list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
+                    }
                 }
             }
 
-            list = list.child(div().mx(px(12.0)).my(px(6.0)).h(px(1.0)).bg(pal.divider));
-        }
-
-        // 3. Collapsible Groups section
-        if !read_groups.is_empty() {
-            let collapsed = self.collapse_groups;
-            list = list.child(render_section_header(
-                "sec-groups",
-                self.i18n.t(64),
-                collapsed,
-                None,
-                pal,
-                cx.listener(|this, _, _, cx| {
-                    this.collapse_groups = !this.collapse_groups;
-                    cx.notify();
-                }),
-            ));
-            if !collapsed {
-                for chat in &read_groups {
-                    list = list.child(self.render_chat_row(chat, pal, cx));
+            if !read_bots.is_empty() {
+                let collapsed = self.collapse_bots;
+                list_inner = list_inner.child(render_section_header(
+                    "sec-bots",
+                    self.i18n.t(17),
+                    collapsed,
+                    None,
+                    pal,
+                    cx.listener(|this, _, _, cx| {
+                        this.collapse_bots = !this.collapse_bots;
+                        cx.notify();
+                    }),
+                ));
+                if !collapsed {
+                    for chat in &read_bots {
+                        list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
+                    }
                 }
             }
         }
 
-        // 4. Collapsible People section
-        {
-            let collapsed = self.collapse_people;
-            list = list.child(render_section_header(
-                "sec-people",
-                self.i18n.t(65),
-                collapsed,
-                None,
-                pal,
-                cx.listener(|this, _, _, cx| {
-                    this.collapse_people = !this.collapse_people;
-                    cx.notify();
-                }),
-            ));
-            if !collapsed {
-                for chat in &read_people {
-                    list = list.child(self.render_chat_row(chat, pal, cx));
-                }
-            }
-        }
-
-        // 5. Collapsible Bots section
-        if !read_bots.is_empty() {
-            let collapsed = self.collapse_bots;
-            list = list.child(render_section_header(
-                "sec-bots",
-                self.i18n.t(17),
-                collapsed,
-                None,
-                pal,
-                cx.listener(|this, _, _, cx| {
-                    this.collapse_bots = !this.collapse_bots;
-                    cx.notify();
-                }),
-            ));
-            if !collapsed {
-                for chat in &read_bots {
-                    list = list.child(self.render_chat_row(chat, pal, cx));
-                }
-            }
-        }
+        let list = div()
+            .id("sidebar-chat-list")
+            .track_scroll(&self.fold.sidebar_scroll)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
+                this.handle_sidebar_wheel(ev, window, cx);
+            }))
+            .child(list_inner);
 
         let mut sidebar = div()
             .relative()
@@ -598,6 +640,9 @@ impl SeikaApp {
             .child(top_bar);
 
         if let Some(bar) = search_bar {
+            sidebar = sidebar.child(bar);
+        }
+        if let Some(bar) = cat_bar {
             sidebar = sidebar.child(bar);
         }
         if self.idle.values().any(|a| a.unread > 0 || a.ring.is_some()) {
@@ -771,6 +816,8 @@ impl SeikaApp {
             ));
         }
 
+        let checked = self.fold.selected_chats.contains(&chat_id);
+        let highlighted = selected || checked;
         div()
             .id(SharedString::from(format!("chat-row-{chat_id}")))
             .min_h(px(pal.metrics.get(Metric::ChatRowHeight)))
@@ -781,43 +828,77 @@ impl SeikaApp {
                 ((pal.metrics.get(Metric::ChatRowHeight) - 42.) * 0.5).clamp(2., 8.)
             ))
             .rounded(px(10.0))
-            .bg(if selected {
+            .bg(if highlighted {
                 pal.item_active
             } else {
                 pal.sidebar
             })
-            .hover(move |s| if selected { s } else { s.bg(pal.item_hover) })
+            .hover(move |s| if highlighted { s } else { s.bg(pal.item_hover) })
             .cursor_pointer()
             .flex()
             .items_center()
             .gap(px(10.0))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.fold.chat_context_menu = Some((ev.position, chat_id, false));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.select_chat(chat_id);
-                window.focus(&this.focus_handle, cx);
+                if !this.fold.selected_chats.is_empty() {
+                    this.toggle_selected_chat(chat_id);
+                } else {
+                    this.select_chat(chat_id);
+                    window.focus(&this.focus_handle, cx);
+                }
                 cx.notify();
             }))
             .child(
-                if is_bot
-                    && let Some(bot) = chat.bots.first()
-                    && let Some(avatar) = self.bot_avatars.get(&bot.bot_id)
-                {
-                    img(avatar.clone())
-                        .w(px(pal.metrics.get(Metric::ChatAvatar)))
-                        .h(px(pal.metrics.get(Metric::ChatAvatar)))
-                        .rounded_full()
-                        .object_fit(ObjectFit::Cover)
-                        .flex_shrink_0()
-                        .into_any_element()
-                } else {
-                    render_avatar_circle(
-                        &title,
-                        pal.metrics.get(Metric::ChatAvatar),
-                        online,
-                        is_bot,
-                        pal,
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(
+                        if is_bot
+                            && let Some(bot) = chat.bots.first()
+                            && let Some(avatar) = self.bot_avatars.get(&bot.bot_id)
+                        {
+                            img(avatar.clone())
+                                .w(px(pal.metrics.get(Metric::ChatAvatar)))
+                                .h(px(pal.metrics.get(Metric::ChatAvatar)))
+                                .rounded_full()
+                                .object_fit(ObjectFit::Cover)
+                                .flex_shrink_0()
+                                .into_any_element()
+                        } else {
+                            render_avatar_circle(
+                                &title,
+                                pal.metrics.get(Metric::ChatAvatar),
+                                online && !checked,
+                                is_bot,
+                                pal,
+                            )
+                            .into_any_element()
+                        },
                     )
-                    .into_any_element()
-                },
+                    .when(checked, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right(px(-2.0))
+                                .bottom(px(-2.0))
+                                .size(px(18.0))
+                                .rounded_full()
+                                .bg(pal.accent)
+                                .text_color(pal.accent_text)
+                                .text_size(px(11.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child("✓"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -991,6 +1072,17 @@ impl SeikaApp {
             );
         }
 
+        if let Some(pane) = self.fold.right_create {
+            return match pane {
+                crate::app::motion::CreatePane::Group => {
+                    container.child(self.render_right_create_group(pal, cx))
+                }
+                crate::app::motion::CreatePane::Bot => {
+                    container.child(self.render_right_create_bot(pal, cx))
+                }
+            };
+        }
+
         let selected_chat = self
             .selected_chat_id
             .and_then(|id| self.chats.iter().find(|c| c.id == id));
@@ -1063,6 +1155,29 @@ impl SeikaApp {
                 );
             }
             container = container.child(self.render_chat_header(chat, pal, cx));
+            let msg_search_amt = self.fold.msg_search_h.value.clamp(0.0, 1.0);
+            if msg_search_amt > 0.01 {
+                let full_h = pal.metrics.get(Metric::TabsHeight) + 12.0;
+                container = container.child(
+                    div()
+                        .h(px(full_h * msg_search_amt))
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .bg(pal.surface)
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .px(px(16.0))
+                        .py(px(6.0 * msg_search_amt))
+                        .child(self.render_pill_search(
+                            "input-msg-search",
+                            self.i18n.t(364),
+                            &self.fold.message_search,
+                            ActiveField::MessageSearch,
+                            pal,
+                            cx,
+                        )),
+                );
+            }
         }
 
         // Call stage when in call in this chat
@@ -1143,7 +1258,40 @@ impl SeikaApp {
                 .unwrap_or_else(|| self.i18n.t(337).to_owned())
         };
 
-        let mut header_actions = div().flex().items_center().gap(px(8.0));
+        let mut header_actions = div().flex().items_center().gap(px(8.0)).child(
+            div()
+                .id("btn-chat-search")
+                .size(px(34.0))
+                .rounded_full()
+                .bg(if self.fold.message_search_open {
+                    pal.accent
+                } else {
+                    gpui::rgba(0)
+                })
+                .hover(|s| {
+                    s.bg(if self.fold.message_search_open {
+                        pal.accent
+                    } else {
+                        pal.item_hover
+                    })
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_message_search();
+                    if this.fold.message_search_open {
+                        window.focus(&this.focus_handle, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(render_search_icon(if self.fold.message_search_open {
+                    pal.accent_text
+                } else {
+                    pal.text
+                })),
+        );
         if !chat.is_bot_dm {
             header_actions = header_actions.child(
                 div()
@@ -2439,7 +2587,18 @@ impl SeikaApp {
             .py(px(14.0))
             .flex()
             .flex_col()
-            .gap(px(8.0));
+            .gap(px(8.0))
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
+                let y = this.messages_scroll_handle.offset().y;
+                let max = this.messages_scroll_handle.max_offset().y;
+                this.fold
+                    .messages_bounce
+                    .kick(dy, y >= px(-1.5), max + y <= px(1.5), false);
+                if this.fold.messages_bounce.active() {
+                    cx.notify();
+                }
+            }));
 
         if self.messages.is_empty() {
             feed = feed.child(
@@ -2457,8 +2616,24 @@ impl SeikaApp {
             return feed;
         }
 
+        let msg_query = self.fold.message_search.trim().to_ascii_lowercase();
+        let bounce_y = self.fold.messages_bounce.spring.value;
+        if bounce_y.abs() > 0.2 {
+            feed = feed.top(px(bounce_y));
+        }
+
         self.chat.rows.borrow_mut().clear();
         for msg in &self.messages {
+            if !msg_query.is_empty()
+                && !msg.content.to_ascii_lowercase().contains(&msg_query)
+                && !msg.shares.iter().any(|s| {
+                    s.name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&msg_query))
+                })
+            {
+                continue;
+            }
             if let Some(history) = &msg.call_history {
                 let stamp =
                     relative_stamp(&self.i18n, history.started_at, Local::now().date_naive());
@@ -2733,6 +2908,10 @@ impl SeikaApp {
                 );
             }
 
+            for card in &msg.shares {
+                bubble = bubble.child(self.render_share_card(msg.id, card, pal, cx));
+            }
+
             if !msg.buttons.is_empty() {
                 let mut btn_row = div().flex().flex_wrap().gap(px(6.0)).pt(px(4.0));
                 for b in &msg.buttons {
@@ -2997,6 +3176,7 @@ impl SeikaApp {
     }
     fn render_composer(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .flex_shrink_0()
             .px(px(14.0))
             .py(px(10.0))
@@ -3006,6 +3186,9 @@ impl SeikaApp {
             .flex()
             .items_center()
             .gap(px(8.0))
+            .when(self.fold.composer_plus_menu, |el| {
+                el.child(self.render_composer_plus_menu(pal, cx))
+            })
             .child(
                 div()
                     .id("btn-composer-attach")
@@ -3019,7 +3202,12 @@ impl SeikaApp {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.pick_files();
+                        if this.shareable_groups().is_empty() && this.bots.is_empty() {
+                            this.pick_files();
+                        } else {
+                            this.fold.composer_plus_menu = !this.fold.composer_plus_menu;
+                        }
+                        cx.stop_propagation();
                         cx.notify();
                     }))
                     .child("+"),
@@ -3132,13 +3320,31 @@ impl SeikaApp {
             px(520.0)
         };
 
-        let header = if !editor && modal == ActiveModal::Settings {
-            let mut tabs_row = div()
-                .flex()
-                .min_w_0()
-                .flex_wrap()
-                .items_center()
-                .gap_x(px(16.0));
+        let header = div()
+            .pl(px(20.0))
+            .pr(px(40.0))
+            .py(px(14.0))
+            .border_b_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(pal.metrics.get(Metric::Dialog)))
+                    .text_color(pal.text)
+                    .child(title),
+            );
+
+        let settings = modal == ActiveModal::Settings;
+        let header = header.flex_shrink_0().when(settings, |b| {
+            b.cursor_move().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, ev: &MouseDownEvent, _, _| {
+                    app.prefs.drag = Some(ev.position);
+                }),
+            )
+        });
+        let content_area = if settings && !editor {
             let mut tabs = vec![
                 (
                     SettingsTab::General,
@@ -3153,24 +3359,33 @@ impl SeikaApp {
             if self.config.dev_visible {
                 tabs.push((SettingsTab::Dev, "tab-dev", "Dev"));
             }
+            let mut left_pane = div()
+                .w(px(188.0))
+                .flex_shrink_0()
+                .h_full()
+                .bg(pal.sidebar)
+                .border_r_1()
+                .border_color(pal.border)
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
             for (tab, id, label) in tabs {
                 let selected = self.settings_tab == tab;
-                tabs_row = tabs_row.child(
+                left_pane = left_pane.child(
                     div()
                         .id(id)
-                        .flex_shrink_0()
-                        .min_h(px(52.0))
-                        .flex()
-                        .items_center()
-                        .border_b_2()
-                        .border_color(if selected {
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(9.0))
+                        .bg(if selected {
                             pal.accent
                         } else {
-                            gpui::rgba(0x00000000)
+                            gpui::rgba(0)
                         })
+                        .hover(move |s| if selected { s } else { s.bg(pal.item_hover) })
                         .text_size(px(pal.metrics.get(Metric::Tab)))
-                        .text_color(if selected { pal.text } else { pal.muted })
-                        .hover(|s| s.text_color(pal.text))
+                        .text_color(if selected { pal.accent_text } else { pal.text })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if tab != SettingsTab::Sound {
@@ -3184,54 +3399,60 @@ impl SeikaApp {
                             this.hardware.testing = false;
                             this.settings_tab = tab;
                             this.open_settings_dropdown = None;
+                            this.fold.settings_bounce = Default::default();
                             cx.notify();
                         }))
                         .child(label.to_string()),
                 );
             }
             div()
-                .pl(px(20.0))
-                .pr(px(40.0))
-                .min_h(px(54.))
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(pal.border)
+                .flex_1()
+                .min_h_0()
                 .flex()
-                .items_center()
-                .gap(px(24.0))
+                .child(left_pane)
                 .child(
                     div()
-                        .text_size(px(pal.metrics.get(Metric::Dialog)))
-                        .text_color(pal.text)
-                        .child(title),
+                        .id("settings-scroll")
+                        .track_scroll(&self.fold.settings_scroll)
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(20.0))
+                        .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                            let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
+                            let y = this.fold.settings_scroll.offset().y;
+                            let max = this.fold.settings_scroll.max_offset().y;
+                            this.fold.settings_bounce.kick(
+                                dy,
+                                y >= px(-1.5),
+                                max + y <= px(1.5),
+                                false,
+                            );
+                            if this.fold.settings_bounce.active() {
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .top(px(self.fold.settings_bounce.spring.value))
+                                .child(body),
+                        ),
                 )
-                .child(tabs_row)
         } else {
             div()
-                .pl(px(20.0))
-                .pr(px(40.0))
-                .py(px(14.0))
-                .border_b_1()
-                .border_color(pal.border)
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .text_size(px(pal.metrics.get(Metric::Dialog)))
-                        .text_color(pal.text)
-                        .child(title),
-                )
+                .id(if settings {
+                    "settings-scroll"
+                } else {
+                    "modal-scroll-body"
+                })
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(20.0))
+                .child(body)
         };
-
-        let settings = modal == ActiveModal::Settings;
-        let header = header.flex_shrink_0().when(settings, |b| {
-            b.cursor_move().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|app, ev: &MouseDownEvent, _, _| {
-                    app.prefs.drag = Some(ev.position);
-                }),
-            )
-        });
         let card = div()
             .id("modal-card")
             .relative()
@@ -3274,19 +3495,7 @@ impl SeikaApp {
                 }),
             )
             .child(header)
-            .child(
-                div()
-                    .id(if settings {
-                        "settings-scroll"
-                    } else {
-                        "modal-scroll-body"
-                    })
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(20.0))
-                    .child(body),
-            )
+            .child(content_area)
             .child(
                 div()
                     .absolute()
@@ -3538,6 +3747,27 @@ impl SeikaApp {
 
         // Quick add user / bot (for owner mode)
         if is_owner {
+            let cid = chat.id;
+            let current_private = chat.is_private;
+            col = col.child(
+                div()
+                    .id("group-info-private")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_group_privacy(cid, !current_private);
+                        cx.notify();
+                    }))
+                    .child(fold_ui::render_checkbox(current_private, pal))
+                    .child(
+                        div()
+                            .text_size(px(pal.metrics.get(Metric::Setting)))
+                            .text_color(pal.text)
+                            .child(self.i18n.t(349).to_string()),
+                    ),
+            );
             let candidates: Vec<_> = self
                 .users
                 .iter()
@@ -3599,6 +3829,27 @@ impl SeikaApp {
 
         // Communist votes section
         if is_communist {
+            let cid = chat.id;
+            let current_private = chat.is_private;
+            col = col.child(
+                div()
+                    .id("modal-btn-propose-privacy")
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface_alt)
+                    .hover(|s| s.bg(pal.item_hover))
+                    .border_1()
+                    .border_color(pal.border)
+                    .text_color(pal.text)
+                    .text_size(px(pal.metrics.get(Metric::Poll)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.propose_group_privacy_vote(cid, !current_private);
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(if current_private { 355 } else { 356 }).to_string()),
+            );
             col = col.child(
                 div()
                     .flex()
@@ -3748,6 +3999,17 @@ impl SeikaApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let vid = vote.id;
+        let kind_label = if vote.kind == "change_privacy" {
+            self.i18n
+                .t(if vote.target_private.unwrap_or(true) {
+                    356
+                } else {
+                    355
+                })
+                .to_string()
+        } else {
+            vote.kind.clone()
+        };
         let mut card = div()
             .p(px(10.0))
             .rounded(px(8.0))
@@ -3761,7 +4023,7 @@ impl SeikaApp {
                     .text_color(pal.text)
                     .child(format!(
                         "{} · {}/{} (need {})",
-                        vote.kind, vote.yes_votes, vote.total_members, vote.required_yes
+                        kind_label, vote.yes_votes, vote.total_members, vote.required_yes
                     )),
             );
 
@@ -3942,6 +4204,25 @@ impl SeikaApp {
                 pal,
                 cx,
             ))
+            .child(
+                div()
+                    .id("modal-bot-private")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.fold.new_bot_private = !this.fold.new_bot_private;
+                        cx.notify();
+                    }))
+                    .child(fold_ui::render_checkbox(self.fold.new_bot_private, pal))
+                    .child(
+                        div()
+                            .text_size(px(pal.metrics.get(Metric::Setting)))
+                            .text_color(pal.text)
+                            .child(self.i18n.t(349).to_string()),
+                    ),
+            )
             .child(
                 div()
                     .id("modal-btn-create-bot")
@@ -4219,6 +4500,27 @@ impl SeikaApp {
                 pal,
                 cx,
             ))
+            .child({
+                let bid = bot.id;
+                let current_private = bot.is_private;
+                div()
+                    .id("bot-profile-private")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_bot_privacy(bid, !current_private);
+                        cx.notify();
+                    }))
+                    .child(fold_ui::render_checkbox(current_private, pal))
+                    .child(
+                        div()
+                            .text_size(px(pal.metrics.get(Metric::Setting)))
+                            .text_color(pal.text)
+                            .child(self.i18n.t(349).to_string()),
+                    )
+            })
             .child(
                 div()
                     .flex()

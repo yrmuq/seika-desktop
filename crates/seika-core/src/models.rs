@@ -70,6 +70,10 @@ pub struct ChatBot {
     pub avatar_url: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatSummary {
     pub id: Uuid,
@@ -78,6 +82,8 @@ pub struct ChatSummary {
     pub avatar_url: Option<String>,
     pub governance_mode: String,
     pub owner_id: Option<Uuid>,
+    #[serde(default = "default_true")]
+    pub is_private: bool,
     pub active_call_id: Option<Uuid>,
     #[serde(default)]
     pub is_bot_dm: bool,
@@ -112,6 +118,47 @@ impl ChatSummary {
     pub fn has_unread(&self) -> bool {
         self.unread_total() > 0
     }
+    pub fn shareable_by(&self, uid: Uuid) -> bool {
+        self.kind == "group"
+            && (!self.is_private
+                || self.governance_mode == "communist"
+                || self.owner_id == Some(uid))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DiscoverGroup {
+    pub id: Uuid,
+    pub name: Option<String>,
+    pub avatar_url: Option<String>,
+    pub governance_mode: String,
+    pub owner_id: Option<Uuid>,
+    #[serde(default = "default_true")]
+    pub is_private: bool,
+    #[serde(default)]
+    pub member_count: i64,
+    #[serde(default)]
+    pub is_member: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ShareCard {
+    pub kind: String,
+    pub id: Uuid,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub member_count: i64,
+    #[serde(default)]
+    pub is_member: bool,
+    #[serde(default = "default_true")]
+    pub is_private: bool,
+    #[serde(default = "default_true")]
+    pub exists: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -196,6 +243,8 @@ pub struct ChatMessage {
     pub attachments: Vec<MessageAttachment>,
     #[serde(default)]
     pub buttons: Vec<BotButton>,
+    #[serde(default)]
+    pub shares: Vec<ShareCard>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -213,6 +262,8 @@ pub struct GroupVote {
     pub id: Uuid,
     pub chat_id: Uuid,
     pub kind: String,
+    #[serde(default)]
+    pub target_private: Option<bool>,
     pub status: String,
     pub yes_votes: i64,
     pub no_votes: i64,
@@ -238,6 +289,8 @@ pub struct BotInfo {
     pub webhook_path: String,
     pub outbound_webhook_url: Option<String>,
     pub api_token: Option<String>,
+    #[serde(default = "default_true")]
+    pub is_private: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

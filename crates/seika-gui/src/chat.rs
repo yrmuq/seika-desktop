@@ -52,10 +52,23 @@ pub(crate) fn is_photo(name: &str) -> bool {
     })
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct DraftShare {
+    pub kind: String,
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
 #[derive(Default, Serialize, Deserialize, Clone)]
 pub(crate) struct Draft {
     pub text: String,
     pub files: Vec<File>,
+    #[serde(default)]
+    pub shares: Vec<DraftShare>,
     pub reply: Option<Uuid>,
     pub edit: Option<Uuid>,
     pub original: Option<Box<Draft>>,
@@ -394,6 +407,28 @@ impl SeikaApp {
         self.save_chat();
         cleanup(&self.chat.dir, &[removed]);
     }
+    pub(crate) fn add_share(&mut self, share: DraftShare) {
+        if self.busy() || self.selected_chat_id.is_none() {
+            return;
+        }
+        if !self
+            .chat
+            .draft
+            .shares
+            .iter()
+            .any(|s| s.kind == share.kind && s.id == share.id)
+        {
+            self.chat.draft.shares.push(share);
+            self.save_chat();
+        }
+    }
+    pub(crate) fn remove_share(&mut self, i: usize) {
+        if self.busy() || i >= self.chat.draft.shares.len() {
+            return;
+        }
+        self.chat.draft.shares.remove(i);
+        self.save_chat();
+    }
     pub(crate) fn compose_for(&mut self, id: Uuid, edit: bool) {
         if self.busy() {
             return;
@@ -411,6 +446,17 @@ impl SeikaApp {
             self.chat.draft = Draft {
                 edit: Some(id),
                 files: msg.attachments.into_iter().map(File::Remote).collect(),
+                shares: msg
+                    .shares
+                    .into_iter()
+                    .map(|s| DraftShare {
+                        kind: s.kind,
+                        id: s.id,
+                        name: s.name.unwrap_or_default(),
+                        username: s.username.unwrap_or_default(),
+                        avatar_url: s.avatar_url,
+                    })
+                    .collect(),
                 original: Some(original),
                 ..Default::default()
             };
@@ -441,7 +487,9 @@ impl SeikaApp {
         };
         if self.chat.voice.recording()
             || self.busy()
-            || (self.message_draft.trim().is_empty() && self.chat.draft.files.is_empty())
+            || (self.message_draft.trim().is_empty()
+                && self.chat.draft.files.is_empty()
+                && self.chat.draft.shares.is_empty())
         {
             return;
         }
@@ -467,8 +515,13 @@ impl SeikaApp {
                         ));
                     }
                 }
+                let shares: Vec<(String, Uuid)> = draft
+                    .shares
+                    .iter()
+                    .map(|s| (s.kind.clone(), s.id))
+                    .collect();
                 client
-                    .write_message(chat, &draft.text, &ids, draft.reply, draft.edit)
+                    .write_message(chat, &draft.text, &ids, &shares, draft.reply, draft.edit)
                     .await
             }
             .await;
@@ -548,10 +601,14 @@ impl SeikaApp {
         {
             chat.last_call_history = None;
             chat.last_message_at = Some(msg.created_at);
-            chat.last_message_preview = Some(if msg.content.is_empty() {
-                "[File]".to_string()
-            } else {
+            chat.last_message_preview = Some(if !msg.content.is_empty() {
                 msg.content.chars().take(80).collect()
+            } else if !msg.attachments.is_empty() {
+                "[File]".to_string()
+            } else if !msg.shares.is_empty() {
+                "[Card]".to_string()
+            } else {
+                String::new()
             });
             chat.last_message_from_bot = msg.sender_bot_id.is_some();
         }

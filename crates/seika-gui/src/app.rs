@@ -48,6 +48,9 @@ pub(crate) enum ActiveField {
     InviteCode,
     TotpCode,
     ChatSearch,
+    MessageSearch,
+    DirectorySearch,
+    GroupMemberSearch,
     MessageDraft,
     GroupName,
     VoteNameDraft,
@@ -245,9 +248,12 @@ pub(crate) struct CallUi {
 }
 #[path = "hardware.rs"]
 pub(crate) mod hardware;
+#[path = "motion.rs"]
+pub(crate) mod motion;
 #[path = "preferences.rs"]
 mod preferences;
 pub struct SeikaApp {
+    pub(crate) fold: motion::FoldUi,
     pub(crate) prefs: preferences::Preferences,
     blink_start: Instant,
     blink_visible: bool,
@@ -472,6 +478,7 @@ impl SeikaApp {
                         (
                             app.live_session.is_some()
                                 || app.chat.animating
+                                || app.fold.animating()
                                 || app.bot_pulse.is_some()
                                 || app.prefs.repeat.is_some()
                                 || app.hardware.testing
@@ -494,6 +501,7 @@ impl SeikaApp {
                     if app.poll_live_state()
                         | app.poll_screens(cx)
                         | app.tick_chat()
+                        | app.fold.tick()
                         | app.tick_accounts()
                         | app.tick_voice()
                         | app.tick_activity()
@@ -514,6 +522,7 @@ impl SeikaApp {
 
         cx.on_release(|app, _| app.save_chat()).detach();
         let app_init = Self {
+            fold: motion::FoldUi::default(),
             phone: Default::default(),
             activity: Default::default(),
             hardware: Default::default(),
@@ -2127,6 +2136,26 @@ impl SeikaApp {
                     self.cancel_inline_edit();
                 } else if self.color_picker_target.is_some() {
                     self.close_color_picker();
+                } else if self.fold.chat_context_menu.is_some() {
+                    self.fold.chat_context_menu = None;
+                } else if self.fold.composer_plus_menu {
+                    self.fold.composer_plus_menu = false;
+                } else if self.fold.share_picker.is_some() {
+                    self.fold.share_picker = None;
+                } else if self.fold.select_confirm_delete {
+                    self.fold.select_confirm_delete = false;
+                } else if self.fold.select_mute_menu {
+                    self.fold.select_mute_menu = false;
+                } else if !self.fold.selected_chats.is_empty() {
+                    self.fold.selected_chats.clear();
+                } else if self.fold.message_search_open {
+                    self.close_message_search();
+                } else if self.search_open {
+                    self.close_chat_search();
+                } else if self.fold.right_create.is_some() {
+                    self.fold.right_create = None;
+                } else if self.fold.directory_open {
+                    self.close_directory();
                 } else if self.call_popover.is_some() {
                     self.call_popover = None;
                 } else {
@@ -2161,7 +2190,8 @@ impl SeikaApp {
                     ActiveField::None
                         if self.can_auto_focus_composer()
                             && (!self.message_draft.trim().is_empty()
-                                || !self.chat.draft.files.is_empty()) =>
+                                || !self.chat.draft.files.is_empty()
+                                || !self.chat.draft.shares.is_empty()) =>
                     {
                         self.send_current_message();
                     }
@@ -2182,6 +2212,9 @@ impl SeikaApp {
             ActiveField::InviteCode => Some(&self.invite_input),
             ActiveField::TotpCode => Some(&self.totp_input),
             ActiveField::ChatSearch => Some(&self.chat_search),
+            ActiveField::MessageSearch => Some(&self.fold.message_search),
+            ActiveField::DirectorySearch => Some(&self.fold.directory_search),
+            ActiveField::GroupMemberSearch => Some(&self.fold.group_member_search),
             ActiveField::MessageDraft => Some(&self.message_draft),
             ActiveField::GroupName => Some(&self.new_group_name),
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
@@ -2628,6 +2661,9 @@ impl SeikaApp {
             ActiveField::InviteCode => Some(&self.invite_input),
             ActiveField::TotpCode => Some(&self.totp_input),
             ActiveField::ChatSearch => Some(&self.chat_search),
+            ActiveField::MessageSearch => Some(&self.fold.message_search),
+            ActiveField::DirectorySearch => Some(&self.fold.directory_search),
+            ActiveField::GroupMemberSearch => Some(&self.fold.group_member_search),
             ActiveField::MessageDraft => Some(&self.message_draft),
             ActiveField::GroupName => Some(&self.new_group_name),
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
@@ -2659,6 +2695,9 @@ impl SeikaApp {
             ActiveField::InviteCode => Some(&mut self.invite_input),
             ActiveField::TotpCode => Some(&mut self.totp_input),
             ActiveField::ChatSearch => Some(&mut self.chat_search),
+            ActiveField::MessageSearch => Some(&mut self.fold.message_search),
+            ActiveField::DirectorySearch => Some(&mut self.fold.directory_search),
+            ActiveField::GroupMemberSearch => Some(&mut self.fold.group_member_search),
             ActiveField::MessageDraft => Some(&mut self.message_draft),
             ActiveField::GroupName => Some(&mut self.new_group_name),
             ActiveField::VoteNameDraft => Some(&mut self.vote_name_draft),
@@ -2836,6 +2875,13 @@ impl SeikaApp {
     }
 
     pub(crate) fn select_chat(&mut self, chat_id: Uuid) {
+        self.fold.right_create = None;
+        self.fold.composer_plus_menu = false;
+        self.fold.share_picker = None;
+        self.fold.chat_context_menu = None;
+        self.close_message_search();
+        self.fold.msg_search_h.snap(0.0);
+        self.fold.messages_bounce = Default::default();
         if let Some(chat) = self
             .chats
             .iter_mut()
@@ -3103,7 +3149,7 @@ impl SeikaApp {
                 let name = self.bot_edit_name.trim().to_string();
                 match self
                     .rt
-                    .block_on(client.update_bot(bot.id, None, Some(&name), None))
+                    .block_on(client.update_bot(bot.id, None, Some(&name), None, None))
                 {
                     Ok(updated) => {
                         self.bot_edit_name = updated.name.clone();
@@ -3129,7 +3175,7 @@ impl SeikaApp {
                 let username = self.bot_edit_username.trim().to_string();
                 match self
                     .rt
-                    .block_on(client.update_bot(bot.id, Some(&username), None, None))
+                    .block_on(client.update_bot(bot.id, Some(&username), None, None, None))
                 {
                     Ok(updated) => {
                         self.bot_edit_username = updated.username.clone();
@@ -3155,7 +3201,7 @@ impl SeikaApp {
                 let webhook = self.bot_edit_webhook.trim().to_string();
                 match self
                     .rt
-                    .block_on(client.update_bot(bot.id, None, None, Some(&webhook)))
+                    .block_on(client.update_bot(bot.id, None, None, Some(&webhook), None))
                 {
                     Ok(updated) => {
                         self.bot_edit_webhook =
@@ -3254,13 +3300,22 @@ impl SeikaApp {
         if name.is_empty() {
             return;
         }
-        match self
-            .rt
-            .block_on(client.create_group(&name, &self.new_group_mode, &[]))
-        {
+        match self.rt.block_on(client.create_group(
+            &name,
+            &self.new_group_mode,
+            &self.fold.new_group_members,
+            &self.fold.new_group_bots,
+            self.fold.new_group_private,
+        )) {
             Ok(chat) => {
                 let id = chat.id;
                 self.new_group_name.clear();
+                self.fold.new_group_members.clear();
+                self.fold.new_group_bots.clear();
+                self.fold.group_member_search.clear();
+                self.fold.new_group_private = true;
+                self.fold.right_create = None;
+                self.fold.directory_open = false;
                 self.chats.insert(0, chat);
                 self.select_chat(id);
             }
@@ -3629,6 +3684,7 @@ impl SeikaApp {
             } else {
                 Some(webhook.as_str())
             },
+            self.fold.new_bot_private,
         )) {
             Ok(mut bot) => {
                 if let Some(path) = self.new_bot_avatar_path.take()

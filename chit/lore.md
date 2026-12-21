@@ -33,6 +33,7 @@
 - Keep file names intact for downloads and accessibility. Only the displayed prefix may be truncated. Use local calendar days when showing relative dates.
 - Count manual unread chats alongside unread messages in badges and sections, render a dot when `unread_count` is zero, and clear the manual marker on opening the chat.
 - Pulse empty required bot creation fields in red instead of showing an error banner.
+- Mirror the mobile foldable layout on desktop: category pill with sliding indicator in the sidebar, top-edge pull search in the sidebar, in-chat search icon to the left of the call button, two-pane layout inside the draggable floating settings window, unified `+` directory in the sidebar opening group/bot creation in the main pane, right-click chat context menu with labeled icons starting with Select for multi-select, and composer `+` staging group/bot share cards in drafts (falling back directly to file picker when no shareable groups or bots exist).
 
 ## Compatibility Workarounds
 
