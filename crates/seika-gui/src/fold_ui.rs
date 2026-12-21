@@ -187,12 +187,7 @@ impl SeikaApp {
         true
     }
 
-    pub(crate) fn apply_chat_action(
-        &mut self,
-        ids: Vec<Uuid>,
-        action: &str,
-        seconds: Option<i64>,
-    ) {
+    pub(crate) fn apply_chat_action(&mut self, ids: Vec<Uuid>, action: &str, seconds: Option<i64>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -488,32 +483,28 @@ impl SeikaApp {
             .flex_col()
             .gap(px(6.0))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(render_close_cross_btn(
-                                "btn-select-clear",
-                                pal,
-                                cx.listener(|this, _, _, cx| {
-                                    this.fold.selected_chats.clear();
-                                    this.fold.select_mute_menu = false;
-                                    this.fold.select_confirm_delete = false;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(pal.metrics.get(Metric::Me)))
-                                    .text_color(pal.text)
-                                    .child(format!("{}", selected_objs.len())),
-                            ),
-                    ),
+                div().flex().items_center().justify_between().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(render_close_cross_btn(
+                            "btn-select-clear",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.fold.selected_chats.clear();
+                                this.fold.select_mute_menu = false;
+                                this.fold.select_confirm_delete = false;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(pal.metrics.get(Metric::Me)))
+                                .text_color(pal.text)
+                                .child(format!("{}", selected_objs.len())),
+                        ),
+                ),
             )
             .child(
                 div()
@@ -914,14 +905,17 @@ impl SeikaApp {
                     ),
             )
             .child(
-                div().px(px(10.0)).pt(px(8.0)).child(self.render_pill_search(
-                    "input-dir-search",
-                    self.i18n.t(61),
-                    &self.fold.directory_search,
-                    ActiveField::DirectorySearch,
-                    pal,
-                    cx,
-                )),
+                div()
+                    .px(px(10.0))
+                    .pt(px(8.0))
+                    .child(self.render_pill_search(
+                        "input-dir-search",
+                        self.i18n.t(61),
+                        &self.fold.directory_search,
+                        ActiveField::DirectorySearch,
+                        pal,
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -952,9 +946,12 @@ impl SeikaApp {
                         let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
                         let y = this.fold.directory_scroll.offset().y;
                         let max = this.fold.directory_scroll.max_offset().y;
-                        this.fold
-                            .directory_bounce
-                            .kick(dy, y >= px(-1.5), max + y <= px(1.5), false);
+                        this.fold.directory_bounce.kick(
+                            dy,
+                            y >= px(-1.5),
+                            max + y <= px(1.5),
+                            false,
+                        );
                         if this.fold.directory_bounce.active() {
                             cx.notify();
                         }
@@ -997,8 +994,7 @@ impl SeikaApp {
                     .items_center()
                     .justify_between()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) =
-                            this.fold.new_group_members.iter().position(|x| *x == uid)
+                        if let Some(p) = this.fold.new_group_members.iter().position(|x| *x == uid)
                         {
                             this.fold.new_group_members.remove(p);
                         } else {
@@ -1612,11 +1608,7 @@ impl SeikaApp {
                 .child(render_file_icon(false, pal.text))
                 .child(self.i18n.t(351).to_string()),
         );
-        div()
-            .absolute()
-            .bottom(px(58.0))
-            .left(px(14.0))
-            .child(menu)
+        div().absolute().bottom(px(58.0)).left(px(14.0)).child(menu)
     }
 
     pub(super) fn render_share_picker_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
@@ -1757,9 +1749,7 @@ impl SeikaApp {
                                     .text_size(px(pal.metrics.get(Metric::Dialog)))
                                     .text_color(pal.text)
                                     .child(
-                                        self.i18n
-                                            .t(if is_group { 357 } else { 358 })
-                                            .to_string(),
+                                        self.i18n.t(if is_group { 357 } else { 358 }).to_string(),
                                     ),
                             )
                             .child(render_close_cross_btn(

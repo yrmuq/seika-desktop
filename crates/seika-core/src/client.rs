@@ -368,7 +368,10 @@ impl SeikaClient {
         is_private: Option<bool>,
     ) -> ClientResult<ChatSummary> {
         let resp = self
-            .auth_header(self.http.patch(self.url(&format!("/api/v1/chats/{chat_id}"))))
+            .auth_header(
+                self.http
+                    .patch(self.url(&format!("/api/v1/chats/{chat_id}"))),
+            )
             .json(&serde_json::json!({
                 "name": name,
                 "is_private": is_private,
@@ -741,7 +744,10 @@ impl SeikaClient {
         from_message_id: Option<Uuid>,
     ) -> ClientResult<Uuid> {
         let resp = self
-            .auth_header(self.http.post(self.url(&format!("/api/v1/bots/{bot_id}/open"))))
+            .auth_header(
+                self.http
+                    .post(self.url(&format!("/api/v1/bots/{bot_id}/open"))),
+            )
             .json(&serde_json::json!({ "from_message_id": from_message_id }))
             .send()
             .await

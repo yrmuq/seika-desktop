@@ -390,22 +390,19 @@ impl SeikaApp {
             .position(|&c| c == self.fold.category)
             .unwrap_or(0);
         let active_cat = categories[active_cat_idx];
-        let cat_bar = if categories.len() > 1 {
-            let labels: Vec<String> = categories
-                .iter()
-                .map(|&cat| match cat {
-                    "Groups" => self.i18n.t(64).to_string(),
-                    "People" => self.i18n.t(65).to_string(),
-                    "Bots" => self.i18n.t(17).to_string(),
-                    _ => self.i18n.t(340).to_string(),
-                })
-                .collect();
-            Some(
-                div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .flex_shrink_0()
-                    .child(self.render_segmented_pill(
+        let cat_bar =
+            if categories.len() > 1 {
+                let labels: Vec<String> = categories
+                    .iter()
+                    .map(|&cat| match cat {
+                        "Groups" => self.i18n.t(64).to_string(),
+                        "People" => self.i18n.t(65).to_string(),
+                        "Bots" => self.i18n.t(17).to_string(),
+                        _ => self.i18n.t(340).to_string(),
+                    })
+                    .collect();
+                Some(div().px(px(10.0)).py(px(6.0)).flex_shrink_0().child(
+                    self.render_segmented_pill(
                         "cat-pill",
                         &labels,
                         (active_cat_idx, self.fold.pill.value),
@@ -415,11 +412,11 @@ impl SeikaApp {
                             this.fold.select_category(&cats, i);
                         },
                         cx,
-                    )),
-            )
-        } else {
-            None
-        };
+                    ),
+                ))
+            } else {
+                None
+            };
 
         let query = self.chat_search.trim().to_ascii_lowercase();
         let matches_query = |c: &ChatSummary| -> bool {
@@ -3378,11 +3375,7 @@ impl SeikaApp {
                         .px(px(12.0))
                         .py(px(9.0))
                         .rounded(px(9.0))
-                        .bg(if selected {
-                            pal.accent
-                        } else {
-                            gpui::rgba(0)
-                        })
+                        .bg(if selected { pal.accent } else { gpui::rgba(0) })
                         .hover(move |s| if selected { s } else { s.bg(pal.item_hover) })
                         .text_size(px(pal.metrics.get(Metric::Tab)))
                         .text_color(if selected { pal.accent_text } else { pal.text })
@@ -3405,41 +3398,36 @@ impl SeikaApp {
                         .child(label.to_string()),
                 );
             }
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(left_pane)
-                .child(
-                    div()
-                        .id("settings-scroll")
-                        .track_scroll(&self.fold.settings_scroll)
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p(px(20.0))
-                        .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                            let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
-                            let y = this.fold.settings_scroll.offset().y;
-                            let max = this.fold.settings_scroll.max_offset().y;
-                            this.fold.settings_bounce.kick(
-                                dy,
-                                y >= px(-1.5),
-                                max + y <= px(1.5),
-                                false,
-                            );
-                            if this.fold.settings_bounce.active() {
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .relative()
-                                .top(px(self.fold.settings_bounce.spring.value))
-                                .child(body),
-                        ),
-                )
+            div().flex_1().min_h_0().flex().child(left_pane).child(
+                div()
+                    .id("settings-scroll")
+                    .track_scroll(&self.fold.settings_scroll)
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(20.0))
+                    .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                        let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
+                        let y = this.fold.settings_scroll.offset().y;
+                        let max = this.fold.settings_scroll.max_offset().y;
+                        this.fold.settings_bounce.kick(
+                            dy,
+                            y >= px(-1.5),
+                            max + y <= px(1.5),
+                            false,
+                        );
+                        if this.fold.settings_bounce.active() {
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .top(px(self.fold.settings_bounce.spring.value))
+                            .child(body),
+                    ),
+            )
         } else {
             div()
                 .id(if settings {
@@ -3848,7 +3836,11 @@ impl SeikaApp {
                         this.propose_group_privacy_vote(cid, !current_private);
                         cx.notify();
                     }))
-                    .child(self.i18n.t(if current_private { 355 } else { 356 }).to_string()),
+                    .child(
+                        self.i18n
+                            .t(if current_private { 355 } else { 356 })
+                            .to_string(),
+                    ),
             );
             col = col.child(
                 div()
