@@ -220,7 +220,6 @@ pub struct BotInfo {
     pub webhook_path: String,
     pub outbound_webhook_url: Option<String>,
     pub api_token: Option<String>,
-    pub signing_secret: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

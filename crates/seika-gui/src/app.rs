@@ -377,7 +377,7 @@ pub struct SeikaApp {
     pub(crate) inline_info_open: bool,
     pub(crate) avatar_hovered: bool,
     pub(crate) pending_confirm: Option<ConfirmAction>,
-    pub(crate) last_bot_secret_notice: Option<String>,
+    pub(crate) last_created_bot_token: Option<String>,
     pub(crate) show_owner_leave_prompt: bool,
 
     // Live WebRTC call & GPU video rendering state
@@ -633,7 +633,7 @@ impl SeikaApp {
             inline_info_open: false,
             avatar_hovered: false,
             pending_confirm: None,
-            last_bot_secret_notice: None,
+            last_created_bot_token: None,
             show_owner_leave_prompt: false,
             active_call: None,
             live_session: None,
@@ -3351,7 +3351,7 @@ impl SeikaApp {
         self.avatar_hovered = false;
         self.pending_confirm = None;
         self.show_owner_leave_prompt = false;
-        self.last_bot_secret_notice = None;
+        self.last_created_bot_token = None;
         self.last_created_bot_webhook = None;
         self.bot_profile_token_notice = None;
         self.new_bot_avatar_path = None;
@@ -3363,7 +3363,7 @@ impl SeikaApp {
     pub(crate) fn open_create_bot_modal(&mut self) {
         self.plus_menu_open = false;
         self.open_settings_dropdown = None;
-        self.last_bot_secret_notice = None;
+        self.last_created_bot_token = None;
         self.last_created_bot_webhook = None;
         self.new_bot_name.clear();
         self.new_bot_username.clear();
@@ -3504,7 +3504,7 @@ impl SeikaApp {
                         .get("token_prefix")
                         .and_then(|v| v.as_str())
                         .map(ToString::to_string)
-                        .unwrap_or_else(|| tok.chars().take(9).collect());
+                        .unwrap_or_else(|| tok.chars().take(11).collect());
                     if let Some(pb) = self.profile_bot.as_mut() {
                         pb.token_prefix = prefix;
                     }
@@ -3556,7 +3556,7 @@ impl SeikaApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.last_bot_secret_notice = None;
+        self.last_created_bot_token = None;
         self.last_created_bot_webhook = None;
         let username = self.new_bot_username.trim().to_string();
         let name = self.new_bot_name.trim().to_string();
@@ -3597,11 +3597,7 @@ impl SeikaApp {
                     self.retired_images.push(old);
                 }
 
-                self.last_bot_secret_notice = Some(format!(
-                    "Token: {} | HMAC Secret: {}",
-                    bot.api_token.clone().unwrap_or_default(),
-                    bot.signing_secret.clone().unwrap_or_default()
-                ));
+                self.last_created_bot_token = bot.api_token.take();
                 self.last_created_bot_webhook =
                     Some(format!("{}{}", self.config.server_url, bot.webhook_path));
                 self.new_bot_username.clear();

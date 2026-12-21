@@ -3957,11 +3957,11 @@ impl SeikaApp {
                     .child(self.i18n.t(87).to_string()),
             );
 
-        if let Some(notice) = &self.last_bot_secret_notice {
+        if let Some(notice) = &self.last_created_bot_token {
             let copy_str = notice.clone();
             col = col.child(
                 div()
-                    .id("modal-bot-secret-copy")
+                    .id("modal-bot-token-copy")
                     .p(px(10.0))
                     .rounded(px(8.0))
                     .bg(pal.badge_bg)
@@ -3971,7 +3971,7 @@ impl SeikaApp {
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_str.clone()));
                     }))
-                    .child(notice.clone()),
+                    .child(div().truncate().child(notice.clone())),
             );
         }
 
@@ -4119,7 +4119,7 @@ impl SeikaApp {
         } else if !bot.token_prefix.is_empty() {
             (format!("{}***", bot.token_prefix), None)
         } else {
-            ("skb_*****".to_string(), None)
+            (self.i18n.t(338).to_string(), None)
         };
 
         let mut token_box = div()

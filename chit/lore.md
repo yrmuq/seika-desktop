@@ -2,6 +2,7 @@
 
 ## Required Behavior
 
+- Show one bot token on creation or rotation. A missing token prefix means the owner needs to issue a token before using webhooks.
 - Native Linux GUI built on GPUI (`gpui` + `gpui_platform` with `wayland` and `x11` backends) running natively on Wayland without XWayland and natively on X11 without a Wayland compositor.
 - Accepting `--window` opens the main GPUI window titled `Seika` cleanly for both normal launches and headless CI checks (`shared-ci/desktop/gui.sh`).
 - Server URL is stored only in user preferences (`XDG_DATA_HOME/io.github.yrmuq.Seika/config.json`) and never baked into data structures, allowing instant reconnection when a Seika server migrates to a new domain.
