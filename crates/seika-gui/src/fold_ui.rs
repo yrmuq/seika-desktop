@@ -338,7 +338,11 @@ impl SeikaApp {
         let max = self.fold.sidebar_scroll.max_offset().y;
         let at_top = y >= px(-1.5);
         let at_bottom = max + y <= px(1.5);
-        match self.fold.search_pull.on_scroll(dy, at_top, self.search_open) {
+        match self
+            .fold
+            .search_pull
+            .on_scroll(dy, at_top, self.search_open)
+        {
             SearchAction::Open if self.fold.selected_chats.is_empty() => {
                 self.fold.sidebar_bounce.clear_pending_smooth();
                 self.open_chat_search();
@@ -354,7 +358,9 @@ impl SeikaApp {
             }
             _ => {}
         }
-        self.fold.sidebar_bounce.on_wheel(dy, is_lines, at_top, at_bottom);
+        self.fold
+            .sidebar_bounce
+            .on_wheel(dy, is_lines, at_top, at_bottom);
         if self.fold.sidebar_bounce.active() {
             cx.notify();
         }
@@ -387,7 +393,9 @@ impl SeikaApp {
         let max = self.fold.directory_scroll.max_offset().y;
         let at_top = y >= px(-1.5);
         let at_bottom = max + y <= px(1.5);
-        self.fold.directory_bounce.on_wheel(dy, is_lines, at_top, at_bottom);
+        self.fold
+            .directory_bounce
+            .on_wheel(dy, is_lines, at_top, at_bottom);
         if self.fold.directory_bounce.active() {
             cx.notify();
         }

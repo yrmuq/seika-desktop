@@ -458,7 +458,11 @@ impl FoldUi {
         self.dir_pill.target = self.directory_tab as f32;
         if self.directory_tab != prev {
             self.directory_bounce.reset_smooth();
-            self.dir_x.value = if self.directory_tab > prev { 26.0 } else { -26.0 };
+            self.dir_x.value = if self.directory_tab > prev {
+                26.0
+            } else {
+                -26.0
+            };
             self.dir_x.target = 0.0;
             self.dir_x.velocity = 0.0;
         }
@@ -536,14 +540,20 @@ mod tests {
         let t2 = t1 + Duration::from_millis(400);
         assert_eq!(pull.on_scroll_at(84.0, true, false, t2), SearchAction::Open);
         let t3 = t2 + Duration::from_millis(400);
-        assert_eq!(pull.on_scroll_at(-28.0, false, true, t3), SearchAction::Close);
+        assert_eq!(
+            pull.on_scroll_at(-28.0, false, true, t3),
+            SearchAction::Close
+        );
     }
 
     #[test]
     fn search_pull_ignores_momentum_hitting_top_from_mid_list() {
         let mut pull = SearchPull::default();
         let t0 = Instant::now();
-        assert_eq!(pull.on_scroll_at(84.0, false, false, t0), SearchAction::None);
+        assert_eq!(
+            pull.on_scroll_at(84.0, false, false, t0),
+            SearchAction::None
+        );
         assert_eq!(
             pull.on_scroll_at(84.0, true, false, t0 + Duration::from_millis(30)),
             SearchAction::None
@@ -572,7 +582,10 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(pager.on_scroll_at(-50.0, t0), 1);
         assert_eq!(pager.on_scroll_at(-50.0, t0 + Duration::from_millis(20)), 0);
-        assert_eq!(pager.on_scroll_at(50.0, t0 + Duration::from_millis(350)), -1);
+        assert_eq!(
+            pager.on_scroll_at(50.0, t0 + Duration::from_millis(350)),
+            -1
+        );
     }
 
     #[test]

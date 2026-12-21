@@ -4987,7 +4987,10 @@ impl Render for SeikaApp {
         if self.chat.animating {
             self.tick_chat();
         }
-        if self.bot_pulse.is_some_and(|start| start.elapsed().as_millis() >= 750) {
+        if self
+            .bot_pulse
+            .is_some_and(|start| start.elapsed().as_millis() >= 750)
+        {
             self.bot_pulse = None;
         }
         if self.fold.animating()

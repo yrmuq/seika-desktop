@@ -2599,7 +2599,9 @@ impl SeikaApp {
                 let max = this.messages_scroll_handle.max_offset().y;
                 let at_top = y >= px(-1.5);
                 let at_bottom = max + y <= px(1.5);
-                this.fold.messages_bounce.on_wheel(dy, is_lines, at_top, at_bottom);
+                this.fold
+                    .messages_bounce
+                    .on_wheel(dy, is_lines, at_top, at_bottom);
                 // Keep direct message rows unshifted so ScrollHandle item bounds stay exact.
                 this.fold.messages_bounce.clear_pending_smooth();
                 if this.fold.messages_bounce.active() {
@@ -3441,7 +3443,9 @@ impl SeikaApp {
                             let max = this.fold.settings_scroll.max_offset().y;
                             let at_top = y >= px(-1.5);
                             let at_bottom = max + y <= px(1.5);
-                            this.fold.settings_bounce.on_wheel(dy, is_lines, at_top, at_bottom);
+                            this.fold
+                                .settings_bounce
+                                .on_wheel(dy, is_lines, at_top, at_bottom);
                             if this.fold.settings_bounce.active() {
                                 cx.notify();
                             }
