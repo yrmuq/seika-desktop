@@ -236,7 +236,7 @@ impl SeikaApp {
         self.chats = list;
     }
 
-    pub(super) fn forget_chat(&mut self, id: Uuid) {
+    pub(crate) fn forget_chat(&mut self, id: Uuid) {
         self.missed_calls.remove(&id);
         if self.incoming_call.as_ref().is_some_and(|r| r.chat_id == id) {
             self.dismiss_incoming_call();

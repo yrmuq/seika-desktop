@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::chat::DraftShare;
 use crate::app::motion::CreatePane;
-use gpui::{Div, ScrollWheelEvent, rgba};
+use gpui::{Div, ScrollEvent, rgba};
 use seika_core::models::ShareCard;
 use uuid::Uuid;
 
@@ -301,7 +301,7 @@ impl SeikaApp {
 
     pub(super) fn handle_sidebar_wheel(
         &mut self,
-        ev: &ScrollWheelEvent,
+        ev: &ScrollEvent,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
@@ -942,7 +942,7 @@ impl SeikaApp {
                     .overflow_y_scroll()
                     .px(px(10.0))
                     .pb(px(10.0))
-                    .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                         let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
                         let y = this.fold.directory_scroll.offset().y;
                         let max = this.fold.directory_scroll.max_offset().y;
@@ -1421,7 +1421,6 @@ impl SeikaApp {
             );
 
         div()
-            .id("chat-context-backdrop")
             .absolute()
             .inset_0()
             .occlude()
@@ -1452,7 +1451,6 @@ impl SeikaApp {
             .any(|c| ids.contains(&c.id) && c.kind == "group");
         let prompt = self.i18n.t(if has_group { 361 } else { 362 }).to_string();
         div()
-            .id("select-delete-confirm-backdrop")
             .absolute()
             .inset_0()
             .occlude()
@@ -1707,7 +1705,6 @@ impl SeikaApp {
         }
 
         div()
-            .id("share-picker-backdrop")
             .absolute()
             .inset_0()
             .occlude()

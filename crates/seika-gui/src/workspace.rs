@@ -12,9 +12,9 @@ use chrono::{DateTime, Local, Utc};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     BorderStyle, Bounds, ClipboardItem, Context, Edges, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathBuilder, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, canvas, div, fill, img, point,
-    px, quad, rgb, size,
+    MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathBuilder, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, canvas, div, fill, img, point, px, quad, rgb,
+    size,
 };
 use seika_core::config::{LanguagePref, ThemePref};
 use seika_core::models::{ChatSummary, GroupVote};
@@ -621,7 +621,7 @@ impl SeikaApp {
             .min_h_0()
             .overflow_y_scroll()
             .overflow_x_hidden()
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 this.handle_sidebar_wheel(ev, window, cx);
             }))
             .child(list_inner);
@@ -2585,7 +2585,7 @@ impl SeikaApp {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
                 let y = this.messages_scroll_handle.offset().y;
                 let max = this.messages_scroll_handle.max_offset().y;
@@ -3398,36 +3398,42 @@ impl SeikaApp {
                         .child(label.to_string()),
                 );
             }
-            div().flex_1().min_h_0().flex().child(left_pane).child(
-                div()
-                    .id("settings-scroll")
-                    .track_scroll(&self.fold.settings_scroll)
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(20.0))
-                    .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
-                        let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
-                        let y = this.fold.settings_scroll.offset().y;
-                        let max = this.fold.settings_scroll.max_offset().y;
-                        this.fold.settings_bounce.kick(
-                            dy,
-                            y >= px(-1.5),
-                            max + y <= px(1.5),
-                            false,
-                        );
-                        if this.fold.settings_bounce.active() {
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .relative()
-                            .top(px(self.fold.settings_bounce.spring.value))
-                            .child(body),
-                    ),
-            )
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(left_pane)
+                .child(
+                    div()
+                        .id("settings-scroll")
+                        .track_scroll(&self.fold.settings_scroll)
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p(px(20.0))
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
+                            let y = this.fold.settings_scroll.offset().y;
+                            let max = this.fold.settings_scroll.max_offset().y;
+                            this.fold.settings_bounce.kick(
+                                dy,
+                                y >= px(-1.5),
+                                max + y <= px(1.5),
+                                false,
+                            );
+                            if this.fold.settings_bounce.active() {
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .relative()
+                                .top(px(self.fold.settings_bounce.spring.value))
+                                .child(body),
+                        ),
+                )
+                .into_any_element()
         } else {
             div()
                 .id(if settings {
@@ -3440,6 +3446,7 @@ impl SeikaApp {
                 .overflow_y_scroll()
                 .p(px(20.0))
                 .child(body)
+                .into_any_element()
         };
         let card = div()
             .id("modal-card")
