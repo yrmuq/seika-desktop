@@ -5,11 +5,11 @@ use seika_core::models::{BotInfo, ChatSummary, DiscoverGroup};
 use uuid::Uuid;
 
 const MAX_SUBSTEP_SECS: f32 = 0.004;
-const GESTURE_IDLE_GAP: Duration = Duration::from_millis(180);
-const SEARCH_COOLDOWN: Duration = Duration::from_millis(320);
+const GESTURE_IDLE_GAP: Duration = Duration::from_millis(240);
+const SEARCH_COOLDOWN: Duration = Duration::from_millis(380);
 const SWIPE_COOLDOWN: Duration = Duration::from_millis(260);
-const SEARCH_OPEN_THRESHOLD: f32 = 60.0;
-const SEARCH_CLOSE_THRESHOLD: f32 = 18.0;
+const SEARCH_OPEN_THRESHOLD: f32 = 45.0;
+const SEARCH_CLOSE_THRESHOLD: f32 = 12.0;
 const SWIPE_THRESHOLD: f32 = 44.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,9 +90,6 @@ impl Spring {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ScrollPhysics {
     pub bounce: Spring,
-    pub smooth_y: Spring,
-    last_offset_y: Option<f32>,
-    line_scroll_pending: bool,
 }
 
 impl ScrollPhysics {
@@ -100,56 +97,27 @@ impl ScrollPhysics {
         *self = Self::default();
     }
 
-    pub fn reset_smooth(&mut self) {
-        self.smooth_y.snap(0.0);
-        self.last_offset_y = None;
-        self.line_scroll_pending = false;
-    }
-
-    pub fn clear_pending_smooth(&mut self) {
-        self.line_scroll_pending = false;
-    }
-
     pub fn on_wheel(&mut self, delta_y: f32, is_lines: bool, at_top: bool, at_bottom: bool) {
-        if is_lines {
-            self.line_scroll_pending = true;
-        }
         if (delta_y > 0.0 && at_top) || (delta_y < 0.0 && at_bottom) {
-            let resist = 1.0 / (1.0 + self.bounce.value.abs() / 14.0);
-            let gain = if is_lines { 4.8 } else { 7.2 };
-            let impulse = (delta_y * gain).clamp(-340.0, 340.0);
+            let resist = 1.0 / (1.0 + self.bounce.value.abs() / 12.0);
+            let gain = if is_lines { 4.2 } else { 6.4 };
+            let impulse = (delta_y * gain).clamp(-280.0, 280.0);
             self.bounce.target = 0.0;
-            self.bounce.velocity = (self.bounce.velocity + impulse * resist).clamp(-420.0, 420.0);
+            self.bounce.velocity = (self.bounce.velocity + impulse * resist).clamp(-340.0, 340.0);
         }
-    }
-
-    pub fn sync_offset(&mut self, offset_y: f32) {
-        if self.line_scroll_pending {
-            if let Some(prev) = self.last_offset_y {
-                let jumped = offset_y - prev;
-                if jumped.abs() > 1.0 {
-                    self.smooth_y.target = 0.0;
-                    self.smooth_y.value = (self.smooth_y.value - jumped).clamp(-160.0, 160.0);
-                }
-            }
-            self.line_scroll_pending = false;
-        }
-        self.last_offset_y = Some(offset_y);
     }
 
     pub fn active(&self) -> bool {
-        self.bounce.active_px() || self.smooth_y.active_px() || self.line_scroll_pending
+        self.bounce.active_px()
     }
 
-    pub fn visual_offset(&self) -> f32 {
-        self.bounce.value + self.smooth_y.value
+    pub fn offset(&self) -> f32 {
+        self.bounce.value
     }
 
     pub fn tick(&mut self, dt: f32) -> bool {
-        let mut changed = false;
-        changed |= self.bounce.step_px(dt, 240.0, 29.0);
-        self.bounce.value = self.bounce.value.clamp(-26.0, 26.0);
-        changed |= self.smooth_y.step_px(dt, 340.0, 37.0);
+        let changed = self.bounce.step_px(dt, 240.0, 29.0);
+        self.bounce.value = self.bounce.value.clamp(-20.0, 20.0);
         changed
     }
 }
@@ -311,8 +279,8 @@ pub(crate) struct FoldUi {
     pub chat_context_menu: Option<(Point<Pixels>, Uuid, bool)>,
     pub composer_plus_menu: bool,
     pub share_picker: Option<&'static str>,
+    pub anim_loop_running: bool,
     last_tick: Option<Instant>,
-    last_settings_tick: Option<Instant>,
 }
 
 impl Default for FoldUi {
@@ -354,8 +322,8 @@ impl Default for FoldUi {
             chat_context_menu: None,
             composer_plus_menu: false,
             share_picker: None,
+            anim_loop_running: false,
             last_tick: None,
-            last_settings_tick: None,
         }
     }
 }
@@ -370,29 +338,26 @@ impl FoldUi {
             || self.msg_search_h.active()
             || self.sidebar_bounce.active()
             || self.messages_bounce.active()
+            || self.settings_bounce.active()
             || self.directory_bounce.active()
     }
 
-    pub fn settings_animating(&self) -> bool {
-        self.settings_bounce.active()
+    pub fn mark_anim_start(&mut self) {
+        if self.last_tick.is_none() {
+            self.last_tick = Some(Instant::now());
+        }
     }
 
-    pub fn tick_frame(&mut self) -> bool {
-        let sidebar_y: f32 = self.sidebar_scroll.offset().y.into();
-        self.sidebar_bounce.sync_offset(sidebar_y);
-        let dir_y: f32 = self.directory_scroll.offset().y.into();
-        self.directory_bounce.sync_offset(dir_y);
-
+    pub fn step_all(&mut self) -> bool {
         if !self.animating() {
             self.last_tick = None;
             return false;
         }
         let now = Instant::now();
-        let Some(prev) = self.last_tick else {
-            self.last_tick = Some(now);
-            return true;
-        };
-        let dt = now.duration_since(prev).as_secs_f32().clamp(0.001, 0.033);
+        let dt = self
+            .last_tick
+            .map_or(0.008, |prev| now.duration_since(prev).as_secs_f32())
+            .clamp(0.001, 0.033);
         self.last_tick = Some(now);
 
         let mut changed = false;
@@ -404,32 +369,10 @@ impl FoldUi {
         changed |= self.msg_search_h.step(dt, 320.0, 36.0);
         changed |= self.sidebar_bounce.tick(dt);
         changed |= self.messages_bounce.tick(dt);
+        changed |= self.settings_bounce.tick(dt);
         changed |= self.directory_bounce.tick(dt);
         if !self.animating() {
             self.last_tick = None;
-        }
-        changed
-    }
-
-    pub fn tick_settings_frame(&mut self) -> bool {
-        let settings_y: f32 = self.settings_scroll.offset().y.into();
-        self.settings_bounce.sync_offset(settings_y);
-
-        if !self.settings_animating() {
-            self.last_settings_tick = None;
-            return false;
-        }
-        let now = Instant::now();
-        let Some(prev) = self.last_settings_tick else {
-            self.last_settings_tick = Some(now);
-            return true;
-        };
-        let dt = now.duration_since(prev).as_secs_f32().clamp(0.001, 0.033);
-        self.last_settings_tick = Some(now);
-
-        let changed = self.settings_bounce.tick(dt);
-        if !self.settings_animating() {
-            self.last_settings_tick = None;
         }
         changed
     }
@@ -445,8 +388,7 @@ impl FoldUi {
         self.category = next;
         self.pill.target = index as f32;
         if index != prev {
-            self.sidebar_bounce.reset_smooth();
-            self.page_x.value = if index > prev { 28.0 } else { -28.0 };
+            self.page_x.value = if index > prev { 24.0 } else { -24.0 };
             self.page_x.target = 0.0;
             self.page_x.velocity = 0.0;
         }
@@ -457,11 +399,10 @@ impl FoldUi {
         self.directory_tab = index.min(2);
         self.dir_pill.target = self.directory_tab as f32;
         if self.directory_tab != prev {
-            self.directory_bounce.reset_smooth();
             self.dir_x.value = if self.directory_tab > prev {
-                26.0
+                24.0
             } else {
-                -26.0
+                -24.0
             };
             self.dir_x.target = 0.0;
             self.dir_x.velocity = 0.0;
@@ -506,86 +447,76 @@ mod tests {
     fn search_pull_opens_once_and_locks_same_gesture() {
         let mut pull = SearchPull::default();
         let t0 = Instant::now();
-        assert_eq!(pull.on_scroll_at(32.0, true, false, t0), SearchAction::None);
-        assert_eq!(
-            pull.on_scroll_at(32.0, true, false, t0 + Duration::from_millis(16)),
-            SearchAction::Open
-        );
+        let r0 = pull.on_scroll_at(28.0, true, false, t0);
+        assert_eq!(r0, SearchAction::None);
+        let r1 = pull.on_scroll_at(28.0, true, false, t0 + Duration::from_millis(16));
+        assert_eq!(r1, SearchAction::Open);
         // Remaining momentum in the same gesture must never immediately close search.
-        assert_eq!(
-            pull.on_scroll_at(84.0, true, true, t0 + Duration::from_millis(32)),
-            SearchAction::None
-        );
-        assert_eq!(
-            pull.on_scroll_at(-84.0, true, true, t0 + Duration::from_millis(64)),
-            SearchAction::None
-        );
+        let r2 = pull.on_scroll_at(84.0, true, true, t0 + Duration::from_millis(32));
+        assert_eq!(r2, SearchAction::None);
+        let r3 = pull.on_scroll_at(-84.0, true, true, t0 + Duration::from_millis(64));
+        assert_eq!(r3, SearchAction::None);
     }
 
     #[test]
     fn search_pull_closes_on_fresh_scroll_up_or_down() {
         let mut pull = SearchPull::default();
         let t0 = Instant::now();
-        assert_eq!(pull.on_scroll_at(84.0, true, false, t0), SearchAction::Open);
+        let open1 = pull.on_scroll_at(56.0, true, false, t0);
+        assert_eq!(open1, SearchAction::Open);
 
         // Fresh upward scroll after idle + cooldown closes search and locks.
-        let t1 = t0 + Duration::from_millis(400);
-        assert_eq!(pull.on_scroll_at(28.0, true, true, t1), SearchAction::Close);
-        assert_eq!(
-            pull.on_scroll_at(84.0, true, false, t1 + Duration::from_millis(20)),
-            SearchAction::None
-        );
+        let t1 = t0 + Duration::from_millis(450);
+        let close_up = pull.on_scroll_at(28.0, true, true, t1);
+        assert_eq!(close_up, SearchAction::Close);
+        let tail = pull.on_scroll_at(84.0, true, false, t1 + Duration::from_millis(20));
+        assert_eq!(tail, SearchAction::None);
 
         // Re-open, then close with downward scroll.
-        let t2 = t1 + Duration::from_millis(400);
-        assert_eq!(pull.on_scroll_at(84.0, true, false, t2), SearchAction::Open);
-        let t3 = t2 + Duration::from_millis(400);
-        assert_eq!(
-            pull.on_scroll_at(-28.0, false, true, t3),
-            SearchAction::Close
-        );
+        let t2 = t1 + Duration::from_millis(450);
+        let open2 = pull.on_scroll_at(56.0, true, false, t2);
+        assert_eq!(open2, SearchAction::Open);
+        let t3 = t2 + Duration::from_millis(450);
+        let close_down = pull.on_scroll_at(-28.0, false, true, t3);
+        assert_eq!(close_down, SearchAction::Close);
     }
 
     #[test]
     fn search_pull_ignores_momentum_hitting_top_from_mid_list() {
         let mut pull = SearchPull::default();
         let t0 = Instant::now();
-        assert_eq!(
-            pull.on_scroll_at(84.0, false, false, t0),
-            SearchAction::None
-        );
-        assert_eq!(
-            pull.on_scroll_at(84.0, true, false, t0 + Duration::from_millis(30)),
-            SearchAction::None
-        );
+        let mid = pull.on_scroll_at(84.0, false, false, t0);
+        assert_eq!(mid, SearchAction::None);
+        let hit = pull.on_scroll_at(84.0, true, false, t0 + Duration::from_millis(30));
+        assert_eq!(hit, SearchAction::None);
     }
 
     #[test]
     fn scroll_physics_bounces_without_teleport_and_settles() {
         let mut ph = ScrollPhysics::default();
         ph.on_wheel(84.0, true, true, false);
-        assert_eq!(ph.bounce.value, 0.0);
+        assert_eq!(ph.offset(), 0.0);
         assert!(ph.bounce.velocity > 0.0);
 
         let mut peak = 0.0_f32;
         for _ in 0..180 {
             ph.tick(0.008);
-            peak = peak.max(ph.bounce.value);
+            peak = peak.max(ph.offset());
         }
-        assert!(peak > 4.0 && peak <= 26.0);
-        assert!(ph.bounce.value.abs() < 0.1);
+        assert!(peak > 3.0 && peak <= 20.0);
+        assert!(ph.offset().abs() < 0.1);
     }
 
     #[test]
     fn swipe_pager_switches_once_per_gesture() {
         let mut pager = SwipePager::default();
         let t0 = Instant::now();
-        assert_eq!(pager.on_scroll_at(-50.0, t0), 1);
-        assert_eq!(pager.on_scroll_at(-50.0, t0 + Duration::from_millis(20)), 0);
-        assert_eq!(
-            pager.on_scroll_at(50.0, t0 + Duration::from_millis(350)),
-            -1
-        );
+        let s1 = pager.on_scroll_at(-50.0, t0);
+        assert_eq!(s1, 1);
+        let s2 = pager.on_scroll_at(-50.0, t0 + Duration::from_millis(20));
+        assert_eq!(s2, 0);
+        let s3 = pager.on_scroll_at(50.0, t0 + Duration::from_millis(350));
+        assert_eq!(s3, -1);
     }
 
     #[test]

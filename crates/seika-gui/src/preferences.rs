@@ -34,10 +34,6 @@ impl Render for SettingsView {
             if !app.prefs.open || app.prefs.handle != Some(window.window_handle()) {
                 return None;
             }
-            app.fold.tick_settings_frame();
-            if app.fold.settings_animating() {
-                window.request_animation_frame();
-            }
             let size = app.settings_size(window, cx);
             if self.requested != size {
                 self.requested = size;

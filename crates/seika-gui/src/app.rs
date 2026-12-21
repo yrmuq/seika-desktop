@@ -4978,27 +4978,61 @@ impl EntityInputHandler for SeikaApp {
     }
 }
 
+impl SeikaApp {
+    pub(crate) fn any_animating(&self) -> bool {
+        self.fold.animating() || self.chat.animating || self.bot_pulse.is_some()
+    }
+
+    fn step_animations(&mut self) -> bool {
+        let mut dirty = self.fold.step_all();
+        if self.chat.animating {
+            dirty |= self.tick_chat();
+        }
+        if let Some(start) = self.bot_pulse {
+            dirty = true;
+            if start.elapsed().as_millis() >= 750 {
+                self.bot_pulse = None;
+            }
+        }
+        dirty
+    }
+
+    pub(crate) fn ensure_anim_loop(&mut self, cx: &mut Context<Self>) {
+        if self.fold.anim_loop_running || !self.any_animating() {
+            return;
+        }
+        self.fold.anim_loop_running = true;
+        self.fold.mark_anim_start();
+        cx.spawn(async move |this, cx| {
+            let step = Duration::from_millis(8);
+            loop {
+                cx.background_executor().timer(step).await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let dirty = app.step_animations();
+                        let still_active = app.any_animating();
+                        if !still_active {
+                            app.fold.anim_loop_running = false;
+                        }
+                        if dirty || still_active {
+                            cx.notify();
+                        }
+                        still_active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.fold.tick_frame();
-        if self.prefs.open && self.prefs.embedded {
-            self.fold.tick_settings_frame();
-        }
-        if self.chat.animating {
-            self.tick_chat();
-        }
-        if self
-            .bot_pulse
-            .is_some_and(|start| start.elapsed().as_millis() >= 750)
-        {
-            self.bot_pulse = None;
-        }
-        if self.fold.animating()
-            || (self.prefs.open && self.prefs.embedded && self.fold.settings_animating())
-            || self.chat.animating
-            || self.bot_pulse.is_some()
-        {
-            window.request_animation_frame();
+        if self.any_animating() && !self.fold.anim_loop_running {
+            self.ensure_anim_loop(cx);
         }
         if window.is_window_active()
             && !self.prefs.dim

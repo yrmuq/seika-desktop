@@ -328,6 +328,7 @@ impl SeikaApp {
                     };
                     if next != cur {
                         self.fold.select_category(&categories, next);
+                        self.ensure_anim_loop(cx);
                         cx.notify();
                     }
                 }
@@ -344,15 +345,15 @@ impl SeikaApp {
             .on_scroll(dy, at_top, self.search_open)
         {
             SearchAction::Open if self.fold.selected_chats.is_empty() => {
-                self.fold.sidebar_bounce.clear_pending_smooth();
                 self.open_chat_search();
                 window.focus(&self.focus_handle, cx);
+                self.ensure_anim_loop(cx);
                 cx.notify();
                 return;
             }
             SearchAction::Close => {
-                self.fold.sidebar_bounce.clear_pending_smooth();
                 self.close_chat_search();
+                self.ensure_anim_loop(cx);
                 cx.notify();
                 return;
             }
@@ -362,6 +363,7 @@ impl SeikaApp {
             .sidebar_bounce
             .on_wheel(dy, is_lines, at_top, at_bottom);
         if self.fold.sidebar_bounce.active() {
+            self.ensure_anim_loop(cx);
             cx.notify();
         }
     }
@@ -384,6 +386,7 @@ impl SeikaApp {
                 if next != cur {
                     self.fold.select_directory_tab(next);
                     self.fold.directory_search.clear();
+                    self.ensure_anim_loop(cx);
                     cx.notify();
                 }
             }
@@ -397,6 +400,7 @@ impl SeikaApp {
             .directory_bounce
             .on_wheel(dy, is_lines, at_top, at_bottom);
         if self.fold.directory_bounce.active() {
+            self.ensure_anim_loop(cx);
             cx.notify();
         }
     }
@@ -668,13 +672,7 @@ impl SeikaApp {
             self.i18n.t(81).to_string(),
         ];
 
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .relative()
-            .top(px(self.fold.directory_bounce.visual_offset()))
-            .left(px(self.fold.dir_x.value));
+        let mut list = div().flex().flex_col().gap(px(4.0));
 
         if tab == 1 {
             list = list.child(
@@ -973,28 +971,42 @@ impl SeikaApp {
                         &labels,
                         (tab, self.fold.dir_pill.value),
                         pal,
-                        |this, i, _| {
+                        |this, i, cx| {
                             this.fold.select_directory_tab(i);
                             this.fold.directory_search.clear();
+                            this.ensure_anim_loop(cx);
                         },
                         cx,
                     )),
             )
-            .child(
+            .child({
+                let dir_bounce = self.fold.directory_bounce.offset();
+                let dir_x = self.fold.dir_x.value;
                 div()
-                    .id("dir-scroll")
-                    .track_scroll(&self.fold.directory_scroll)
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .overflow_x_hidden()
-                    .px(px(10.0))
-                    .pb(px(10.0))
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        this.handle_directory_wheel(ev, cx);
-                    }))
-                    .child(list),
-            )
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("dir-scroll")
+                            .track_scroll(&self.fold.directory_scroll)
+                            .relative()
+                            .when(dir_bounce.abs() > 0.1, |el| el.top(px(dir_bounce)))
+                            .when(dir_x.abs() > 0.1, |el| el.left(px(dir_x)))
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .overflow_x_hidden()
+                            .px(px(10.0))
+                            .pb(px(10.0))
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                this.handle_directory_wheel(ev, cx);
+                            }))
+                            .child(list),
+                    )
+            })
     }
 
     pub(super) fn render_right_create_group(&self, pal: Palette, cx: &mut Context<Self>) -> Div {

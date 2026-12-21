@@ -412,9 +412,10 @@ impl SeikaApp {
                         &labels,
                         (active_cat_idx, self.fold.pill.value),
                         pal,
-                        |this, i, _| {
+                        |this, i, cx| {
                             let cats = crate::app::motion::chat_categories(&this.chats);
                             this.fold.select_category(&cats, i);
+                            this.ensure_anim_loop(cx);
                         },
                         cx,
                     ),
@@ -436,14 +437,7 @@ impl SeikaApp {
                     .is_some_and(|p| p.to_ascii_lowercase().contains(&query))
         };
 
-        let mut list_inner = div()
-            .relative()
-            .top(px(self.fold.sidebar_bounce.visual_offset()))
-            .left(px(self.fold.page_x.value))
-            .flex()
-            .flex_col()
-            .py(px(6.0))
-            .gap(px(2.0));
+        let mut list_inner = div().flex().flex_col().py(px(6.0)).gap(px(2.0));
 
         if active_cat != "All" {
             let mut filtered: Vec<&ChatSummary> = self
@@ -619,17 +613,30 @@ impl SeikaApp {
             }
         }
 
+        let bounce_y = self.fold.sidebar_bounce.offset();
+        let page_x = self.fold.page_x.value;
         let list = div()
-            .id("sidebar-chat-list")
-            .track_scroll(&self.fold.sidebar_scroll)
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                this.handle_sidebar_wheel(ev, window, cx);
-            }))
-            .child(list_inner);
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("sidebar-chat-list")
+                    .track_scroll(&self.fold.sidebar_scroll)
+                    .relative()
+                    .when(bounce_y.abs() > 0.1, |el| el.top(px(bounce_y)))
+                    .when(page_x.abs() > 0.1, |el| el.left(px(page_x)))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                        this.handle_sidebar_wheel(ev, window, cx);
+                    }))
+                    .child(list_inner),
+            );
 
         let mut sidebar = div()
             .relative()
@@ -2602,9 +2609,8 @@ impl SeikaApp {
                 this.fold
                     .messages_bounce
                     .on_wheel(dy, is_lines, at_top, at_bottom);
-                // Keep direct message rows unshifted so ScrollHandle item bounds stay exact.
-                this.fold.messages_bounce.clear_pending_smooth();
                 if this.fold.messages_bounce.active() {
+                    this.ensure_anim_loop(cx);
                     cx.notify();
                 }
             }));
@@ -3427,36 +3433,44 @@ impl SeikaApp {
                 .min_h_0()
                 .flex()
                 .child(left_pane)
-                .child(
+                .child({
+                    let sb = self.fold.settings_bounce.offset();
                     div()
-                        .id("settings-scroll")
-                        .track_scroll(&self.fold.settings_scroll)
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
-                        .overflow_y_scroll()
-                        .p(px(20.0))
-                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                            let is_lines = matches!(ev.delta, gpui::ScrollDelta::Lines(_));
-                            let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
-                            let y = this.fold.settings_scroll.offset().y;
-                            let max = this.fold.settings_scroll.max_offset().y;
-                            let at_top = y >= px(-1.5);
-                            let at_bottom = max + y <= px(1.5);
-                            this.fold
-                                .settings_bounce
-                                .on_wheel(dy, is_lines, at_top, at_bottom);
-                            if this.fold.settings_bounce.active() {
-                                cx.notify();
-                            }
-                        }))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
                         .child(
                             div()
+                                .id("settings-scroll")
+                                .track_scroll(&self.fold.settings_scroll)
                                 .relative()
-                                .top(px(self.fold.settings_bounce.visual_offset()))
+                                .when(sb.abs() > 0.1, |el| el.top(px(sb)))
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .p(px(20.0))
+                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                    let is_lines = matches!(ev.delta, gpui::ScrollDelta::Lines(_));
+                                    let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
+                                    let y = this.fold.settings_scroll.offset().y;
+                                    let max = this.fold.settings_scroll.max_offset().y;
+                                    let at_top = y >= px(-1.5);
+                                    let at_bottom = max + y <= px(1.5);
+                                    this.fold
+                                        .settings_bounce
+                                        .on_wheel(dy, is_lines, at_top, at_bottom);
+                                    if this.fold.settings_bounce.active() {
+                                        this.ensure_anim_loop(cx);
+                                        cx.notify();
+                                    }
+                                }))
                                 .child(body),
-                        ),
-                )
+                        )
+                })
                 .into_any_element()
         } else {
             div()

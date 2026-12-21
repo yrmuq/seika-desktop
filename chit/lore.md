@@ -34,7 +34,7 @@
 - Count manual unread chats alongside unread messages in badges and sections, render a dot when `unread_count` is zero, and clear the manual marker on opening the chat.
 - Pulse empty required bot creation fields in red instead of showing an error banner.
 - Mirror the mobile foldable layout on desktop: category pill with sliding indicator in the sidebar, top-edge pull search in the sidebar, in-chat search icon to the left of the call button, two-pane layout inside the draggable floating settings window, unified `+` directory in the sidebar opening group/bot creation in the main pane, right-click chat context menu with labeled icons starting with Select for multi-select, and composer `+` staging group/bot share cards in drafts (falling back directly to file picker when no shareable groups or bots exist).
-- Drive desktop UI animations via GPUI `window.request_animation_frame()` instead of background timers; lock sidebar pull-to-search per gesture until idle plus cooldown so a single scroll cannot flicker it, close open search on a fresh scroll in either direction, and keep message feed bounce clipped in an outer wrapper without wrapping direct `ScrollHandle` message children.
+- Drive desktop UI animations via an on-demand 8ms async loop (`ensure_anim_loop` + `cx.notify()`) instead of idle 100ms polling or bare `request_animation_frame()`; lock sidebar pull-to-search per gesture until idle plus cooldown and close open search on a fresh scroll in either direction; never apply `.top()`/`.left()` offsets to children inside `overflow_y_scroll()` containers (wrap scroll containers in outer `overflow_hidden()` clip divs so `ScrollHandle::max_offset` stays exact).
 
 ## Compatibility Workarounds
 
