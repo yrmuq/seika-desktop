@@ -2641,7 +2641,7 @@ impl SeikaApp {
                 if cfg!(feature = "livekit-rtc") && crate::app::voice::is_voice(&att.filename) {
                     bubble = bubble.child(self.voice_player(
                         crate::app::chat::File::Remote(att.clone()),
-                        pal,
+                        bubble_text_color,
                         cx,
                     ));
                     continue;
@@ -2830,19 +2830,142 @@ impl SeikaApp {
     pub(super) fn voice_player(
         &self,
         file: crate::app::chat::File,
-        pal: Palette,
+        fg: gpui::Rgba,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let name = file.details(&self.chat.dir).0;
+        let name = crate::app::voice::key(&file);
         let active = self.chat.voice.playing(&name);
-        let mut row = div().flex().items_center().gap(px(8.));
-        if let crate::app::chat::File::Remote(att) = file.clone() {
+        let shape = self.chat.waves.shapes.get(&name).copied().flatten();
+        let visible = self.chat.waves.visible.clone();
+        let fetch = file.clone();
+        let (paused, elapsed, speed) = {
+            let c = self.chat.voice.control.lock().unwrap();
+            (c.paused, c.elapsed_ms, c.speed.max(10))
+        };
+        let duration = shape.map_or(0, |s| s.duration_ms);
+        let seconds = if active {
+            elapsed / 1000
+        } else {
+            duration.div_ceil(1000)
+        };
+        let ratio = if active {
+            elapsed as f32 / duration.max(1) as f32
+        } else {
+            0.
+        };
+        let mut row = div().flex().items_center().gap(px(8.)).text_color(fg);
+        let source = file.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("voice-play-{name}")))
+                .w(px(20.))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .aria_label(self.i18n.t(315).to_string())
+                .child(if active && !paused { "Ⅱ" } else { "▶" })
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.play_voice(source.clone());
+                    cx.notify();
+                })),
+        );
+        let bounds = std::rc::Rc::new(std::cell::Cell::new((0f32, 1f32)));
+        let area = bounds.clone();
+        let source = file.clone();
+        let wave = div()
+            .id(SharedString::from(format!("wave-{name}")))
+            .w(px(144.))
+            .h(px(32.))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if duration == 0 {
+                        return;
+                    }
+                    if !active {
+                        app.play_voice(source.clone())
+                    }
+                    let (x, w) = area.get();
+                    app.chat.waves.dragging = Some((x, w, duration));
+                    app.seek_voice(ev.position.x);
+                    cx.notify();
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |rect, _, window, _| {
+                        let left = f32::from(rect.origin.x);
+                        let width = f32::from(rect.size.width);
+                        bounds.set((left, width));
+                        let Some(shape) = shape else {
+                            if rect.intersects(&window.content_mask().bounds) {
+                                visible
+                                    .borrow_mut()
+                                    .insert(crate::app::voice::key(&fetch), fetch.clone());
+                            }
+                            return;
+                        };
+                        for (i, peak) in shape.peaks.iter().enumerate() {
+                            let top = rect.origin.y + rect.size.height * 0.5;
+                            let h = 3. + f32::from(*peak) / 255. * 25.;
+                            let mut color = fg;
+                            if i as f32 >= ratio * 40. {
+                                color.a *= 0.42;
+                            }
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(px(left + width * i as f32 / 40.), top - px(h / 2.)),
+                                        size(px((width / 40. - 1.).max(1.)), px(h)),
+                                    ),
+                                    color,
+                                )
+                                .corner_radii(px(2.)),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            );
+        row = row.child(
+            div().flex().flex_col().child(wave).child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_size(px(self.metrics.get(Metric::Time)))
+                    .child(if shape.is_none() {
+                        self.i18n.t(315).to_string()
+                    } else {
+                        format!("{}:{:02}", seconds / 60, seconds % 60)
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("voice-speed-{name}")))
+                            .cursor_pointer()
+                            .child(format!("{}×", speed as f32 / 10.))
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                cx.stop_propagation();
+                                let mut c = app.chat.voice.control.lock().unwrap();
+                                c.speed = match c.speed {
+                                    15 => 20,
+                                    20 => 10,
+                                    _ => 15,
+                                };
+                                cx.notify();
+                            })),
+                    ),
+            ),
+        );
+        if let crate::app::chat::File::Remote(att) = file {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("voice-save-{}", att.id)))
                     .cursor_pointer()
                     .aria_label(self.i18n.t(125).to_string())
-                    .child(render_file_icon(true, pal.text))
+                    .child(render_file_icon(true, fg))
                     .on_click(cx.listener(move |app, _, _, cx| {
                         cx.stop_propagation();
                         app.save_attachment(&att);
@@ -2850,24 +2973,7 @@ impl SeikaApp {
                     })),
             );
         }
-        row.child(
-            div()
-                .id(SharedString::from(format!("voice-play-{name}")))
-                .cursor_pointer()
-                .flex()
-                .gap(px(8.))
-                .child(if active { "■" } else { "▶" })
-                .child(if active {
-                    self.chat.voice.timer()
-                } else {
-                    self.i18n.t(315).to_string()
-                })
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    cx.stop_propagation();
-                    app.play_voice(file.clone());
-                    cx.notify();
-                })),
-        )
+        row
     }
     fn render_composer(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()

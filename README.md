@@ -33,6 +33,8 @@ Seika Desktop is a native Linux client built in Rust with GPUI (`gpui` + `gpui_p
 | Input | Action |
 |---|---|
 | `Enter` | Submit the active form field or send the current chat message. |
+| Hold Send | Record a voice note, release to attach it, or press Escape to cancel. |
+| Voice waveform | Click or drag to seek. Toggle pause with the play button or select 1×, 1.5× or 2× playback. |
 | `Ctrl+V` / `Ctrl+C` | Paste into or copy from the focused text field. |
 | `Escape` | Clear active input focus or close prompts. |
 | `--check-media` | Print detected display backend, GPU vendor, hardware encoders, and screen-share presets as JSON. |
@@ -78,6 +80,7 @@ Licensed under [GNU GPLv3](LICENSE).
 |---|---|---|---|
 | GPUI | [zed-industries/gpui](https://github.com/zed-industries/gpui) | Apache-2.0 | Native GPU-accelerated Linux Wayland/X11 UI framework (`gpui` + `gpui_platform`). |
 | LiveKit Rust SDK | [livekit/rust-sdks](https://github.com/livekit/rust-sdks) | Apache-2.0 | Real-time WebRTC voice, video, screen capture, and E2EE room transport. |
+| WSOLA | [jhheider/pdcst](https://github.com/jhheider/pdcst) | MIT | Time stretching for voice notes. |
 | CPAL | [RustAudio/cpal](https://github.com/RustAudio/cpal) | Apache-2.0 | Native Linux 48 kHz stereo audio input and output streams. |
 | v4l | [raymanfx/libv4l-rs](https://github.com/raymanfx/libv4l-rs) | MIT | Video4Linux2 webcam capture. |
 | RFD | [PolyMeilex/rfd](https://github.com/PolyMeilex/rfd) | MIT | Native XDG Desktop Portal file and avatar picker dialogs. |

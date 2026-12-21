@@ -2415,6 +2415,11 @@ impl SeikaApp {
     }
 
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.chat.waves.dragging.is_some() && ev.pressed_button == Some(MouseButton::Left) {
+            self.seek_voice(ev.position.x);
+            cx.notify();
+            return;
+        }
         if self.drag_photo(ev) {
             cx.notify();
             return;
@@ -2509,6 +2514,7 @@ impl SeikaApp {
 
     fn handle_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
         if ev.button == MouseButton::Left {
+            self.chat.waves.dragging = None;
             self.release_voice();
             cx.notify();
         }

@@ -2,6 +2,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::ScreenQualityPreset;
+#[derive(Default)]
+pub struct VoicePosition {
+    pub paused: bool,
+    pub seek: Option<u32>,
+    pub elapsed_ms: u32,
+    pub speed: u8,
+}
+#[derive(Clone, Copy)]
+pub struct VoiceShape {
+    pub peaks: [u8; 40],
+    pub duration_ms: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenShareMode {

@@ -6,5 +6,5 @@
 - `languages/` — Bundled UTF-8 localization catalogs (`English.ini`, `Russian.ini`).
 - `packaging/` and `.github/flatpak/` — AppImage and Flatpak (`org.freedesktop.Platform//26.08`) build, check, and verification scripts.
 - `crates/seika-gui/src/accounts.rs` — Account switching, inactive sessions, unread notices and incoming calls.
-- `crates/seika-gui/src/voice.rs` and `crates/seika-media/src/voice.rs` — Hold-to-record input, local draft staging, Ogg Opus and playback via the call audio devices.
+- `crates/seika-gui/src/voice.rs` and `crates/seika-media/src/voice.rs` — Hold-to-record input, local draft staging, Ogg Opus, 40-bin peak envelopes, seekable playback via the call audio devices and WSOLA speed control.
 - `crates/seika-gui/src/metrics.rs` — Portable JSON import and export shared with the Android client.

@@ -27,6 +27,8 @@
 - Voice notes use mono Ogg Opus at 48 kHz with voice-*.ogg names for recognition across clients. Releasing the button stages a draft, and only a separate send action publishes it.
 - Switching accounts keeps the previous session available. Revoke a session only on explicit sign-out.
 
+- Decode waveform peaks only for visible voice notes and cap the compressed audio cache to avoid fetching an entire conversation.
+
 ## Compatibility Workarounds
 
 - Center settings inside the main window on Wayland until dragged outside. Keep this until the compositor supports explicit placement of independent windows.

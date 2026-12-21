@@ -111,6 +111,7 @@ impl Selection {
 #[derive(Default)]
 pub(crate) struct ChatUi {
     pub voice: super::voice::State,
+    pub waves: super::voice::Waves,
     pub popup: Option<Popup>,
     pub gallery: Option<Gallery>,
     pub draft: Draft,

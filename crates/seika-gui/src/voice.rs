@@ -1,5 +1,76 @@
 use super::chat::File;
 use super::*;
+use seika_media::rtc::{VoicePosition, VoiceShape};
+use std::sync::Mutex;
+type Clip = Arc<[u8]>;
+type Prepared = std::io::Result<(VoiceShape, Clip)>;
+#[derive(Default)]
+pub(crate) struct Waves {
+    pending: RefCell<HashMap<String, oneshot::Receiver<Prepared>>>,
+    pub visible: Rc<RefCell<HashMap<String, File>>>,
+    pub shapes: HashMap<String, Option<VoiceShape>>,
+    clips: HashMap<String, Clip>,
+    pub dragging: Option<(f32, f32, u32)>,
+}
+impl Waves {
+    fn poll(&mut self) -> bool {
+        let mut dirty = false;
+        self.pending.get_mut().retain(|id, rx| {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(Ok((shape, data))) => {
+                    if self.clips.values().map(|b| b.len()).sum::<usize>() + data.len()
+                        > 32 * 1024 * 1024
+                    {
+                        self.clips.clear();
+                    }
+                    self.shapes.insert(id.clone(), Some(shape));
+                    self.clips.insert(id.clone(), data);
+                }
+                _ => {
+                    self.shapes.insert(id.clone(), None);
+                }
+            }
+            dirty = true;
+            false
+        });
+        dirty
+    }
+}
+pub fn key(file: &File) -> String {
+    match file {
+        File::Remote(att) => format!("remote-{}", att.id),
+        File::Voice(id) => id.to_string(),
+        File::Local(path) => path.to_string_lossy().to_string(),
+        File::Pasted(id, _) => id.to_string(),
+    }
+}
+#[cfg(feature = "livekit-rtc")]
+async fn read_clip(
+    file: File,
+    path: Option<PathBuf>,
+    client: SeikaClient,
+) -> std::io::Result<Clip> {
+    let temp;
+    let path = if let File::Remote(att) = file {
+        if !(1..=32 * 1024 * 1024).contains(&att.size_bytes) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        temp = tempfile::tempdir()?;
+        let target = temp.path().join("message.ogg");
+        client
+            .download_file(att.id, att.size_bytes, &target)
+            .await
+            .map_err(|_| std::io::ErrorKind::InvalidData)?;
+        target
+    } else {
+        path.ok_or(std::io::ErrorKind::NotFound)?
+    };
+    if tokio::fs::metadata(&path).await?.len() > 32 * 1024 * 1024 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(tokio::fs::read(path).await?.into())
+}
 
 pub fn is_voice(name: &str) -> bool {
     name.starts_with("voice-") && name.ends_with(".ogg")
@@ -13,6 +84,7 @@ pub(crate) struct State {
     started: Option<Instant>,
     stop: Arc<AtomicBool>,
     held: bool,
+    pub control: Arc<Mutex<VoicePosition>>,
 }
 impl Drop for State {
     fn drop(&mut self) {
@@ -48,56 +120,94 @@ impl SeikaApp {
             self.chat.voice.stop.store(true, Ordering::Relaxed);
         }
     }
+
+    pub(crate) fn shape(&self, file: &File) -> Option<VoiceShape> {
+        let id = key(file);
+        if let Some(shape) = self.chat.waves.shapes.get(&id) {
+            return *shape;
+        }
+        #[cfg(feature = "livekit-rtc")]
+        {
+            let mut queue = self.chat.waves.pending.borrow_mut();
+            if queue.len() >= 2 || queue.contains_key(&id) {
+                return None;
+            }
+            let client = self.client.clone()?;
+            let file = file.clone();
+            let path = file.path(&self.chat.dir);
+            let (tx, rx) = oneshot::channel();
+            queue.insert(id, rx);
+            self.rt.spawn(async move {
+                let result = async {
+                    let bytes = read_clip(file, path, client).await?;
+                    if tx.is_closed() {
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        seika_media::rtc::voice::waveform(bytes.clone()).map(|shape| (shape, bytes))
+                    })
+                    .await
+                    .map_err(std::io::Error::other)?
+                }
+                .await;
+                let _ = tx.send(result);
+            });
+        }
+        None
+    }
     #[cfg(feature = "livekit-rtc")]
     pub(crate) fn play_voice(&mut self, file: File) {
-        let key = file.details(&self.chat.dir).0;
-        let active = self.chat.voice.playing(&key);
-        self.chat.voice = State::default();
-        if active {
+        let key = key(&file);
+        if self.chat.voice.playing(&key) {
+            let mut c = self.chat.voice.control.lock().unwrap();
+            c.paused = !c.paused;
             return;
         }
         let Some(client) = self.client.clone() else {
             return;
         };
         let path = file.path(&self.chat.dir);
+        let clip = self.chat.waves.clips.get(&key).cloned();
+        let speed = self.chat.voice.control.lock().unwrap().speed;
+        self.chat.voice = State::default();
         let (tx, rx) = oneshot::channel();
         let state = &mut self.chat.voice;
         state.playback = Some((key, rx));
-        state.started = Some(Instant::now());
         let stop = state.stop.clone();
+        let control = state.control.clone();
+        control.lock().unwrap().speed = speed;
         self.rt.spawn(async move {
             let result = async {
-                let temp;
-                let path = if let File::Remote(att) = file {
-                    if !(1..=32 * 1024 * 1024).contains(&att.size_bytes) {
-                        return Err(std::io::ErrorKind::InvalidData.into());
-                    }
-                    temp = tempfile::tempdir()?;
-                    let target = temp.path().join("message.ogg");
-                    client
-                        .download_file(att.id, att.size_bytes, &target)
-                        .await
-                        .map_err(|_| std::io::ErrorKind::InvalidData)?;
-                    target
-                } else {
-                    path.ok_or(std::io::ErrorKind::NotFound)?
+                let data = match clip {
+                    Some(bytes) => bytes,
+                    None => read_clip(file, path, client).await?,
                 };
-                if tokio::fs::metadata(&path).await?.len() > 32 * 1024 * 1024 {
-                    return Err(std::io::ErrorKind::InvalidData.into());
-                }
-                let bytes = tokio::fs::read(path).await?;
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                seika_media::rtc::voice::play(bytes, stop).await
+                seika_media::rtc::voice::play(data, stop, control).await
             }
             .await;
             let _ = tx.send(result);
         });
     }
+    pub(crate) fn seek_voice(&mut self, x: Pixels) {
+        if let Some((left, width, duration)) = self.chat.waves.dragging {
+            let ms =
+                (((f32::from(x) - left) / width.max(1.)).clamp(0., 1.) * duration as f32) as u32;
+            let mut control = self.chat.voice.control.lock().unwrap();
+            control.elapsed_ms = ms;
+            control.seek = Some(ms);
+        }
+    }
     #[cfg(not(feature = "livekit-rtc"))]
     pub(crate) fn play_voice(&mut self, _: File) {}
     pub(super) fn tick_voice(&mut self) -> bool {
+        let updated = self.chat.waves.poll();
+        let visible = std::mem::take(&mut *self.chat.waves.visible.borrow_mut());
+        for file in visible.values() {
+            self.shape(file);
+        }
         #[cfg(feature = "livekit-rtc")]
         if self
             .chat
@@ -120,7 +230,9 @@ impl SeikaApp {
         let state = &mut self.chat.voice;
         if let Some((_, rx)) = &mut state.playback {
             match rx.try_recv() {
-                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Empty) => {
+                    return updated || !state.control.lock().unwrap().paused;
+                }
                 Ok(Ok(())) => {}
                 _ => self.error_banner = Some(format!("[SEIKA-DESK-5011] {}", self.i18n.t(317))),
             }
@@ -128,7 +240,7 @@ impl SeikaApp {
             return true;
         }
         let Some(rx) = &mut state.capture else {
-            return false;
+            return updated;
         };
         let bytes = match rx.try_recv() {
             Err(TryRecvError::Empty) => return true,
