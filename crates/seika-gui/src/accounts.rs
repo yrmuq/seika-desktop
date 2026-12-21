@@ -94,7 +94,7 @@ impl SeikaApp {
                             .await
                             .unwrap_or_default()
                             .iter()
-                            .map(|c| c.unread_count.max(0) as u64)
+                            .map(|c| c.unread_total() as u64)
                             .sum();
                         Some((session, unread))
                     }
@@ -136,6 +136,19 @@ impl SeikaApp {
                         }
                         "chat.read" if ev.payload["user_id"] == a.user.to_string() => {
                             state.unread = 0
+                        }
+                        "chat.preferences" => {
+                            if (ev.payload["action"] == "delete"
+                                || (ev.payload["action"] == "mute" && ev.payload["seconds"] != 0))
+                                && state.ring.as_ref().is_some_and(|(_, r, _)| {
+                                    ev.payload["chat_ids"]
+                                        .as_array()
+                                        .is_some_and(|ids| ids.contains(&r.payload["chat_id"]))
+                                })
+                            {
+                                state.ring = None;
+                            }
+                            state.retry = Some(Instant::now());
                         }
                         "call.ringing" => {
                             state.ring = Some((Instant::now(), ev, RingtoneHandle::start()))

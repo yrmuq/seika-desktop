@@ -426,46 +426,42 @@ impl SeikaApp {
         let mut unread_groups: Vec<&ChatSummary> = self
             .chats
             .iter()
-            .filter(|c| c.kind == "group" && c.unread_count > 0 && matches_query(c))
+            .filter(|c| c.kind == "group" && c.has_unread() && matches_query(c))
             .collect();
         unread_groups.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
 
         let mut unread_people: Vec<&ChatSummary> = self
             .chats
             .iter()
-            .filter(|c| {
-                c.kind == "direct" && !c.is_bot_dm && c.unread_count > 0 && matches_query(c)
-            })
+            .filter(|c| c.kind == "direct" && !c.is_bot_dm && c.has_unread() && matches_query(c))
             .collect();
         unread_people.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
 
         let mut unread_bots: Vec<&ChatSummary> = self
             .chats
             .iter()
-            .filter(|c| c.is_bot_dm && c.unread_count > 0 && matches_query(c))
+            .filter(|c| c.is_bot_dm && c.has_unread() && matches_query(c))
             .collect();
         unread_bots.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
 
         let mut read_groups: Vec<&ChatSummary> = self
             .chats
             .iter()
-            .filter(|c| c.kind == "group" && c.unread_count == 0 && matches_query(c))
+            .filter(|c| c.kind == "group" && !c.has_unread() && matches_query(c))
             .collect();
         read_groups.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
 
         let mut read_people: Vec<&ChatSummary> = self
             .chats
             .iter()
-            .filter(|c| {
-                c.kind == "direct" && !c.is_bot_dm && c.unread_count == 0 && matches_query(c)
-            })
+            .filter(|c| c.kind == "direct" && !c.is_bot_dm && !c.has_unread() && matches_query(c))
             .collect();
         read_people.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
 
         let mut read_bots: Vec<&ChatSummary> = self
             .chats
             .iter()
-            .filter(|c| c.is_bot_dm && c.unread_count == 0 && matches_query(c))
+            .filter(|c| c.is_bot_dm && !c.has_unread() && matches_query(c))
             .collect();
         read_bots.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
 
@@ -481,7 +477,7 @@ impl SeikaApp {
 
         // 1. Collapsible Unread Groups block at the very top
         if !unread_groups.is_empty() {
-            let total_group_unread: i64 = unread_groups.iter().map(|c| c.unread_count).sum();
+            let total_group_unread: i64 = unread_groups.iter().map(|c| c.unread_total()).sum();
             let collapsed = self.collapse_unread_groups;
             list = list.child(render_section_header(
                 "sec-unread-groups",
@@ -697,7 +693,10 @@ impl SeikaApp {
                             .text_color(title_color)
                             .truncate()
                             .child(title.clone()),
-                    ),
+                    )
+                    .when(chat.muted(), |el| {
+                        el.child(render_speaker_icon(true, sub_color))
+                    }),
             );
 
         if has_missed_call {
@@ -762,6 +761,14 @@ impl SeikaApp {
                     .justify_center()
                     .child(format!("{unread}")),
             );
+        } else if chat.manual_unread {
+            bottom_row = bottom_row.child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(
+                if selected {
+                    pal.accent_text
+                } else {
+                    pal.accent
+                },
+            ));
         }
 
         div()

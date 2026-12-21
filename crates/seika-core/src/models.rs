@@ -84,6 +84,12 @@ pub struct ChatSummary {
     #[serde(default)]
     pub unread_count: i64,
     #[serde(default)]
+    pub manual_unread: bool,
+    #[serde(default)]
+    pub muted_until: i64,
+    #[serde(default)]
+    pub cleared_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub last_message_preview: Option<String>,
     pub last_call_history: Option<CallHistory>,
     #[serde(default)]
@@ -94,6 +100,18 @@ pub struct ChatSummary {
     pub members: Vec<ChatMember>,
     #[serde(default)]
     pub bots: Vec<ChatBot>,
+}
+
+impl ChatSummary {
+    pub fn muted(&self) -> bool {
+        self.muted_until == -1 || self.muted_until > Utc::now().timestamp()
+    }
+    pub fn unread_total(&self) -> i64 {
+        self.unread_count.max(i64::from(self.manual_unread))
+    }
+    pub fn has_unread(&self) -> bool {
+        self.unread_total() > 0
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

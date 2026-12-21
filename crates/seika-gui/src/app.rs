@@ -360,6 +360,7 @@ pub struct SeikaApp {
     pub(crate) new_group_name: String,
     pub(crate) new_group_mode: String,
     pub(crate) vote_name_draft: String,
+    bot_pulse: Option<Instant>,
     pub(crate) new_bot_username: String,
     pub(crate) new_bot_name: String,
     pub(crate) new_bot_webhook: String,
@@ -471,6 +472,7 @@ impl SeikaApp {
                         (
                             app.live_session.is_some()
                                 || app.chat.animating
+                                || app.bot_pulse.is_some()
                                 || app.prefs.repeat.is_some()
                                 || app.hardware.testing
                                 || app.hardware.editing,
@@ -616,6 +618,7 @@ impl SeikaApp {
             new_group_name: String::new(),
             new_group_mode: "owner".to_string(),
             vote_name_draft: String::new(),
+            bot_pulse: None,
             new_bot_username: String::new(),
             new_bot_name: String::new(),
             new_bot_webhook: String::new(),
@@ -730,6 +733,19 @@ impl SeikaApp {
 
     fn poll_live_state(&mut self) -> bool {
         let mut changed = self.previews.poll() | self.rich.poll();
+        if let Some(start) = self.bot_pulse {
+            changed = true;
+            if start.elapsed().as_millis() >= 750 {
+                self.bot_pulse = None;
+            }
+        }
+        let now = chrono::Utc::now().timestamp();
+        for chat in &mut self.chats {
+            if chat.muted_until > 0 && chat.muted_until <= now {
+                chat.muted_until = 0;
+                changed = true;
+            }
+        }
 
         if self.mic_test.is_some() && (self.settings_tab != SettingsTab::Sound || !self.prefs.open)
         {
@@ -1096,6 +1112,31 @@ impl SeikaApp {
 
     fn apply_ws_event(&mut self, ev: WsEvent) {
         match ev.event_type.as_str() {
+            "chat.preferences" => {
+                let ids: Vec<Uuid> =
+                    serde_json::from_value(ev.payload["chat_ids"].clone()).unwrap_or_default();
+                if ev.payload["action"] == "delete" {
+                    for id in &ids {
+                        self.forget_chat(*id);
+                    }
+                    self.chats.retain(|c| !ids.contains(&c.id));
+                }
+                if ev.payload["action"] == "mute"
+                    && ev.payload["seconds"] != 0
+                    && self
+                        .incoming_call
+                        .as_ref()
+                        .is_some_and(|c| ids.contains(&c.chat_id))
+                {
+                    self.dismiss_incoming_call();
+                }
+                if let Some(client) = &self.client
+                    && let Ok(list) = self.rt.block_on(client.list_chats())
+                {
+                    self.replace_chats(list);
+                }
+                self.sync_taskbar_badge();
+            }
             "profile.updated" => {
                 if let (Some(session), Some(value)) =
                     (self.session.as_mut(), ev.payload["gender"].as_str())
@@ -1297,7 +1338,7 @@ impl SeikaApp {
     }
 
     pub(crate) fn sync_taskbar_badge(&self) {
-        let unread_msgs: i64 = self.chats.iter().map(|c| c.unread_count.max(0)).sum();
+        let unread_msgs: i64 = self.chats.iter().map(|c| c.unread_total()).sum();
         let total = unread_msgs + (self.missed_calls.len() as i64);
         let urgent = self.incoming_call.is_some();
         crate::kde_badge::update_taskbar_badge(total, urgent);
@@ -2781,7 +2822,7 @@ impl SeikaApp {
             self.users = users;
         }
         if let Ok(chats) = self.rt.block_on(client.list_chats()) {
-            self.chats = chats;
+            self.replace_chats(chats);
         }
         if let Ok(bots) = self.rt.block_on(client.list_bots()) {
             self.bots = bots;
@@ -2795,6 +2836,18 @@ impl SeikaApp {
     }
 
     pub(crate) fn select_chat(&mut self, chat_id: Uuid) {
+        if let Some(chat) = self
+            .chats
+            .iter_mut()
+            .find(|c| c.id == chat_id && c.manual_unread)
+            && let Some(client) = &self.client
+            && self
+                .rt
+                .block_on(client.clear_unread_marker(chat_id))
+                .is_ok()
+        {
+            chat.manual_unread = false;
+        }
         self.error_banner = None;
         if self.selected_chat_id != Some(chat_id) {
             self.open_chat_state(chat_id);
@@ -3366,6 +3419,7 @@ impl SeikaApp {
         self.last_created_bot_token = None;
         self.last_created_bot_webhook = None;
         self.new_bot_name.clear();
+        self.bot_pulse = None;
         self.new_bot_username.clear();
         self.new_bot_webhook.clear();
         self.new_bot_avatar_path = None;
@@ -3560,14 +3614,10 @@ impl SeikaApp {
         self.last_created_bot_webhook = None;
         let username = self.new_bot_username.trim().to_string();
         let name = self.new_bot_name.trim().to_string();
+        self.bot_pulse = None;
         if username.is_empty() || name.is_empty() {
-            self.error_banner = Some(self.i18n.t_fmt(
-                58,
-                &[
-                    ("code", "SEIKA-DESK-3001"),
-                    ("message", "Fill in both bot login and display name"),
-                ],
-            ));
+            self.error_banner = None;
+            self.bot_pulse = Some(Instant::now());
             return;
         }
         let webhook = self.new_bot_webhook.trim().to_string();
@@ -3600,6 +3650,7 @@ impl SeikaApp {
                 self.last_created_bot_token = bot.api_token.take();
                 self.last_created_bot_webhook =
                     Some(format!("{}{}", self.config.server_url, bot.webhook_path));
+                self.bot_pulse = None;
                 self.new_bot_username.clear();
                 self.new_bot_name.clear();
                 self.new_bot_webhook.clear();
@@ -4230,9 +4281,18 @@ impl SeikaApp {
             );
         }
         if !borderless {
-            box_el = box_el
-                .border_2()
-                .border_color(if active { pal.accent } else { pal.border });
+            let mut border = if active { pal.accent } else { pal.border };
+            if matches!(field, ActiveField::BotName | ActiveField::BotUsername)
+                && value.trim().is_empty()
+                && let Some(since) = self.bot_pulse
+            {
+                let t = (since.elapsed().as_secs_f32() / 0.75).min(1.0);
+                let amount = (t * std::f32::consts::TAU).sin().powi(2);
+                border.r += (pal.danger.r - border.r) * amount;
+                border.g += (pal.danger.g - border.g) * amount;
+                border.b += (pal.danger.b - border.b) * amount;
+            }
+            box_el = box_el.border_2().border_color(border);
         }
 
         box_el.child(

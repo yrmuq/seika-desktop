@@ -199,6 +199,58 @@ impl SeikaApp {
         self.chat.dirty = false;
     }
 
+    pub(super) fn replace_chats(&mut self, list: Vec<ChatSummary>) {
+        let obsolete: Vec<_> = self
+            .chats
+            .iter()
+            .filter(|old| {
+                !list
+                    .iter()
+                    .any(|c| c.id == old.id && c.cleared_at == old.cleared_at)
+            })
+            .map(|c| c.id)
+            .collect();
+        for id in obsolete {
+            self.forget_chat(id);
+        }
+        if self
+            .incoming_call
+            .as_ref()
+            .is_some_and(|r| list.iter().any(|c| c.id == r.chat_id && c.muted()))
+        {
+            self.dismiss_incoming_call();
+        }
+        self.chats = list;
+    }
+
+    pub(super) fn forget_chat(&mut self, id: Uuid) {
+        self.missed_calls.remove(&id);
+        if self.incoming_call.as_ref().is_some_and(|r| r.chat_id == id) {
+            self.dismiss_incoming_call();
+        }
+        if self.selected_chat_id == Some(id) {
+            self.close_photo();
+            self.selected_chat_id = None;
+            self.messages.clear();
+            self.message_draft.clear();
+            self.chat = ChatUi {
+                pending: std::mem::take(&mut self.chat.pending),
+                ..Default::default()
+            };
+            self.previews.clear(&mut self.retired_images);
+            self.rich = Default::default();
+            self.active_modal = None;
+        }
+        if let Some(session) = &self.session {
+            let path = AppConfig::config_path()
+                .with_file_name("chats")
+                .join(session.user.id.to_string())
+                .join(id.to_string())
+                .join("draft.json");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
     pub(super) fn open_chat_state(&mut self, id: Uuid) {
         self.save_chat();
         self.close_photo();
@@ -554,7 +606,7 @@ impl SeikaApp {
         if let Some(client) = &self.client
             && let Ok(list) = self.rt.block_on(client.list_chats())
         {
-            self.chats = list;
+            self.replace_chats(list);
             self.sync_taskbar_badge();
         }
     }

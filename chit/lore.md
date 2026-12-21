@@ -31,6 +31,8 @@
 - Decode waveform peaks only for visible voice notes and cap the compressed audio cache to avoid fetching an entire conversation.
 
 - Keep file names intact for downloads and accessibility. Only the displayed prefix may be truncated. Use local calendar days when showing relative dates.
+- Count manual unread chats alongside unread messages in badges and sections, render a dot when `unread_count` is zero, and clear the manual marker on opening the chat.
+- Pulse empty required bot creation fields in red instead of showing an error banner.
 
 ## Compatibility Workarounds
 
