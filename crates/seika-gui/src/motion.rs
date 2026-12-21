@@ -288,8 +288,10 @@ mod tests {
 
     #[test]
     fn spring_converges_to_target() {
-        let mut s = Spring::default();
-        s.target = 2.0;
+        let mut s = Spring {
+            target: 2.0,
+            ..Default::default()
+        };
         for _ in 0..120 {
             s.step(0.016, 360.0, 30.0);
         }
