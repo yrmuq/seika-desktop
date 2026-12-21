@@ -477,9 +477,6 @@ impl SeikaApp {
                     .read_with(cx, |app, _| {
                         (
                             app.live_session.is_some()
-                                || app.chat.animating
-                                || app.fold.animating()
-                                || app.bot_pulse.is_some()
                                 || app.prefs.repeat.is_some()
                                 || app.hardware.testing
                                 || app.hardware.editing,
@@ -501,7 +498,6 @@ impl SeikaApp {
                     if app.poll_live_state()
                         | app.poll_screens(cx)
                         | app.tick_chat()
-                        | app.fold.tick()
                         | app.tick_accounts()
                         | app.tick_voice()
                         | app.tick_activity()
@@ -2151,6 +2147,7 @@ impl SeikaApp {
                 } else if self.fold.message_search_open {
                     self.close_message_search();
                 } else if self.search_open {
+                    self.fold.search_pull.reset();
                     self.close_chat_search();
                 } else if self.fold.right_create.is_some() {
                     self.fold.right_create = None;
@@ -2881,7 +2878,7 @@ impl SeikaApp {
         self.fold.chat_context_menu = None;
         self.close_message_search();
         self.fold.msg_search_h.snap(0.0);
-        self.fold.messages_bounce = Default::default();
+        self.fold.messages_bounce.reset();
         if let Some(chat) = self
             .chats
             .iter_mut()
@@ -4983,6 +4980,23 @@ impl EntityInputHandler for SeikaApp {
 
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fold.tick_frame();
+        if self.prefs.open && self.prefs.embedded {
+            self.fold.tick_settings_frame();
+        }
+        if self.chat.animating {
+            self.tick_chat();
+        }
+        if self.bot_pulse.is_some_and(|start| start.elapsed().as_millis() >= 750) {
+            self.bot_pulse = None;
+        }
+        if self.fold.animating()
+            || (self.prefs.open && self.prefs.embedded && self.fold.settings_animating())
+            || self.chat.animating
+            || self.bot_pulse.is_some()
+        {
+            window.request_animation_frame();
+        }
         if window.is_window_active()
             && !self.prefs.dim
             && self.active_modal.is_none()

@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::chat::DraftShare;
-use crate::app::motion::CreatePane;
-use gpui::{Div, ScrollEvent, rgba};
+use crate::app::motion::{CreatePane, SearchAction};
+use gpui::{Div, ScrollDelta, ScrollEvent, rgba};
 use seika_core::models::ShareCard;
 use uuid::Uuid;
 
@@ -46,8 +46,10 @@ impl SeikaApp {
         self.fold.chat_context_menu = None;
         self.fold.directory_open = true;
         self.fold.directory_search.clear();
+        self.fold.search_pull.reset();
         self.fold.dir_pill.snap(self.fold.directory_tab as f32);
         self.fold.dir_x.snap(0.0);
+        self.fold.directory_bounce.reset();
         self.refresh_directory();
     }
 
@@ -305,6 +307,7 @@ impl SeikaApp {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        let is_lines = matches!(ev.delta, ScrollDelta::Lines(_));
         let delta = ev.delta.pixel_delta(px(28.));
         let dx: f32 = delta.x.into();
         let dy: f32 = delta.y.into();
@@ -312,18 +315,17 @@ impl SeikaApp {
         if horiz.abs() > 1.0 && (ev.modifiers.shift || dx.abs() > dy.abs() * 1.2) {
             let categories = crate::app::motion::chat_categories(&self.chats);
             if categories.len() > 1 {
-                self.fold.horiz_accum += horiz;
-                if self.fold.horiz_accum.abs() >= 48.0 {
+                let step = self.fold.cat_swipe.on_scroll(horiz);
+                if step != 0 {
                     let cur = categories
                         .iter()
                         .position(|&c| c == self.fold.category)
                         .unwrap_or(0);
-                    let next = if self.fold.horiz_accum < 0.0 {
+                    let next = if step > 0 {
                         (cur + 1).min(categories.len() - 1)
                     } else {
                         cur.saturating_sub(1)
                     };
-                    self.fold.horiz_accum = 0.0;
                     if next != cur {
                         self.fold.select_category(&categories, next);
                         cx.notify();
@@ -336,20 +338,57 @@ impl SeikaApp {
         let max = self.fold.sidebar_scroll.max_offset().y;
         let at_top = y >= px(-1.5);
         let at_bottom = max + y <= px(1.5);
-        if self
-            .fold
-            .sidebar_bounce
-            .kick(dy, at_top, at_bottom, self.search_open)
-            && self.fold.selected_chats.is_empty()
-        {
-            if self.search_open {
-                self.close_chat_search();
-            } else {
+        match self.fold.search_pull.on_scroll(dy, at_top, self.search_open) {
+            SearchAction::Open if self.fold.selected_chats.is_empty() => {
+                self.fold.sidebar_bounce.clear_pending_smooth();
                 self.open_chat_search();
                 window.focus(&self.focus_handle, cx);
+                cx.notify();
+                return;
             }
+            SearchAction::Close => {
+                self.fold.sidebar_bounce.clear_pending_smooth();
+                self.close_chat_search();
+                cx.notify();
+                return;
+            }
+            _ => {}
         }
+        self.fold.sidebar_bounce.on_wheel(dy, is_lines, at_top, at_bottom);
         if self.fold.sidebar_bounce.active() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_directory_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let is_lines = matches!(ev.delta, ScrollDelta::Lines(_));
+        let delta = ev.delta.pixel_delta(px(28.));
+        let dx: f32 = delta.x.into();
+        let dy: f32 = delta.y.into();
+        let horiz = if ev.modifiers.shift { dy } else { dx };
+        if horiz.abs() > 1.0 && (ev.modifiers.shift || dx.abs() > dy.abs() * 1.2) {
+            let step = self.fold.dir_swipe.on_scroll(horiz);
+            if step != 0 {
+                let cur = self.fold.directory_tab;
+                let next = if step > 0 {
+                    (cur + 1).min(2)
+                } else {
+                    cur.saturating_sub(1)
+                };
+                if next != cur {
+                    self.fold.select_directory_tab(next);
+                    self.fold.directory_search.clear();
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        let y = self.fold.directory_scroll.offset().y;
+        let max = self.fold.directory_scroll.max_offset().y;
+        let at_top = y >= px(-1.5);
+        let at_bottom = max + y <= px(1.5);
+        self.fold.directory_bounce.on_wheel(dy, is_lines, at_top, at_bottom);
+        if self.fold.directory_bounce.active() {
             cx.notify();
         }
     }
@@ -626,7 +665,7 @@ impl SeikaApp {
             .flex_col()
             .gap(px(4.0))
             .relative()
-            .top(px(self.fold.directory_bounce.spring.value))
+            .top(px(self.fold.directory_bounce.visual_offset()))
             .left(px(self.fold.dir_x.value));
 
         if tab == 1 {
@@ -940,21 +979,11 @@ impl SeikaApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .overflow_x_hidden()
                     .px(px(10.0))
                     .pb(px(10.0))
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
-                        let y = this.fold.directory_scroll.offset().y;
-                        let max = this.fold.directory_scroll.max_offset().y;
-                        this.fold.directory_bounce.kick(
-                            dy,
-                            y >= px(-1.5),
-                            max + y <= px(1.5),
-                            false,
-                        );
-                        if this.fold.directory_bounce.active() {
-                            cx.notify();
-                        }
+                        this.handle_directory_wheel(ev, cx);
                     }))
                     .child(list),
             )

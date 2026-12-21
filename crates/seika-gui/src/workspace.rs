@@ -362,15 +362,20 @@ impl SeikaApp {
         };
 
         let search_open_amt = self.fold.search_h.value.clamp(0.0, 1.0);
-        let search_bar = if search_open_amt > 0.01 {
+        let search_bar = if search_open_amt > 0.005 {
             let full_h = pal.metrics.get(Metric::TabsHeight) + 12.0;
             Some(
                 div()
+                    .id("sidebar-search-bar")
                     .h(px(full_h * search_open_amt))
                     .overflow_hidden()
                     .flex_shrink_0()
                     .px(px(10.0))
                     .py(px(6.0 * search_open_amt))
+                    .opacity(search_open_amt)
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                        this.handle_sidebar_wheel(ev, window, cx);
+                    }))
                     .child(self.render_pill_search(
                         "input-chat-search",
                         self.i18n.t(61),
@@ -433,7 +438,7 @@ impl SeikaApp {
 
         let mut list_inner = div()
             .relative()
-            .top(px(self.fold.sidebar_bounce.spring.value))
+            .top(px(self.fold.sidebar_bounce.visual_offset()))
             .left(px(self.fold.page_x.value))
             .flex()
             .flex_col()
@@ -1153,7 +1158,7 @@ impl SeikaApp {
             }
             container = container.child(self.render_chat_header(chat, pal, cx));
             let msg_search_amt = self.fold.msg_search_h.value.clamp(0.0, 1.0);
-            if msg_search_amt > 0.01 {
+            if msg_search_amt > 0.005 {
                 let full_h = pal.metrics.get(Metric::TabsHeight) + 12.0;
                 container = container.child(
                     div()
@@ -1165,6 +1170,7 @@ impl SeikaApp {
                         .border_color(pal.border)
                         .px(px(16.0))
                         .py(px(6.0 * msg_search_amt))
+                        .opacity(msg_search_amt)
                         .child(self.render_pill_search(
                             "input-msg-search",
                             self.i18n.t(364),
@@ -2577,6 +2583,7 @@ impl SeikaApp {
         let mut feed = div()
             .id("messages-scroll-feed")
             .track_scroll(&self.messages_scroll_handle)
+            .relative()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -2586,12 +2593,15 @@ impl SeikaApp {
             .flex_col()
             .gap(px(8.0))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let is_lines = matches!(ev.delta, gpui::ScrollDelta::Lines(_));
                 let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
                 let y = this.messages_scroll_handle.offset().y;
                 let max = this.messages_scroll_handle.max_offset().y;
-                this.fold
-                    .messages_bounce
-                    .kick(dy, y >= px(-1.5), max + y <= px(1.5), false);
+                let at_top = y >= px(-1.5);
+                let at_bottom = max + y <= px(1.5);
+                this.fold.messages_bounce.on_wheel(dy, is_lines, at_top, at_bottom);
+                // Keep direct message rows unshifted so ScrollHandle item bounds stay exact.
+                this.fold.messages_bounce.clear_pending_smooth();
                 if this.fold.messages_bounce.active() {
                     cx.notify();
                 }
@@ -2610,12 +2620,18 @@ impl SeikaApp {
                         .child(self.i18n.t(68).to_string()),
                 ),
             );
-            return feed;
+            return div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(feed);
         }
 
         let msg_query = self.fold.message_search.trim().to_ascii_lowercase();
-        let bounce_y = self.fold.messages_bounce.spring.value;
-        if bounce_y.abs() > 0.2 {
+        let bounce_y = self.fold.messages_bounce.bounce.value;
+        if bounce_y.abs() > 0.1 {
             feed = feed.top(px(bounce_y));
         }
 
@@ -3020,7 +3036,13 @@ impl SeikaApp {
             feed = feed.child(row.flex_shrink_0());
         }
 
-        feed
+        div()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(feed)
     }
 
     pub(super) fn voice_player(
@@ -3392,7 +3414,7 @@ impl SeikaApp {
                             this.hardware.testing = false;
                             this.settings_tab = tab;
                             this.open_settings_dropdown = None;
-                            this.fold.settings_bounce = Default::default();
+                            this.fold.settings_bounce.reset();
                             cx.notify();
                         }))
                         .child(label.to_string()),
@@ -3413,15 +3435,13 @@ impl SeikaApp {
                         .overflow_y_scroll()
                         .p(px(20.0))
                         .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            let is_lines = matches!(ev.delta, gpui::ScrollDelta::Lines(_));
                             let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
                             let y = this.fold.settings_scroll.offset().y;
                             let max = this.fold.settings_scroll.max_offset().y;
-                            this.fold.settings_bounce.kick(
-                                dy,
-                                y >= px(-1.5),
-                                max + y <= px(1.5),
-                                false,
-                            );
+                            let at_top = y >= px(-1.5);
+                            let at_bottom = max + y <= px(1.5);
+                            this.fold.settings_bounce.on_wheel(dy, is_lines, at_top, at_bottom);
                             if this.fold.settings_bounce.active() {
                                 cx.notify();
                             }
@@ -3429,7 +3449,7 @@ impl SeikaApp {
                         .child(
                             div()
                                 .relative()
-                                .top(px(self.fold.settings_bounce.spring.value))
+                                .top(px(self.fold.settings_bounce.visual_offset()))
                                 .child(body),
                         ),
                 )
