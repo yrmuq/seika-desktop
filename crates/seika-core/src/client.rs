@@ -115,6 +115,7 @@ impl SeikaClient {
         display_name: Option<&str>,
         password: &str,
         invite_code: Option<&str>,
+        gender: &str,
     ) -> ClientResult<AuthChallenge> {
         let resp = self
             .http
@@ -124,6 +125,7 @@ impl SeikaClient {
                 "display_name": display_name,
                 "password": password,
                 "invite_code": invite_code,
+                "gender":gender,
             }))
             .send()
             .await
@@ -197,12 +199,14 @@ impl SeikaClient {
         &self,
         display_name: Option<&str>,
         username: Option<&str>,
+        gender: Option<&str>,
     ) -> ClientResult<UserInfo> {
         let resp = self
             .auth_header(self.http.patch(self.url("/api/v1/users/me")))
             .json(&serde_json::json!({
                 "display_name": display_name,
                 "username": username,
+                "gender": gender,
             }))
             .send()
             .await

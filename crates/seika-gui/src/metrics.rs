@@ -17,6 +17,7 @@ metrics! {
 SettingsWidth => ("settings_width",620,540,1800,160),
 SettingsHeight => ("settings_height",640,300,1400,161),
 SelfAvatar => ("self_avatar",32,20,48,162),
+ChatRowHeight => ("chat_row_height",58,46,180,329),
 ChatAvatar => ("chat_avatar",42,20,64,163),
 HeaderAvatar => ("header_avatar",38,20,52,164),
 MessageAvatar => ("message_avatar",30,16,60,165),

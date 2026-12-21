@@ -6,6 +6,7 @@
 | `SEIKA-DESK-1002` | Authentication failed or rejected by the server (credentials or invite code). |
 | `SEIKA-DESK-1003` | TOTP verification failed or challenge expired. |
 | `SEIKA-DESK-1004` | WebSocket real-time connection failed or disconnected unexpectedly. |
+| `SEIKA-DESK-1005` | Registration attempted before choosing a gender. |
 | `SEIKA-DESK-2001` | Failed to load or send chat messages, attachments, or group updates. |
 | `SEIKA-DESK-2002` | Communist group vote action rejected by server (cooldown, closed vote, or invalid option). |
 | `SEIKA-DESK-2003` | Owner-mode group leave requires selecting an active successor or converting to communist mode. |

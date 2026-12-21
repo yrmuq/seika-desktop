@@ -26,6 +26,7 @@ pub struct AuthChallenge {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UserInfo {
+    pub gender: Option<String>,
     pub id: Uuid,
     pub username: String,
     pub display_name: String,
@@ -46,6 +47,8 @@ pub struct AuthSession {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMember {
+    pub last_seen_at: Option<DateTime<Utc>>,
+    pub last_seen_form: Option<String>,
     pub joined_at: Option<DateTime<Utc>>,
     pub last_read_at: Option<DateTime<Utc>>,
     pub user_id: Uuid,

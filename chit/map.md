@@ -8,3 +8,4 @@
 - `crates/seika-gui/src/accounts.rs` — Account switching, inactive sessions, unread notices and incoming calls.
 - `crates/seika-gui/src/voice.rs` and `crates/seika-media/src/voice.rs` — Hold-to-record input, local draft staging, Ogg Opus, 40-bin peak envelopes, seekable playback via the call audio devices and WSOLA speed control.
 - `crates/seika-gui/src/metrics.rs` — Portable JSON import and export shared with the Android client.
+- `crates/seika-gui/src/workspace.rs` renders last-seen and call dates in local time and splits attachment labels at grapheme boundaries. `app.rs` handles registration, own profile gender and direct presence events.

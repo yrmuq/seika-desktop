@@ -766,10 +766,13 @@ impl SeikaApp {
 
         div()
             .id(SharedString::from(format!("chat-row-{chat_id}")))
+            .min_h(px(pal.metrics.get(Metric::ChatRowHeight)))
             .flex_shrink_0()
             .mx(px(6.0))
             .px(px(10.0))
-            .py(px(8.0))
+            .py(px(
+                ((pal.metrics.get(Metric::ChatRowHeight) - 42.) * 0.5).clamp(2., 8.)
+            ))
             .rounded(px(10.0))
             .bg(if selected {
                 pal.item_active
@@ -1114,9 +1117,23 @@ impl SeikaApp {
         } else if chat.is_bot_dm {
             "BOT".to_string()
         } else if online {
-            "online".to_string()
+            self.i18n.t(336).to_owned()
         } else {
-            "offline".to_string()
+            let mine = self.session.as_ref().map(|s| s.user.id);
+            chat.members
+                .iter()
+                .find(|m| Some(m.user_id) != mine)
+                .and_then(|peer| {
+                    let stamp =
+                        relative_stamp(&self.i18n, peer.last_seen_at?, Local::now().date_naive());
+                    let label = match peer.last_seen_form.as_deref() {
+                        Some("feminine") => 334,
+                        Some("plural") => 335,
+                        _ => 333,
+                    };
+                    Some(self.i18n.t_fmt(label, &[("when", &stamp)]))
+                })
+                .unwrap_or_else(|| self.i18n.t(337).to_owned())
         };
 
         let mut header_actions = div().flex().items_center().gap(px(8.0));
@@ -2436,10 +2453,8 @@ impl SeikaApp {
         self.chat.rows.borrow_mut().clear();
         for msg in &self.messages {
             if let Some(history) = &msg.call_history {
-                let stamp = history
-                    .started_at
-                    .with_timezone(&Local)
-                    .format("%d.%m.%Y %H:%M");
+                let stamp =
+                    relative_stamp(&self.i18n, history.started_at, Local::now().date_naive());
                 let duration = |t: i64| format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60);
                 let outgoing = history.initiator == my_id;
                 let (wait, talk, total) = history.durations(Utc::now());
@@ -2688,11 +2703,9 @@ impl SeikaApp {
                                 .gap(px(5.0))
                                 .child(render_file_icon(false, pal.text))
                                 .child(
-                                    div()
+                                    filename_label(&att.filename)
                                         .max_w(px(220.0))
-                                        .text_size(px(pal.metrics.get(Metric::Filename)))
-                                        .truncate()
-                                        .child(att.filename.clone()),
+                                        .text_size(px(pal.metrics.get(Metric::Filename))),
                                 ),
                         )
                         .child(
@@ -4388,6 +4401,7 @@ impl SeikaApp {
                     ),
             )
             .child(div().h(px(1.0)).bg(pal.divider))
+            .child(self.gender_picker(false, pal, cx))
             .child(self.account_list(pal, cx, true))
             .child(
                 div()
@@ -5621,6 +5635,15 @@ impl SeikaApp {
             }
             body = body.child(
                 div()
+                    .rounded(px(8.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .when(self.metrics.get(key) as u16 != key.spec().1, |row| {
+                        row.bg(gpui::Rgba {
+                            a: 0.22,
+                            ..pal.accent
+                        })
+                    })
                     .flex()
                     .items_center()
                     .flex_shrink_0()
@@ -7288,6 +7311,60 @@ fn render_avatar_circle(
     avatar
 }
 
+fn relative_stamp(
+    i18n: &seika_core::i18n::Localizer,
+    dt: DateTime<Utc>,
+    today: chrono::NaiveDate,
+) -> String {
+    let local = dt.with_timezone(&Local);
+    let date = local.date_naive();
+    let time = local.format("%H:%M").to_string();
+    let label = if date == today {
+        330
+    } else if Some(date) == today.pred_opt() {
+        331
+    } else {
+        332
+    };
+    i18n.t_fmt(
+        label,
+        &[
+            ("time", &time),
+            ("date", &date.format("%d.%m.%Y").to_string()),
+        ],
+    )
+}
+
+// Let GPUI fit the leading text in the actual font and reserve the suffix separately.
+fn filename_parts(name: &str) -> (&str, &str) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let keep = name
+        .rsplit_once('.')
+        .filter(|(base, ext)| !base.is_empty() && !ext.is_empty())
+        .map_or(5, |(_, ext)| (ext.graphemes(true).count() + 5).min(12));
+    let split = name
+        .grapheme_indices(true)
+        .rev()
+        .nth(keep - 1)
+        .map_or(0, |(index, _)| index);
+    name.split_at(split)
+}
+fn filename_label(name: &str) -> gpui::Div {
+    let (front, end) = filename_parts(name);
+    div()
+        .flex()
+        .min_w_0()
+        .items_center()
+        .justify_center()
+        .child(div().min_w_0().truncate().child(front.to_owned()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(end.to_owned()),
+        )
+}
+
 fn format_hhmm(dt: DateTime<Utc>) -> String {
     dt.with_timezone(&Local).format("%H:%M").to_string()
 }
@@ -7300,5 +7377,47 @@ fn format_bytes(bytes: i64) -> String {
         format!("{:.0} KB", b / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    #[test]
+    fn keeps_file_suffix_and_whole_graphemes() {
+        for name in [
+            "file",
+            "x.rs",
+            "отчёт за год 2026.xlsx",
+            "hello 👩‍💻 notes.pdf",
+            "archive.tar.gz",
+        ] {
+            let (start, end) = filename_parts(name);
+            assert_eq!(format!("{start}{end}"), name);
+            assert!(!end.starts_with('\u{200d}'));
+        }
+        assert_eq!(
+            filename_parts("Предварительный отчёт 2026.xlsx").1,
+            "2026.xlsx"
+        );
+    }
+    #[test]
+    fn calendar_days_use_local_dates() {
+        use chrono::TimeZone;
+        let dt = Local
+            .with_ymd_and_hms(2025, 12, 31, 23, 59, 0)
+            .unwrap()
+            .to_utc();
+        let today = dt.with_timezone(&Local).date_naive();
+        let en = seika_core::i18n::Localizer::load(LanguagePref::En);
+        assert_eq!(relative_stamp(&en, dt, today), "today at 23:59");
+        assert_eq!(
+            relative_stamp(&en, dt, today.succ_opt().unwrap()),
+            "yesterday at 23:59"
+        );
+        assert_eq!(
+            relative_stamp(&en, dt, today + chrono::Days::new(2)),
+            "31.12.2025 at 23:59"
+        );
     }
 }

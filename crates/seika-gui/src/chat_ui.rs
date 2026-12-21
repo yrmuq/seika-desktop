@@ -316,7 +316,7 @@ impl SeikaApp {
                         .gap(px(3.))
                         .text_size(px(pal.metrics.get(Metric::Filename)))
                         .child(render_file_icon(false, pal.text))
-                        .child(div().w_full().truncate().child(name.clone()))
+                        .child(filename_label(name).w_full())
                         .child(div().text_color(pal.muted).child(format_bytes(*bytes)));
                 }
                 tray = tray.child(

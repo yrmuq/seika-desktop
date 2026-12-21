@@ -29,6 +29,8 @@
 
 - Decode waveform peaks only for visible voice notes and cap the compressed audio cache to avoid fetching an entire conversation.
 
+- Keep file names intact for downloads and accessibility. Only the displayed prefix may be truncated. Use local calendar days when showing relative dates.
+
 ## Compatibility Workarounds
 
 - Center settings inside the main window on Wayland until dragged outside. Keep this until the compositor supports explicit placement of independent windows.

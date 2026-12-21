@@ -294,6 +294,7 @@ pub struct SeikaApp {
     username_input: String,
     password_input: String,
     invite_input: String,
+    registration_gender: Option<&'static str>,
     totp_input: String,
     server_meta: Option<ServerMeta>,
     challenge: Option<AuthChallenge>,
@@ -553,6 +554,7 @@ impl SeikaApp {
             username_input,
             password_input: String::new(),
             invite_input: String::new(),
+            registration_gender: None,
             totp_input: String::new(),
             server_meta: None,
             challenge: None,
@@ -1094,6 +1096,39 @@ impl SeikaApp {
 
     fn apply_ws_event(&mut self, ev: WsEvent) {
         match ev.event_type.as_str() {
+            "profile.updated" => {
+                if let (Some(session), Some(value)) =
+                    (self.session.as_mut(), ev.payload["gender"].as_str())
+                {
+                    session.user.gender = Some(value.to_owned());
+                }
+            }
+            "presence.changed" => {
+                let Some(id) = ev.payload["user_id"]
+                    .as_str()
+                    .and_then(|v| Uuid::parse_str(v).ok())
+                else {
+                    return;
+                };
+                let seen = ev.payload["last_seen_at"]
+                    .as_str()
+                    .and_then(|t| t.parse().ok());
+                let Some(online) = ev.payload["online"].as_bool() else {
+                    return;
+                };
+                for chat in self
+                    .chats
+                    .iter_mut()
+                    .filter(|chat| chat.kind == "direct" && !chat.is_bot_dm)
+                {
+                    if let Some(peer) = chat.members.iter_mut().find(|peer| peer.user_id == id) {
+                        peer.online = online;
+                        peer.last_seen_at = seen;
+                        peer.last_seen_form =
+                            ev.payload["last_seen_form"].as_str().map(str::to_owned);
+                    }
+                }
+            }
             "chat.read" | "chat.typing" => self.activity_event(ev),
             "message.created" | "message.updated" if ev.payload["call_history"].is_object() => {
                 if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
@@ -2637,6 +2672,14 @@ impl SeikaApp {
         let password = self.password_input.clone();
         let invite = self.invite_input.trim().to_string();
         let step = self.auth_step;
+        let gender = self.registration_gender;
+        if step == AuthStep::Register && gender.is_none() {
+            self.error_banner = Some(self.i18n.t_fmt(
+                58,
+                &[("code", "SEIKA-DESK-1005"), ("message", self.i18n.t(328))],
+            ));
+            return;
+        }
         let existing_client = if url_changed {
             None
         } else {
@@ -2681,6 +2724,7 @@ impl SeikaApp {
                             } else {
                                 Some(invite.as_str())
                             },
+                            gender.expect("registration validated"),
                         )
                         .await
                 }
@@ -2952,7 +2996,7 @@ impl SeikaApp {
         match field {
             InlineEditField::ProfileName => {
                 let name = self.profile_name_draft.trim().to_string();
-                match self.rt.block_on(client.update_me(Some(&name), None)) {
+                match self.rt.block_on(client.update_me(Some(&name), None, None)) {
                     Ok(updated) => {
                         if let Some(sess) = self.session.as_mut() {
                             sess.user = updated;
@@ -2974,7 +3018,10 @@ impl SeikaApp {
             }
             InlineEditField::ProfileUsername => {
                 let username = self.profile_username_draft.trim().to_string();
-                match self.rt.block_on(client.update_me(None, Some(&username))) {
+                match self
+                    .rt
+                    .block_on(client.update_me(None, Some(&username), None))
+                {
                     Ok(updated) => {
                         self.config.saved_username = updated.username.clone();
                         let _ = self.config.save();
@@ -4282,6 +4329,65 @@ impl SeikaApp {
         )
     }
 
+    pub(crate) fn gender_picker(
+        &self,
+        registering: bool,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = if registering {
+            self.registration_gender
+        } else {
+            self.session.as_ref().and_then(|s| s.user.gender.as_deref())
+        };
+        let mut choices = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(self.i18n.t(324).to_owned());
+        for (value, label) in [("male", 325), ("female", 326), ("other", 327)] {
+            let active = selected == Some(value);
+            choices = choices.child(
+                div()
+                    .id(value)
+                    .rounded(px(9.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .bg(if active { pal.accent } else { pal.surface_alt })
+                    .text_color(if active { pal.accent_text } else { pal.text })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if registering {
+                            app.registration_gender = Some(value);
+                            app.error_banner = None;
+                        } else if !active && let Some(client) = app.client.as_ref() {
+                            match app.rt.block_on(client.update_me(None, None, Some(value))) {
+                                Ok(updated) => {
+                                    if let Some(session) = app.session.as_mut() {
+                                        session.user = updated;
+                                    }
+                                    app.error_banner = None;
+                                }
+                                Err(e) => {
+                                    app.error_banner =
+                                        Some(app.i18n.t_fmt(
+                                            58,
+                                            &[("code", e.code), ("message", &e.message)],
+                                        ))
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(self.i18n.t(label).to_owned()),
+            );
+        }
+        choices
+            .text_size(px(pal.metrics.get(Metric::Setting)))
+            .flex_shrink_0()
+    }
+
     fn render_auth_view(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut card = div()
             .w(px(500.0))
@@ -4501,6 +4607,7 @@ impl SeikaApp {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.auth_step = AuthStep::Register;
+                            this.registration_gender = None;
                             this.error_banner = None;
                             this.status_banner = None;
                             let first = if this.server_url_input.trim().is_empty() {
@@ -4601,6 +4708,7 @@ impl SeikaApp {
                 ));
 
             if self.auth_step == AuthStep::Register {
+                card = card.child(self.gender_picker(true, pal, cx));
                 card = card.child(self.render_input_box(
                     "input-invite",
                     self.i18n.t(8).to_string(),
@@ -4640,11 +4748,18 @@ impl SeikaApp {
         }
 
         div()
+            .id("auth-scroll")
             .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(card)
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .min_h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(12.))
+                    .child(card),
+            )
     }
 }
 
