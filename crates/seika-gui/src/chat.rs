@@ -687,7 +687,8 @@ impl SeikaApp {
             }
         }
         self.messages = rows;
-        self.chat.restore = true;
+        self.fold.messages_bounce.reset();
+        self.chat.restore = !self.messages.is_empty();
         self.chat.last_position = None;
         self.chat.away = self.chat.anchor.is_some();
         if self.chat.anchor.is_none() {
@@ -724,6 +725,7 @@ impl SeikaApp {
         }
         self.messages = rows;
         if self.messages.iter().any(|m| m.id == id) {
+            self.fold.messages_bounce.reset();
             self.chat.highlight = Some((id, Instant::now()));
             self.chat.anchor = Some(Anchor { id, offset: 24. });
             self.chat.restore = true;
@@ -732,6 +734,7 @@ impl SeikaApp {
         }
     }
     pub(crate) fn follow_bottom(&mut self) {
+        self.fold.messages_bounce.reset();
         self.chat.anchor = None;
         self.chat.dirty = true;
         self.chat.away = false;
@@ -765,6 +768,10 @@ impl SeikaApp {
             dirty = true;
         }
         if self.selected_chat_id.is_none() || self.messages.is_empty() || self.call_fullscreen {
+            if self.messages.is_empty() {
+                self.chat.restore = false;
+                self.chat.animating = false;
+            }
             return dirty;
         }
         let h = self.messages_scroll_handle.clone();
@@ -775,13 +782,42 @@ impl SeikaApp {
         let y = h.offset().y;
         let max = h.max_offset().y;
         let was_away = self.chat.away;
+        if self.fold.messages_bounce.scrolling() {
+            self.chat.restore = false;
+            self.chat.animating = false;
+            self.chat.last_position = Some(y);
+            self.chat.away = max + y > px(3.);
+            let top = h.top_item().min(self.messages.len() - 1);
+            self.chat.anchor = if self.chat.away {
+                h.bounds_for_item(top).map(|b| Anchor {
+                    id: self.messages[top].id,
+                    offset: (b.top() + y - h.bounds().top()).into(),
+                })
+            } else {
+                None
+            };
+            self.chat.dirty = true;
+            if self.chat.away
+                && y >= px(-8.)
+                && self.chat.more
+                && let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id)
+            {
+                let mut rows = std::mem::take(&mut self.messages);
+                self.chat.restore = self.older(&client, chat, &mut rows);
+                self.messages = rows;
+                self.fold.messages_bounce.reset();
+            }
+            return true;
+        }
         if self.chat.animating {
             let left = max + y;
             if left <= px(2.) {
                 self.chat.animating = false;
                 self.follow_bottom();
             } else {
-                h.set_offset(point(px(0.), y - left * 0.3));
+                let next = y - left * 0.18;
+                h.set_offset(point(px(0.), next));
+                self.fold.messages_bounce.snap_to(next.into());
             }
             return true;
         }
@@ -803,6 +839,7 @@ impl SeikaApp {
             let dest = dest.clamp(-max, px(0.));
             if (y - dest).abs() > px(0.5) {
                 h.set_offset(point(px(0.), dest));
+                self.fold.messages_bounce.snap_to(dest.into());
                 self.chat.last_position = Some(dest);
                 return true;
             }

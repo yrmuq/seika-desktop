@@ -336,9 +336,7 @@ impl SeikaApp {
             return;
         }
         let y = self.fold.sidebar_scroll.offset().y;
-        let max = self.fold.sidebar_scroll.max_offset().y;
         let at_top = y >= px(-1.5);
-        let at_bottom = max + y <= px(1.5);
         match self
             .fold
             .search_pull
@@ -361,7 +359,7 @@ impl SeikaApp {
         }
         self.fold
             .sidebar_bounce
-            .on_wheel(dy, is_lines, at_top, at_bottom);
+            .on_wheel(dy, is_lines, &self.fold.sidebar_scroll);
         if self.fold.sidebar_bounce.active() {
             self.ensure_anim_loop(cx);
             cx.notify();
@@ -392,14 +390,36 @@ impl SeikaApp {
             }
             return;
         }
-        let y = self.fold.directory_scroll.offset().y;
-        let max = self.fold.directory_scroll.max_offset().y;
-        let at_top = y >= px(-1.5);
-        let at_bottom = max + y <= px(1.5);
         self.fold
             .directory_bounce
-            .on_wheel(dy, is_lines, at_top, at_bottom);
+            .on_wheel(dy, is_lines, &self.fold.directory_scroll);
         if self.fold.directory_bounce.active() {
+            self.ensure_anim_loop(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_settings_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let is_lines = matches!(ev.delta, ScrollDelta::Lines(_));
+        let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
+        self.fold
+            .settings_bounce
+            .on_wheel(dy, is_lines, &self.fold.settings_scroll);
+        if self.fold.settings_bounce.active() {
+            self.ensure_anim_loop(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_messages_wheel(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        let is_lines = matches!(ev.delta, ScrollDelta::Lines(_));
+        let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
+        self.chat.restore = false;
+        self.chat.animating = false;
+        self.fold
+            .messages_bounce
+            .on_wheel(dy, is_lines, &self.messages_scroll_handle);
+        if self.fold.messages_bounce.active() {
             self.ensure_anim_loop(cx);
             cx.notify();
         }
@@ -672,7 +692,18 @@ impl SeikaApp {
             self.i18n.t(81).to_string(),
         ];
 
-        let mut list = div().flex().flex_col().gap(px(4.0));
+        let mut list = div()
+            .w_full()
+            .min_h_full()
+            .px(px(10.0))
+            .pb(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                this.handle_directory_wheel(ev, cx);
+                cx.stop_propagation();
+            }));
 
         if tab == 1 {
             list = list.child(
@@ -999,8 +1030,6 @@ impl SeikaApp {
                             .min_h_0()
                             .overflow_y_scroll()
                             .overflow_x_hidden()
-                            .px(px(10.0))
-                            .pb(px(10.0))
                             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                                 this.handle_directory_wheel(ev, cx);
                             }))

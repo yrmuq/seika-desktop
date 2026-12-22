@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use gpui::{Pixels, Point, ScrollHandle};
+use gpui::{Pixels, Point, ScrollHandle, point, px};
 use seika_core::models::{BotInfo, ChatSummary, DiscoverGroup};
 use uuid::Uuid;
 
@@ -90,6 +90,10 @@ impl Spring {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ScrollPhysics {
     pub bounce: Spring,
+    pub scroll: Spring,
+    scroll_active: bool,
+    scroll_stiffness: f32,
+    scroll_damping: f32,
 }
 
 impl ScrollPhysics {
@@ -97,27 +101,91 @@ impl ScrollPhysics {
         *self = Self::default();
     }
 
-    pub fn on_wheel(&mut self, delta_y: f32, is_lines: bool, at_top: bool, at_bottom: bool) {
-        if (delta_y > 0.0 && at_top) || (delta_y < 0.0 && at_bottom) {
+    pub fn snap_to(&mut self, y: f32) {
+        self.scroll.snap(y);
+        self.scroll_active = false;
+    }
+
+    pub fn scrolling(&self) -> bool {
+        self.scroll_active
+    }
+
+    pub fn on_wheel_values(&mut self, delta_y: f32, is_lines: bool, cur_y: f32, max_y: f32) {
+        let max = max_y.max(0.0);
+        if !self.scroll_active {
+            self.scroll.snap(cur_y.clamp(-max, 0.0));
+        }
+        let step = if is_lines { delta_y * 1.5 } else { delta_y };
+        let raw_target = self.scroll.target + step;
+        let clamped = raw_target.clamp(-max, 0.0);
+        let overflow = raw_target - clamped;
+
+        self.scroll.target = clamped;
+        if is_lines {
+            self.scroll_stiffness = 260.0;
+            self.scroll_damping = 32.5;
+        } else {
+            self.scroll_stiffness = 520.0;
+            self.scroll_damping = 45.6;
+        }
+        self.scroll_active = self.scroll.active_px();
+
+        if overflow.abs() > 0.5 {
             let resist = 1.0 / (1.0 + self.bounce.value.abs() / 12.0);
-            let gain = if is_lines { 4.2 } else { 6.4 };
-            let impulse = (delta_y * gain).clamp(-280.0, 280.0);
+            let gain = if is_lines { 3.6 } else { 5.8 };
+            let impulse = (overflow * gain).clamp(-260.0, 260.0);
             self.bounce.target = 0.0;
-            self.bounce.velocity = (self.bounce.velocity + impulse * resist).clamp(-340.0, 340.0);
+            self.bounce.velocity = (self.bounce.velocity + impulse * resist).clamp(-320.0, 320.0);
         }
     }
 
+    pub fn on_wheel(&mut self, delta_y: f32, is_lines: bool, handle: &ScrollHandle) {
+        let cur_y: f32 = handle.offset().y.into();
+        let max_y: f32 = handle.max_offset().y.into();
+        self.on_wheel_values(delta_y, is_lines, cur_y, max_y);
+    }
+
     pub fn active(&self) -> bool {
-        self.bounce.active_px()
+        self.bounce.active_px() || self.scroll_active
     }
 
     pub fn offset(&self) -> f32 {
         self.bounce.value
     }
 
-    pub fn tick(&mut self, dt: f32) -> bool {
-        let changed = self.bounce.step_px(dt, 240.0, 29.0);
+    pub fn tick_values(&mut self, dt: f32, max_y: f32) -> (bool, Option<f32>) {
+        let mut changed = self.bounce.step_px(dt, 240.0, 29.0);
         self.bounce.value = self.bounce.value.clamp(-20.0, 20.0);
+        let mut next_scroll = None;
+        if self.scroll_active {
+            let max = max_y.max(0.0);
+            self.scroll.target = self.scroll.target.clamp(-max, 0.0);
+            self.scroll.value = self.scroll.value.clamp(-max, 0.0);
+            let st = if self.scroll_stiffness > 0.0 {
+                self.scroll_stiffness
+            } else {
+                260.0
+            };
+            let dp = if self.scroll_damping > 0.0 {
+                self.scroll_damping
+            } else {
+                32.5
+            };
+            let moved = self.scroll.step_px(dt, st, dp);
+            self.scroll.value = self.scroll.value.clamp(-max, 0.0);
+            self.scroll_active = self.scroll.active_px();
+            next_scroll = Some(self.scroll.value);
+            changed |= moved;
+        }
+        (changed, next_scroll)
+    }
+
+    pub fn tick_handle(&mut self, dt: f32, handle: &ScrollHandle) -> bool {
+        let max_y: f32 = handle.max_offset().y.into();
+        let (changed, next_scroll) = self.tick_values(dt, max_y);
+        if let Some(y) = next_scroll {
+            handle.set_offset(point(px(0.0), px(y)));
+        }
         changed
     }
 }
@@ -348,7 +416,7 @@ impl FoldUi {
         }
     }
 
-    pub fn step_all(&mut self) -> bool {
+    pub fn step_all(&mut self, messages_scroll: &ScrollHandle) -> bool {
         if !self.animating() {
             self.last_tick = None;
             return false;
@@ -367,10 +435,12 @@ impl FoldUi {
         changed |= self.dir_x.step_px(dt, 300.0, 34.0);
         changed |= self.search_h.step(dt, 320.0, 36.0);
         changed |= self.msg_search_h.step(dt, 320.0, 36.0);
-        changed |= self.sidebar_bounce.tick(dt);
-        changed |= self.messages_bounce.tick(dt);
-        changed |= self.settings_bounce.tick(dt);
-        changed |= self.directory_bounce.tick(dt);
+        changed |= self.sidebar_bounce.tick_handle(dt, &self.sidebar_scroll);
+        changed |= self.messages_bounce.tick_handle(dt, messages_scroll);
+        changed |= self.settings_bounce.tick_handle(dt, &self.settings_scroll);
+        changed |= self
+            .directory_bounce
+            .tick_handle(dt, &self.directory_scroll);
         if !self.animating() {
             self.last_tick = None;
         }
@@ -388,6 +458,8 @@ impl FoldUi {
         self.category = next;
         self.pill.target = index as f32;
         if index != prev {
+            self.sidebar_bounce.snap_to(0.0);
+            self.sidebar_scroll.set_offset(point(px(0.0), px(0.0)));
             self.page_x.value = if index > prev { 24.0 } else { -24.0 };
             self.page_x.target = 0.0;
             self.page_x.velocity = 0.0;
@@ -399,6 +471,8 @@ impl FoldUi {
         self.directory_tab = index.min(2);
         self.dir_pill.target = self.directory_tab as f32;
         if self.directory_tab != prev {
+            self.directory_bounce.snap_to(0.0);
+            self.directory_scroll.set_offset(point(px(0.0), px(0.0)));
             self.dir_x.value = if self.directory_tab > prev {
                 24.0
             } else {
@@ -451,7 +525,6 @@ mod tests {
         assert_eq!(r0, SearchAction::None);
         let r1 = pull.on_scroll_at(28.0, true, false, t0 + Duration::from_millis(16));
         assert_eq!(r1, SearchAction::Open);
-        // Remaining momentum in the same gesture must never immediately close search.
         let r2 = pull.on_scroll_at(84.0, true, true, t0 + Duration::from_millis(32));
         assert_eq!(r2, SearchAction::None);
         let r3 = pull.on_scroll_at(-84.0, true, true, t0 + Duration::from_millis(64));
@@ -465,14 +538,12 @@ mod tests {
         let open1 = pull.on_scroll_at(56.0, true, false, t0);
         assert_eq!(open1, SearchAction::Open);
 
-        // Fresh upward scroll after idle + cooldown closes search and locks.
         let t1 = t0 + Duration::from_millis(450);
         let close_up = pull.on_scroll_at(28.0, true, true, t1);
         assert_eq!(close_up, SearchAction::Close);
         let tail = pull.on_scroll_at(84.0, true, false, t1 + Duration::from_millis(20));
         assert_eq!(tail, SearchAction::None);
 
-        // Re-open, then close with downward scroll.
         let t2 = t1 + Duration::from_millis(450);
         let open2 = pull.on_scroll_at(56.0, true, false, t2);
         assert_eq!(open2, SearchAction::Open);
@@ -492,15 +563,39 @@ mod tests {
     }
 
     #[test]
+    fn smooth_scroll_interpolates_and_clamps_within_bounds() {
+        let mut ph = ScrollPhysics::default();
+        ph.on_wheel_values(-84.0, true, 0.0, 500.0);
+        assert!(ph.scrolling());
+        assert_eq!(ph.scroll.value, 0.0);
+        assert_eq!(ph.scroll.target, -126.0);
+
+        let mut last = 0.0_f32;
+        for _ in 0..160 {
+            let (_, y) = ph.tick_values(0.008, 500.0);
+            if let Some(v) = y {
+                assert!(v <= 0.0 && v >= -500.0);
+                last = v;
+            }
+        }
+        assert!((last - (-126.0)).abs() < 0.2);
+
+        // Overscrolling far past max must clamp strictly to -500 and trigger bounce.
+        ph.on_wheel_values(-800.0, true, last, 500.0);
+        assert_eq!(ph.scroll.target, -500.0);
+        assert!(ph.bounce.velocity < 0.0);
+    }
+
+    #[test]
     fn scroll_physics_bounces_without_teleport_and_settles() {
         let mut ph = ScrollPhysics::default();
-        ph.on_wheel(84.0, true, true, false);
+        ph.on_wheel_values(84.0, true, 0.0, 200.0);
         assert_eq!(ph.offset(), 0.0);
         assert!(ph.bounce.velocity > 0.0);
 
         let mut peak = 0.0_f32;
         for _ in 0..180 {
-            ph.tick(0.008);
+            ph.tick_values(0.008, 200.0);
             peak = peak.max(ph.offset());
         }
         assert!(peak > 3.0 && peak <= 20.0);

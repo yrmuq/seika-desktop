@@ -437,7 +437,17 @@ impl SeikaApp {
                     .is_some_and(|p| p.to_ascii_lowercase().contains(&query))
         };
 
-        let mut list_inner = div().flex().flex_col().py(px(6.0)).gap(px(2.0));
+        let mut list_inner = div()
+            .w_full()
+            .min_h_full()
+            .flex()
+            .flex_col()
+            .py(px(6.0))
+            .gap(px(2.0))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                this.handle_sidebar_wheel(ev, window, cx);
+                cx.stop_propagation();
+            }));
 
         if active_cat != "All" {
             let mut filtered: Vec<&ChatSummary> = self
@@ -2594,26 +2604,16 @@ impl SeikaApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(20.0))
-            .py(px(14.0))
+            .py(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                let is_lines = matches!(ev.delta, gpui::ScrollDelta::Lines(_));
-                let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
-                let y = this.messages_scroll_handle.offset().y;
-                let max = this.messages_scroll_handle.max_offset().y;
-                let at_top = y >= px(-1.5);
-                let at_bottom = max + y <= px(1.5);
-                this.fold
-                    .messages_bounce
-                    .on_wheel(dy, is_lines, at_top, at_bottom);
-                if this.fold.messages_bounce.active() {
-                    this.ensure_anim_loop(cx);
-                    cx.notify();
-                }
+                this.handle_messages_wheel(ev, cx);
             }));
+
+        if self.chat.restore && self.chat.last_position.is_none() {
+            feed = feed.opacity(0.0);
+        }
 
         if self.messages.is_empty() {
             feed = feed.child(
@@ -2687,7 +2687,18 @@ impl SeikaApp {
                     details.push_str(&format!(" · {} {}", self.i18n.t(247), duration(wait)));
                 }
                 feed = feed.child(
-                    div().flex().justify_center().flex_shrink_0().child(
+                    div()
+                        .w_full()
+                        .px(px(20.0))
+                        .py(px(4.0))
+                        .flex()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            this.handle_messages_wheel(ev, cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(
                         div()
                             .rounded(px(12.))
                             .bg(pal.surface_alt)
@@ -3041,7 +3052,15 @@ impl SeikaApp {
                 left.child(bubble)
             };
 
-            feed = feed.child(row.flex_shrink_0());
+            feed = feed.child(
+                row.px(px(20.0))
+                    .py(px(4.0))
+                    .flex_shrink_0()
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        this.handle_messages_wheel(ev, cx);
+                        cx.stop_propagation();
+                    })),
+            );
         }
 
         div()
@@ -3423,6 +3442,9 @@ impl SeikaApp {
                             this.settings_tab = tab;
                             this.open_settings_dropdown = None;
                             this.fold.settings_bounce.reset();
+                            this.fold
+                                .settings_scroll
+                                .set_offset(gpui::point(px(0.0), px(0.0)));
                             cx.notify();
                         }))
                         .child(label.to_string()),
@@ -3452,23 +3474,20 @@ impl SeikaApp {
                                 .min_w_0()
                                 .min_h_0()
                                 .overflow_y_scroll()
-                                .p(px(20.0))
                                 .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                    let is_lines = matches!(ev.delta, gpui::ScrollDelta::Lines(_));
-                                    let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
-                                    let y = this.fold.settings_scroll.offset().y;
-                                    let max = this.fold.settings_scroll.max_offset().y;
-                                    let at_top = y >= px(-1.5);
-                                    let at_bottom = max + y <= px(1.5);
-                                    this.fold
-                                        .settings_bounce
-                                        .on_wheel(dy, is_lines, at_top, at_bottom);
-                                    if this.fold.settings_bounce.active() {
-                                        this.ensure_anim_loop(cx);
-                                        cx.notify();
-                                    }
+                                    this.handle_settings_wheel(ev, cx);
                                 }))
-                                .child(body),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_h_full()
+                                        .p(px(20.0))
+                                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                            this.handle_settings_wheel(ev, cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(body),
+                                ),
                         )
                 })
                 .into_any_element()

@@ -737,7 +737,11 @@ impl SeikaApp {
     }
 
     fn poll_live_state(&mut self) -> bool {
-        let mut changed = self.previews.poll() | self.rich.poll();
+        let media_loaded = self.previews.poll() | self.rich.poll();
+        let mut changed = media_loaded;
+        if media_loaded && self.selected_chat_id.is_some() && !self.chat.away {
+            self.chat.restore = true;
+        }
         if let Some(start) = self.bot_pulse {
             changed = true;
             if start.elapsed().as_millis() >= 750 {
@@ -2895,7 +2899,7 @@ impl SeikaApp {
         if self.selected_chat_id != Some(chat_id) {
             self.open_chat_state(chat_id);
             self.rich = Default::default();
-            self.previews.clear(&mut self.retired_images);
+            self.previews.trim(96, &mut self.retired_images);
         }
         self.hardware.menu = None;
         self.hardware.hold = None;
@@ -4980,12 +4984,13 @@ impl EntityInputHandler for SeikaApp {
 
 impl SeikaApp {
     pub(crate) fn any_animating(&self) -> bool {
-        self.fold.animating() || self.chat.animating || self.bot_pulse.is_some()
+        let restoring = self.chat.restore && !self.messages.is_empty() && !self.call_fullscreen;
+        self.fold.animating() || self.chat.animating || restoring || self.bot_pulse.is_some()
     }
 
     fn step_animations(&mut self) -> bool {
-        let mut dirty = self.fold.step_all();
-        if self.chat.animating {
+        let mut dirty = self.fold.step_all(&self.messages_scroll_handle);
+        if self.chat.animating || self.chat.restore || self.fold.messages_bounce.scrolling() {
             dirty |= self.tick_chat();
         }
         if let Some(start) = self.bot_pulse {

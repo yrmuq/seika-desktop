@@ -183,6 +183,11 @@ impl Previews {
             }
         }
     }
+    pub fn trim(&mut self, max_entries: usize, retired: &mut Vec<Arc<RenderImage>>) {
+        if self.images.get_mut().len() > max_entries {
+            self.clear(retired);
+        }
+    }
     pub fn poll(&mut self) -> bool {
         let mut dirty = self.links.poll();
         for state in self.images.get_mut().values_mut() {
