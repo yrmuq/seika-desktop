@@ -326,6 +326,7 @@ pub(crate) struct FoldUi {
     pub page_x: Spring,
     pub dir_pill: Spring,
     pub dir_x: Spring,
+    pub chat_x: Spring,
     pub search_h: Spring,
     pub msg_search_h: Spring,
     pub directory_open: bool,
@@ -369,6 +370,7 @@ impl Default for FoldUi {
             page_x: Spring::default(),
             dir_pill: Spring::default(),
             dir_x: Spring::default(),
+            chat_x: Spring::default(),
             search_h: Spring::default(),
             msg_search_h: Spring::default(),
             directory_open: false,
@@ -402,6 +404,7 @@ impl FoldUi {
             || self.page_x.active_px()
             || self.dir_pill.active()
             || self.dir_x.active_px()
+            || self.chat_x.active_px()
             || self.search_h.active()
             || self.msg_search_h.active()
             || self.sidebar_bounce.active()
@@ -433,6 +436,7 @@ impl FoldUi {
         changed |= self.page_x.step_px(dt, 300.0, 34.0);
         changed |= self.dir_pill.step(dt, 320.0, 34.0);
         changed |= self.dir_x.step_px(dt, 300.0, 34.0);
+        changed |= self.chat_x.step_px(dt, 320.0, 36.0);
         changed |= self.search_h.step(dt, 320.0, 36.0);
         changed |= self.msg_search_h.step(dt, 320.0, 36.0);
         changed |= self.sidebar_bounce.tick_handle(dt, &self.sidebar_scroll);
@@ -481,6 +485,12 @@ impl FoldUi {
             self.dir_x.target = 0.0;
             self.dir_x.velocity = 0.0;
         }
+    }
+
+    pub fn trigger_chat_slide(&mut self) {
+        self.chat_x.value = 36.0;
+        self.chat_x.target = 0.0;
+        self.chat_x.velocity = 0.0;
     }
 }
 

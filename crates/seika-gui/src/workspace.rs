@@ -936,6 +936,7 @@ impl SeikaApp {
             .flex_1()
             .min_w_0()
             .h_full()
+            .overflow_hidden()
             .bg(pal.chat_bg)
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
                 style
@@ -1127,8 +1128,18 @@ impl SeikaApp {
             .map(|c| c.chat_id == chat.id)
             .unwrap_or(false);
 
+        let chat_x = self.fold.chat_x.value;
+        let mut pane = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .when(chat_x.abs() > 0.1, |el| el.left(px(chat_x)));
+
         if self.phone.pending == Some(chat.id) {
-            container = container.child(
+            pane = pane.child(
                 div()
                     .h(px(self.call_stage_height))
                     .bg(rgb(0x111113))
@@ -1159,7 +1170,7 @@ impl SeikaApp {
             );
         } else if !in_this_call {
             if self.phone.failed == Some(chat.id) {
-                container = container.child(
+                pane = pane.child(
                     div()
                         .id("retry-call")
                         .px(px(20.))
@@ -1173,11 +1184,11 @@ impl SeikaApp {
                         })),
                 );
             }
-            container = container.child(self.render_chat_header(chat, pal, cx));
+            pane = pane.child(self.render_chat_header(chat, pal, cx));
             let msg_search_amt = self.fold.msg_search_h.value.clamp(0.0, 1.0);
             if msg_search_amt > 0.005 {
                 let full_h = pal.metrics.get(Metric::TabsHeight) + 12.0;
-                container = container.child(
+                pane = pane.child(
                     div()
                         .h(px(full_h * msg_search_amt))
                         .overflow_hidden()
@@ -1202,9 +1213,9 @@ impl SeikaApp {
 
         // Call stage when in call in this chat
         if in_this_call {
-            container = container.child(self.render_call_stage(chat, pal, cx));
+            pane = pane.child(self.render_call_stage(chat, pal, cx));
             if !self.call_fullscreen {
-                container = container.child(
+                pane = pane.child(
                     div()
                         .id("call-stage-resize-handle")
                         .w_full()
@@ -1226,12 +1237,12 @@ impl SeikaApp {
 
         // Messages feed + composer (hidden only when call stage is expanded fullscreen)
         if !(in_this_call && self.call_fullscreen) {
-            container = container
+            pane = pane
                 .child(self.render_messages_feed(chat, pal, cx))
                 .child(self.chat_tail(chat, pal, cx));
         }
 
-        container
+        container.child(pane)
     }
 
     fn render_chat_header(

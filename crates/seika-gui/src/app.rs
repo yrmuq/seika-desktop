@@ -2985,8 +2985,9 @@ impl SeikaApp {
         self.error_banner = None;
         if self.selected_chat_id != Some(chat_id) {
             self.open_chat_state(chat_id);
-            self.rich = Default::default();
+            self.rich.trim(512);
             self.previews.trim(96, &mut self.retired_images);
+            self.fold.trigger_chat_slide();
         }
         self.hardware.menu = None;
         self.hardware.hold = None;
@@ -5072,11 +5073,21 @@ impl EntityInputHandler for SeikaApp {
 impl SeikaApp {
     pub(crate) fn any_animating(&self) -> bool {
         let restoring = self.chat.restore && !self.messages.is_empty() && !self.call_fullscreen;
-        self.fold.animating() || self.chat.animating || restoring || self.bot_pulse.is_some()
+        self.fold.animating()
+            || self.chat.animating
+            || restoring
+            || self.rich.has_pending()
+            || self.bot_pulse.is_some()
     }
 
     fn step_animations(&mut self) -> bool {
         let mut dirty = self.fold.step_all(&self.messages_scroll_handle);
+        if self.rich.has_pending() && self.rich.poll() {
+            dirty = true;
+            if self.selected_chat_id.is_some() && !self.chat.away {
+                self.chat.restore = true;
+            }
+        }
         if self.chat.animating || self.chat.restore || self.fold.messages_bounce.scrolling() {
             dirty |= self.tick_chat();
         }

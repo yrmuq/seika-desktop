@@ -452,6 +452,16 @@ pub(crate) struct Rich {
     shown: HashSet<(Uuid, usize, usize)>,
 }
 impl Rich {
+    pub fn trim(&mut self, max: usize) {
+        if self.cache.get_mut().len() > max {
+            self.cache.get_mut().clear();
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.cache.borrow().values().any(|c| c.pending.is_some())
+    }
+
     pub fn poll(&mut self) -> bool {
         let mut dirty = false;
         for cached in self.cache.get_mut().values_mut() {
@@ -485,25 +495,37 @@ impl SeikaApp {
     ) -> Div {
         let mut cache = self.rich.cache.borrow_mut();
         if cache.get(&id).is_none_or(|old| old.src != src) {
-            let text = src.to_owned();
-            let (tx, rx) = oneshot::channel();
-            cache.insert(
-                id,
-                Cached {
-                    src: text.clone(),
-                    pending: Some(rx),
-                    rows: vec![],
-                },
-            );
-            self.rt.spawn(async move {
-                static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-                let Ok(_permit) = WORKERS.acquire().await else {
-                    return;
-                };
-                if !tx.is_closed() {
-                    let _ = tokio::task::spawn_blocking(move || tx.send(parse(&text))).await;
-                }
-            });
+            let heavy = src.len() > 4096 || src.contains("```") || src.contains("<pre");
+            if !heavy {
+                cache.insert(
+                    id,
+                    Cached {
+                        src: src.to_owned(),
+                        pending: None,
+                        rows: parse(src),
+                    },
+                );
+            } else {
+                let text = src.to_owned();
+                let (tx, rx) = oneshot::channel();
+                cache.insert(
+                    id,
+                    Cached {
+                        src: text.clone(),
+                        pending: Some(rx),
+                        rows: vec![],
+                    },
+                );
+                self.rt.spawn(async move {
+                    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                    let Ok(_permit) = WORKERS.acquire().await else {
+                        return;
+                    };
+                    if !tx.is_closed() {
+                        let _ = tokio::task::spawn_blocking(move || tx.send(parse(&text))).await;
+                    }
+                });
+            }
         }
         let cached = &cache[&id];
         let normal = pal.metrics.get(Metric::Message);
