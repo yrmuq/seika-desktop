@@ -2807,11 +2807,6 @@ impl SeikaApp {
             } else {
                 pal.bubble_in_text
             };
-            let bubble_muted_color = if is_mine {
-                pal.bubble_out_muted
-            } else {
-                pal.bubble_in_muted
-            };
 
             if let Some(target) = msg.reply_to {
                 let quote = div()
