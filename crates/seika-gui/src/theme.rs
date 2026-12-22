@@ -19,10 +19,8 @@ pub struct Palette {
     pub accent_text: Rgba,
     pub bubble_out: Rgba,
     pub bubble_out_text: Rgba,
-    pub bubble_out_muted: Rgba,
     pub bubble_in: Rgba,
     pub bubble_in_text: Rgba,
-    pub bubble_in_muted: Rgba,
     pub attachment_bg: Rgba,
     pub attachment_text: Rgba,
     pub attachment_muted: Rgba,
@@ -56,8 +54,8 @@ impl Palette {
         if let Some(seed) = colors.material_seed {
             let m = crate::material::palette_from_seed(seed, dark);
             let (accent_text, _) = contrast_text_for(m.accent);
-            let (bubble_out_text, bubble_out_muted) = contrast_text_for(m.bubble_out);
-            let (bubble_in_text, bubble_in_muted) = contrast_text_for(m.bubble_in);
+            let (bubble_out_text, _) = contrast_text_for(m.bubble_out);
+            let (bubble_in_text, _) = contrast_text_for(m.bubble_in);
             let (attachment_text, attachment_muted) = contrast_text_for(m.attachment_bg);
             return Self {
                 metrics: Default::default(),
@@ -76,10 +74,8 @@ impl Palette {
                 accent_text,
                 bubble_out: rgb(m.bubble_out),
                 bubble_out_text,
-                bubble_out_muted,
                 bubble_in: rgb(m.bubble_in),
                 bubble_in_text,
-                bubble_in_muted,
                 attachment_bg: rgb(m.attachment_bg),
                 attachment_text,
                 attachment_muted,
@@ -106,8 +102,8 @@ impl Palette {
                 .and_then(parse_hex_rgb)
                 .unwrap_or(0x27272b);
             let (accent_text, _) = contrast_text_for(accent_hex);
-            let (bubble_out_text, bubble_out_muted) = contrast_text_for(bubble_out_hex);
-            let (bubble_in_text, bubble_in_muted) = contrast_text_for(bubble_in_hex);
+            let (bubble_out_text, _) = contrast_text_for(bubble_out_hex);
+            let (bubble_in_text, _) = contrast_text_for(bubble_in_hex);
             let (attachment_text, attachment_muted) = contrast_text_for(attachment_hex);
 
             Self {
@@ -127,10 +123,8 @@ impl Palette {
                 accent_text,
                 bubble_out: rgb(bubble_out_hex),
                 bubble_out_text,
-                bubble_out_muted,
                 bubble_in: rgb(bubble_in_hex),
                 bubble_in_text,
-                bubble_in_muted,
                 attachment_bg: rgb(attachment_hex),
                 attachment_text,
                 attachment_muted,
@@ -156,8 +150,8 @@ impl Palette {
                 .and_then(parse_hex_rgb)
                 .unwrap_or(0xf1f3f5);
             let (accent_text, _) = contrast_text_for(accent_hex);
-            let (bubble_out_text, bubble_out_muted) = contrast_text_for(bubble_out_hex);
-            let (bubble_in_text, bubble_in_muted) = contrast_text_for(bubble_in_hex);
+            let (bubble_out_text, _) = contrast_text_for(bubble_out_hex);
+            let (bubble_in_text, _) = contrast_text_for(bubble_in_hex);
             let (attachment_text, attachment_muted) = contrast_text_for(attachment_hex);
 
             Self {
@@ -177,10 +171,8 @@ impl Palette {
                 accent_text,
                 bubble_out: rgb(bubble_out_hex),
                 bubble_out_text,
-                bubble_out_muted,
                 bubble_in: rgb(bubble_in_hex),
                 bubble_in_text,
-                bubble_in_muted,
                 attachment_bg: rgb(attachment_hex),
                 attachment_text,
                 attachment_muted,
