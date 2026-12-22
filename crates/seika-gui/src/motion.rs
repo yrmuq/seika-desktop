@@ -574,7 +574,7 @@ mod tests {
         for _ in 0..160 {
             let (_, y) = ph.tick_values(0.008, 500.0);
             if let Some(v) = y {
-                assert!(v <= 0.0 && v >= -500.0);
+                assert!((-500.0..=0.0).contains(&v));
                 last = v;
             }
         }
