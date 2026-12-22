@@ -2699,39 +2699,39 @@ impl SeikaApp {
                             cx.stop_propagation();
                         }))
                         .child(
-                        div()
-                            .rounded(px(12.))
-                            .bg(pal.surface_alt)
-                            .p(px(12.))
-                            .flex()
-                            .gap(px(12.))
-                            .items_center()
-                            .child(render_handset(
-                                if history.active {
-                                    pal.success
-                                } else if history.answered {
-                                    pal.text
-                                } else {
-                                    pal.danger
-                                },
-                                20.,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.))
-                                    .text_size(px(pal.metrics.get(Metric::Message)))
-                                    .text_color(pal.text)
-                                    .child(self.i18n.t(label).to_string())
-                                    .child(
-                                        div()
-                                            .text_size(px(pal.metrics.get(Metric::Time)))
-                                            .text_color(pal.muted)
-                                            .child(details),
-                                    ),
-                            ),
-                    ),
+                            div()
+                                .rounded(px(12.))
+                                .bg(pal.surface_alt)
+                                .p(px(12.))
+                                .flex()
+                                .gap(px(12.))
+                                .items_center()
+                                .child(render_handset(
+                                    if history.active {
+                                        pal.success
+                                    } else if history.answered {
+                                        pal.text
+                                    } else {
+                                        pal.danger
+                                    },
+                                    20.,
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .text_size(px(pal.metrics.get(Metric::Message)))
+                                        .text_color(pal.text)
+                                        .child(self.i18n.t(label).to_string())
+                                        .child(
+                                            div()
+                                                .text_size(px(pal.metrics.get(Metric::Time)))
+                                                .text_color(pal.muted)
+                                                .child(details),
+                                        ),
+                                ),
+                        ),
                 );
                 continue;
             }
