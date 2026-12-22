@@ -175,9 +175,14 @@ impl SeikaApp {
                 .justify_center()
                 .aria_label(self.i18n.t(298).to_owned())
                 .cursor_pointer()
+                .occlude()
                 .hover(|el| el.bg(pal.surface_alt))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|app, _, _, cx| {
+                    app.fold.messages_bounce.reset();
+                    app.chat.restore = false;
                     app.chat.animating = true;
+                    app.ensure_anim_loop(cx);
                     cx.notify();
                 }))
                 .text_size(px(23.))

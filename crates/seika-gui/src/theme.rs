@@ -23,6 +23,9 @@ pub struct Palette {
     pub bubble_in: Rgba,
     pub bubble_in_text: Rgba,
     pub bubble_in_muted: Rgba,
+    pub attachment_bg: Rgba,
+    pub attachment_text: Rgba,
+    pub attachment_muted: Rgba,
     pub success: Rgba,
     pub danger: Rgba,
     pub badge_bg: Rgba,
@@ -31,30 +34,81 @@ pub struct Palette {
     pub accent_hex: u32,
     pub bubble_out_hex: u32,
     pub bubble_in_hex: u32,
+    pub attachment_hex: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CustomColors<'a> {
+    pub accent: Option<&'a str>,
+    pub bubble_out: Option<&'a str>,
+    pub bubble_in: Option<&'a str>,
+    pub attachment: Option<&'a str>,
+    pub material_seed: Option<u32>,
 }
 
 impl Palette {
-    pub fn resolve(
-        pref: ThemePref,
-        system_dark: bool,
-        custom_accent: Option<&str>,
-        custom_bubble_out: Option<&str>,
-        custom_bubble_in: Option<&str>,
-    ) -> Self {
+    pub fn resolve(pref: ThemePref, system_dark: bool, colors: CustomColors<'_>) -> Self {
         let dark = match pref {
             ThemePref::Dark => true,
             ThemePref::Light => false,
             ThemePref::System => system_dark,
         };
+        if let Some(seed) = colors.material_seed {
+            let m = crate::material::palette_from_seed(seed, dark);
+            let (accent_text, _) = contrast_text_for(m.accent);
+            let (bubble_out_text, bubble_out_muted) = contrast_text_for(m.bubble_out);
+            let (bubble_in_text, bubble_in_muted) = contrast_text_for(m.bubble_in);
+            let (attachment_text, attachment_muted) = contrast_text_for(m.attachment_bg);
+            return Self {
+                metrics: Default::default(),
+                bg: rgb(m.bg),
+                chat_bg: rgb(m.chat_bg),
+                sidebar: rgb(m.sidebar),
+                surface: rgb(m.surface),
+                surface_alt: rgb(m.surface_alt),
+                item_hover: rgb(m.item_hover),
+                item_active: rgb(m.accent),
+                border: rgb(m.border),
+                divider: rgb(m.divider),
+                text: rgb(m.text),
+                muted: rgb(m.muted),
+                accent: rgb(m.accent),
+                accent_text,
+                bubble_out: rgb(m.bubble_out),
+                bubble_out_text,
+                bubble_out_muted,
+                bubble_in: rgb(m.bubble_in),
+                bubble_in_text,
+                bubble_in_muted,
+                attachment_bg: rgb(m.attachment_bg),
+                attachment_text,
+                attachment_muted,
+                success: rgb(if dark { 0x4fae4e } else { 0x22a854 }),
+                danger: rgb(if dark { 0xe53935 } else { 0xdc2626 }),
+                badge_bg: rgb(m.badge_bg),
+                bot_badge: rgb(m.bot_badge),
+                modal_backdrop: gpui::rgba(if dark { 0x000000aa } else { 0x00000066 }),
+                accent_hex: m.accent,
+                bubble_out_hex: m.bubble_out,
+                bubble_in_hex: m.bubble_in,
+                attachment_hex: m.attachment_bg,
+            };
+        }
         if dark {
-            let accent_hex = custom_accent.and_then(parse_hex_rgb).unwrap_or(0x5288c1);
-            let bubble_out_hex = custom_bubble_out
+            let accent_hex = colors.accent.and_then(parse_hex_rgb).unwrap_or(0x5288c1);
+            let bubble_out_hex = colors
+                .bubble_out
                 .and_then(parse_hex_rgb)
                 .unwrap_or(0x323238);
-            let bubble_in_hex = custom_bubble_in.and_then(parse_hex_rgb).unwrap_or(0x222226);
+            let bubble_in_hex = colors.bubble_in.and_then(parse_hex_rgb).unwrap_or(0x222226);
+            let attachment_hex = colors
+                .attachment
+                .and_then(parse_hex_rgb)
+                .unwrap_or(0x27272b);
             let (accent_text, _) = contrast_text_for(accent_hex);
             let (bubble_out_text, bubble_out_muted) = contrast_text_for(bubble_out_hex);
             let (bubble_in_text, bubble_in_muted) = contrast_text_for(bubble_in_hex);
+            let (attachment_text, attachment_muted) = contrast_text_for(attachment_hex);
 
             Self {
                 metrics: Default::default(),
@@ -77,6 +131,9 @@ impl Palette {
                 bubble_in: rgb(bubble_in_hex),
                 bubble_in_text,
                 bubble_in_muted,
+                attachment_bg: rgb(attachment_hex),
+                attachment_text,
+                attachment_muted,
                 success: rgb(0x4fae4e),
                 danger: rgb(0xe53935),
                 badge_bg: rgb(0x35353c),
@@ -85,16 +142,23 @@ impl Palette {
                 accent_hex,
                 bubble_out_hex,
                 bubble_in_hex,
+                attachment_hex,
             }
         } else {
-            let accent_hex = custom_accent.and_then(parse_hex_rgb).unwrap_or(0x3390ec);
-            let bubble_out_hex = custom_bubble_out
+            let accent_hex = colors.accent.and_then(parse_hex_rgb).unwrap_or(0x3390ec);
+            let bubble_out_hex = colors
+                .bubble_out
                 .and_then(parse_hex_rgb)
                 .unwrap_or(0xeeffde);
-            let bubble_in_hex = custom_bubble_in.and_then(parse_hex_rgb).unwrap_or(0xffffff);
+            let bubble_in_hex = colors.bubble_in.and_then(parse_hex_rgb).unwrap_or(0xffffff);
+            let attachment_hex = colors
+                .attachment
+                .and_then(parse_hex_rgb)
+                .unwrap_or(0xf1f3f5);
             let (accent_text, _) = contrast_text_for(accent_hex);
             let (bubble_out_text, bubble_out_muted) = contrast_text_for(bubble_out_hex);
             let (bubble_in_text, bubble_in_muted) = contrast_text_for(bubble_in_hex);
+            let (attachment_text, attachment_muted) = contrast_text_for(attachment_hex);
 
             Self {
                 metrics: Default::default(),
@@ -117,6 +181,9 @@ impl Palette {
                 bubble_in: rgb(bubble_in_hex),
                 bubble_in_text,
                 bubble_in_muted,
+                attachment_bg: rgb(attachment_hex),
+                attachment_text,
+                attachment_muted,
                 success: rgb(0x22a854),
                 danger: rgb(0xdc2626),
                 badge_bg: rgb(0xe3f2fd),
@@ -125,6 +192,7 @@ impl Palette {
                 accent_hex,
                 bubble_out_hex,
                 bubble_in_hex,
+                attachment_hex,
             }
         }
     }
@@ -218,7 +286,7 @@ mod tests {
 
     #[test]
     fn only_system_theme_follows_desktop_changes() {
-        let background = |pref, dark| Palette::resolve(pref, dark, None, None, None).chat_bg;
+        let background = |pref, dark| Palette::resolve(pref, dark, CustomColors::default()).chat_bg;
         for dark in [false, true] {
             assert_eq!(background(ThemePref::Dark, dark), rgb(0x1c1c20));
             assert_eq!(background(ThemePref::Light, dark), rgb(0xe7ebf0));
@@ -234,5 +302,23 @@ mod tests {
                 )
             );
         }
+        let custom = Palette::resolve(
+            ThemePref::Dark,
+            true,
+            CustomColors {
+                attachment: Some("#112233"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(custom.attachment_hex, 0x112233);
+        let mat = Palette::resolve(
+            ThemePref::Dark,
+            true,
+            CustomColors {
+                material_seed: Some(0x2e7d32),
+                ..Default::default()
+            },
+        );
+        assert_ne!(mat.bg, rgb(0x141416));
     }
 }

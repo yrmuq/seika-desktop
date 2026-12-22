@@ -37,6 +37,7 @@ struct Style {
     indent: u8,
     heading: u8,
     code: bool,
+    inline_code: bool,
     literal: bool,
     size: Option<u8>,
 }
@@ -269,7 +270,7 @@ impl Document {
             }
             "code" | "kbd" | "samp" => {
                 style.literal = true;
-                style.highlight.background_color = Some(gpui::rgba(0x80808045).into())
+                style.inline_code = true;
             }
             "pre" => {
                 self.code(el, style);
@@ -525,7 +526,8 @@ impl SeikaApp {
                 id,
                 url.clone(),
                 Some(links::label(raw, url)),
-                fg,
+                pal.attachment_bg,
+                pal.attachment_text,
                 cx,
             ));
         }
@@ -565,13 +567,40 @@ impl SeikaApp {
                 if style.spoiler && !self.rich.shown.contains(&(id, i, range.start)) {
                     text.push_str(self.i18n.t(151));
                     h = HighlightStyle {
-                        background_color: Some(pal.surface_alt.into()),
-                        color: Some(pal.text.into()),
+                        background_color: Some(pal.attachment_bg.into()),
+                        color: Some(pal.attachment_text.into()),
                         ..Default::default()
                     };
                     actions.push((range.start, None));
                     ranges.push(start..text.len());
                 } else {
+                    if style.inline_code && !first.code {
+                        h.background_color = Some(pal.attachment_bg.into());
+                        h.color = Some(pal.attachment_text.into());
+                    } else if first.code
+                        && let Some(c) = h.color
+                        && {
+                            let r = ((pal.attachment_hex >> 16) & 0xff) as f32 / 255.0;
+                            let g = ((pal.attachment_hex >> 8) & 0xff) as f32 / 255.0;
+                            let b = (pal.attachment_hex & 0xff) as f32 / 255.0;
+                            0.2126 * r + 0.7152 * g + 0.0722 * b > 0.58
+                        }
+                    {
+                        let rgba = Rgba::from(c);
+                        let lum = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
+                        if lum > 0.45 {
+                            let scale = 0.36 / lum;
+                            h.color = Some(
+                                Rgba {
+                                    r: (rgba.r * scale).clamp(0.0, 1.0),
+                                    g: (rgba.g * scale).clamp(0.0, 1.0),
+                                    b: (rgba.b * scale).clamp(0.0, 1.0),
+                                    a: rgba.a,
+                                }
+                                .into(),
+                            );
+                        }
+                    }
                     let raw = &line.text[range.clone()];
                     if let Some(url) = &style.link
                         && !style.literal
@@ -591,7 +620,7 @@ impl SeikaApp {
                             icon,
                         });
                         originals.push((start..text.len(), raw.to_owned()));
-                        h.color = Some(fg.into());
+                        h.color = Some(pal.attachment_text.into());
                         h.background_color = None;
                     } else {
                         text.push_str(raw);
@@ -644,7 +673,7 @@ impl SeikaApp {
                 links: originals,
                 layout: layout.clone(),
             });
-            let block = links::badges(div(), layout.clone(), badges, fg, size)
+            let block = links::badges(div(), layout.clone(), badges, pal.attachment_bg, size)
                 .cursor_text()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -665,14 +694,24 @@ impl SeikaApp {
                 )
                 .max_w(px(532.))
                 .text_size(px(size))
-                .pl(px(f32::from(first.indent.min(8)) * 12.))
-                .when(first.quote, |el| el.border_l_2().border_color(fg))
+                .when(!first.quote, |el| {
+                    el.pl(px(f32::from(first.indent.min(8)) * 12.))
+                })
+                .when(first.quote, |el| {
+                    el.bg(pal.attachment_bg)
+                        .text_color(pal.attachment_text)
+                        .rounded(px(8.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .border_l_2()
+                        .border_color(pal.accent)
+                })
                 .when(line.table, |el| el.border_b_1().border_color(pal.border))
                 .when(first.code, |el| {
                     el.font_family("monospace")
-                        .bg(rgb(0x2b303b))
-                        .text_color(rgb(0xc0c5ce))
-                        .rounded(px(6.))
+                        .bg(pal.attachment_bg)
+                        .text_color(pal.attachment_text)
+                        .rounded(px(8.))
                         .p(px(8.))
                 });
             if ranges.is_empty() {
@@ -704,7 +743,14 @@ impl SeikaApp {
             }
         }
         if let Some((url, _)) = single {
-            body = body.children(self.link_card(id, url.clone(), None, fg, cx));
+            body = body.children(self.link_card(
+                id,
+                url.clone(),
+                None,
+                pal.attachment_bg,
+                pal.attachment_text,
+                cx,
+            ));
         }
         self.chat.rows.borrow_mut().insert(id, rows);
         body

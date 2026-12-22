@@ -1,6 +1,7 @@
 mod app;
 mod kde_badge;
 mod links;
+mod material;
 mod metrics;
 mod pip;
 mod preview;

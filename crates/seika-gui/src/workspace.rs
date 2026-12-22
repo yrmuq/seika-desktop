@@ -2816,20 +2816,22 @@ impl SeikaApp {
             if let Some(target) = msg.reply_to {
                 let quote = div()
                     .id(SharedString::from(format!("reply-{message_id}")))
+                    .rounded(px(8.))
+                    .bg(pal.attachment_bg)
                     .border_l_2()
-                    .border_color(bubble_text_color)
-                    .pl(px(8.))
-                    .py(px(2.))
+                    .border_color(pal.accent)
+                    .px(px(10.))
+                    .py(px(6.))
                     .max_w(px(410.))
                     .text_size(px(pal.metrics.get(Metric::Preview)))
-                    .text_color(bubble_muted_color);
+                    .text_color(pal.attachment_muted);
                 bubble = bubble.child(if let Some(q) = &msg.quote {
                     quote
                         .cursor_pointer()
                         .child(
                             div()
                                 .truncate()
-                                .text_color(bubble_text_color)
+                                .text_color(pal.attachment_text)
                                 .child(q.name.clone()),
                         )
                         .child(div().truncate().child(q.text.clone()))
@@ -2868,11 +2870,19 @@ impl SeikaApp {
                     continue;
                 }
                 if cfg!(feature = "livekit-rtc") && crate::app::voice::is_voice(&att.filename) {
-                    bubble = bubble.child(self.voice_player(
-                        crate::app::chat::File::Remote(att.clone()),
-                        bubble_text_color,
-                        cx,
-                    ));
+                    bubble = bubble.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(10.0))
+                            .bg(pal.attachment_bg)
+                            .text_color(pal.attachment_text)
+                            .child(self.voice_player(
+                                crate::app::chat::File::Remote(att.clone()),
+                                pal.attachment_text,
+                                cx,
+                            )),
+                    );
                     continue;
                 }
                 let pending = self.downloading(att.id);
@@ -2895,15 +2905,15 @@ impl SeikaApp {
                             this.save_attachment(&attachment);
                             cx.notify();
                         }))
-                        .child(render_file_icon(true, pal.text));
+                        .child(render_file_icon(true, pal.attachment_text));
                 }
                 bubble = bubble.child(
                     div()
                         .px(px(12.0))
                         .py(px(8.0))
                         .rounded(px(10.0))
-                        .bg(pal.surface_alt)
-                        .text_color(pal.text)
+                        .bg(pal.attachment_bg)
+                        .text_color(pal.attachment_text)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -2915,7 +2925,7 @@ impl SeikaApp {
                                 .flex_col()
                                 .items_center()
                                 .gap(px(5.0))
-                                .child(render_file_icon(false, pal.text))
+                                .child(render_file_icon(false, pal.attachment_text))
                                 .child(
                                     filename_label(&att.filename)
                                         .max_w(px(220.0))
@@ -2932,7 +2942,7 @@ impl SeikaApp {
                                 .child(
                                     div()
                                         .text_size(px(pal.metrics.get(Metric::Bytes)))
-                                        .text_color(pal.muted)
+                                        .text_color(pal.attachment_muted)
                                         .child(format_bytes(att.size_bytes)),
                                 )
                                 .child(download),
@@ -2952,11 +2962,11 @@ impl SeikaApp {
                     let bg = match b.style.as_str() {
                         "primary" => pal.accent,
                         "danger" => pal.danger,
-                        _ => pal.surface_alt,
+                        _ => pal.attachment_bg,
                     };
                     let fg = match b.style.as_str() {
                         "primary" | "danger" => pal.accent_text,
-                        _ => pal.text,
+                        _ => pal.attachment_text,
                     };
                     btn_row = btn_row.child(
                         div()
@@ -5842,6 +5852,8 @@ impl SeikaApp {
                         this.adjust_camera(false);
                     } else if id == "auto-pip" {
                         this.config.auto_pip = !on;
+                    } else if id == "material-you" {
+                        this.toggle_material_you(!on);
                     } else {
                         this.config.external_images = !on;
                         this.previews.clear(&mut this.retired_images);
@@ -6216,7 +6228,7 @@ impl SeikaApp {
             theme_control = theme_control.child(dropdown(menu, 226.));
         }
 
-        div()
+        let mut rows = div()
             .flex()
             .flex_col()
             .gap(px(18.0))
@@ -6227,52 +6239,118 @@ impl SeikaApp {
             ))
             .child(div().h(px(1.0)).bg(pal.border))
             .child(render_settings_row(
-                self.i18n.t(94).to_string(),
-                self.render_color_setting_control(
-                    "color-swatch-accent",
-                    "color-hex-accent",
-                    ColorTarget::Accent,
-                    pal.accent,
-                    pal.accent_hex,
-                    &self.accent_hex_input,
-                    ActiveField::ColorAccentHex,
-                    pal,
-                    cx,
-                ),
+                self.i18n.t(367).to_string(),
+                self.preference_toggle("material-you", self.config.material_you, pal, cx),
                 pal,
-            ))
-            .child(div().h(px(1.0)).bg(pal.border))
-            .child(render_settings_row(
-                self.i18n.t(95).to_string(),
-                self.render_color_setting_control(
-                    "color-swatch-bubble-out",
-                    "color-hex-bubble-out",
-                    ColorTarget::BubbleOut,
-                    pal.bubble_out,
-                    pal.bubble_out_hex,
-                    &self.bubble_out_hex_input,
-                    ActiveField::ColorBubbleOutHex,
+            ));
+
+        if self.config.material_you {
+            if self.material.probed && !self.material.auto_detected {
+                rows = rows
+                    .child(div().h(px(1.0)).bg(pal.border))
+                    .child(render_settings_row(
+                        self.i18n.t(368).to_string(),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(28.0))
+                                    .rounded_full()
+                                    .bg(pal.accent)
+                                    .border_2()
+                                    .border_color(pal.divider),
+                            )
+                            .child(
+                                div()
+                                    .id("material-upload-wallpaper")
+                                    .px(px(16.0))
+                                    .py(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent)
+                                    .text_color(pal.accent_text)
+                                    .text_size(px(pal.metrics.get(Metric::Action)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_material_wallpaper();
+                                        cx.notify();
+                                    }))
+                                    .child(self.i18n.t(369).to_string()),
+                            ),
+                        pal,
+                    ));
+            }
+        } else {
+            rows = rows
+                .child(div().h(px(1.0)).bg(pal.border))
+                .child(render_settings_row(
+                    self.i18n.t(94).to_string(),
+                    self.render_color_setting_control(
+                        "color-swatch-accent",
+                        "color-hex-accent",
+                        ColorTarget::Accent,
+                        pal.accent,
+                        pal.accent_hex,
+                        &self.accent_hex_input,
+                        ActiveField::ColorAccentHex,
+                        pal,
+                        cx,
+                    ),
                     pal,
-                    cx,
-                ),
-                pal,
-            ))
-            .child(div().h(px(1.0)).bg(pal.border))
-            .child(render_settings_row(
-                self.i18n.t(96).to_string(),
-                self.render_color_setting_control(
-                    "color-swatch-bubble-in",
-                    "color-hex-bubble-in",
-                    ColorTarget::BubbleIn,
-                    pal.bubble_in,
-                    pal.bubble_in_hex,
-                    &self.bubble_in_hex_input,
-                    ActiveField::ColorBubbleInHex,
+                ))
+                .child(div().h(px(1.0)).bg(pal.border))
+                .child(render_settings_row(
+                    self.i18n.t(95).to_string(),
+                    self.render_color_setting_control(
+                        "color-swatch-bubble-out",
+                        "color-hex-bubble-out",
+                        ColorTarget::BubbleOut,
+                        pal.bubble_out,
+                        pal.bubble_out_hex,
+                        &self.bubble_out_hex_input,
+                        ActiveField::ColorBubbleOutHex,
+                        pal,
+                        cx,
+                    ),
                     pal,
-                    cx,
-                ),
-                pal,
-            ))
+                ))
+                .child(div().h(px(1.0)).bg(pal.border))
+                .child(render_settings_row(
+                    self.i18n.t(96).to_string(),
+                    self.render_color_setting_control(
+                        "color-swatch-bubble-in",
+                        "color-hex-bubble-in",
+                        ColorTarget::BubbleIn,
+                        pal.bubble_in,
+                        pal.bubble_in_hex,
+                        &self.bubble_in_hex_input,
+                        ActiveField::ColorBubbleInHex,
+                        pal,
+                        cx,
+                    ),
+                    pal,
+                ))
+                .child(div().h(px(1.0)).bg(pal.border))
+                .child(render_settings_row(
+                    self.i18n.t(366).to_string(),
+                    self.render_color_setting_control(
+                        "color-swatch-attachment",
+                        "color-hex-attachment",
+                        ColorTarget::Attachment,
+                        pal.attachment_bg,
+                        pal.attachment_hex,
+                        &self.attachment_hex_input,
+                        ActiveField::ColorAttachmentHex,
+                        pal,
+                        cx,
+                    ),
+                    pal,
+                ));
+        }
+
+        rows
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6389,6 +6467,7 @@ impl SeikaApp {
             ColorTarget::Accent => self.i18n.t(94).to_string(),
             ColorTarget::BubbleOut => self.i18n.t(95).to_string(),
             ColorTarget::BubbleIn => self.i18n.t(96).to_string(),
+            ColorTarget::Attachment => self.i18n.t(366).to_string(),
         };
         let cur_hex = hsv_to_rgb_u32(
             self.color_picker_h,

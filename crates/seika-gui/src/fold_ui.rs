@@ -1884,7 +1884,7 @@ impl SeikaApp {
             .max_w(px(320.0))
             .p(px(10.0))
             .rounded(px(12.0))
-            .bg(pal.surface)
+            .bg(pal.attachment_bg)
             .border_1()
             .border_color(pal.border)
             .flex()
@@ -1901,14 +1901,14 @@ impl SeikaApp {
                         div()
                             .truncate()
                             .text_size(px(pal.metrics.get(Metric::People)))
-                            .text_color(pal.text)
+                            .text_color(pal.attachment_text)
                             .child(name),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_size(px(pal.metrics.get(Metric::Preview)))
-                            .text_color(pal.muted)
+                            .text_color(pal.attachment_muted)
                             .child(subtitle),
                     ),
             );

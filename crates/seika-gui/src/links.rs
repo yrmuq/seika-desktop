@@ -320,7 +320,7 @@ pub(crate) fn badges(
     block: Div,
     layout: TextLayout,
     badges: Vec<Badge>,
-    fg: Rgba,
+    bg: Rgba,
     font: f32,
 ) -> Div {
     if badges.is_empty() {
@@ -361,7 +361,7 @@ pub(crate) fn badges(
                         let rect =
                             Bounds::new(point(left, y + px(1.)), size(right - left, line - px(2.)));
                         if right > left {
-                            window.paint_quad(fill(rect, fg.opacity(0.13)).corner_radii(px(5.)));
+                            window.paint_quad(fill(rect, bg).corner_radii(px(6.)));
                         }
                         y += line;
                     }
@@ -387,6 +387,7 @@ impl SeikaApp {
         id: uuid::Uuid,
         url: Url,
         domain: Option<String>,
+        bg: Rgba,
         fg: Rgba,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
@@ -432,8 +433,8 @@ impl SeikaApp {
                 .py(px(5.))
                 .rounded_b(px(8.))
                 .when(!has_image, |d| d.rounded_t(px(8.)))
-                .bg(fg.opacity(0.12))
-                .hover(move |d| d.bg(fg.opacity(0.2)))
+                .bg(bg)
+                .hover(move |d| d.bg(bg.opacity(0.85)))
                 .cursor_pointer()
                 .on_click(move |_, _, cx| cx.open_url(target.as_str()));
             if let Some(icon) = media.as_ref().and_then(|v| v.icon.clone()) {

@@ -36,7 +36,9 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 use uuid::Uuid;
 
 use crate::APP_ICON_PNG;
-use crate::theme::{Palette, format_hex_rgb, hsv_to_rgb_u32, parse_hex_rgb, rgb_u32_to_hsv};
+use crate::theme::{
+    CustomColors, Palette, format_hex_rgb, hsv_to_rgb_u32, parse_hex_rgb, rgb_u32_to_hsv,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ActiveField {
@@ -65,6 +67,7 @@ pub(crate) enum ActiveField {
     ColorAccentHex,
     ColorBubbleOutHex,
     ColorBubbleInHex,
+    ColorAttachmentHex,
     ColorPickerHex,
 }
 
@@ -99,6 +102,7 @@ pub(crate) enum ColorTarget {
     Accent,
     BubbleOut,
     BubbleIn,
+    Attachment,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +329,9 @@ pub struct SeikaApp {
     pub(crate) accent_hex_input: String,
     pub(crate) bubble_out_hex_input: String,
     pub(crate) bubble_in_hex_input: String,
+    pub(crate) attachment_hex_input: String,
+    pub(crate) material: crate::material::MaterialState,
+    pub(crate) last_system_dark: bool,
     pub(crate) color_picker_target: Option<ColorTarget>,
     pub(crate) color_picker_h: f32,
     pub(crate) color_picker_s: f32,
@@ -517,6 +524,7 @@ impl SeikaApp {
         .detach();
 
         cx.on_release(|app, _| app.save_chat()).detach();
+        let saved_material_seed = config.material_seed.as_deref().and_then(parse_hex_rgb);
         let app_init = Self {
             fold: motion::FoldUi::default(),
             phone: Default::default(),
@@ -584,6 +592,9 @@ impl SeikaApp {
             accent_hex_input: String::new(),
             bubble_out_hex_input: String::new(),
             bubble_in_hex_input: String::new(),
+            attachment_hex_input: String::new(),
+            material: crate::material::MaterialState::with_saved_seed(saved_material_seed),
+            last_system_dark: true,
             color_picker_target: None,
             color_picker_h: 210.0,
             color_picker_s: 0.6,
@@ -739,6 +750,14 @@ impl SeikaApp {
     fn poll_live_state(&mut self) -> bool {
         let media_loaded = self.previews.poll() | self.rich.poll();
         let mut changed = media_loaded;
+        let dark = self.effective_dark(self.last_system_dark);
+        let (mat_changed, uploaded_seed) =
+            self.material.poll(self.config.material_you, dark, &self.rt);
+        if let Some(seed) = uploaded_seed {
+            self.config.material_seed = Some(format_hex_rgb(seed));
+            let _ = self.config.save();
+        }
+        changed |= mat_changed;
         if media_loaded && self.selected_chat_id.is_some() && !self.chat.away {
             self.chat.restore = true;
         }
@@ -1365,20 +1384,64 @@ impl SeikaApp {
         let _ = self.config.save();
     }
 
+    pub(crate) fn effective_dark(&self, system_dark: bool) -> bool {
+        match self.config.theme {
+            ThemePref::Dark => true,
+            ThemePref::Light => false,
+            ThemePref::System => system_dark,
+        }
+    }
+
+    pub(crate) fn resolve_palette(&self, system_dark: bool) -> Palette {
+        let material_seed = if self.config.material_you {
+            Some(
+                self.material
+                    .active_seed
+                    .or_else(|| self.config.material_seed.as_deref().and_then(parse_hex_rgb))
+                    .unwrap_or(crate::material::DEFAULT_SEED),
+            )
+        } else {
+            None
+        };
+        Palette::resolve(
+            self.config.theme,
+            system_dark,
+            CustomColors {
+                accent: self.config.accent_color.as_deref(),
+                bubble_out: self.config.bubble_out_color.as_deref(),
+                bubble_in: self.config.bubble_in_color.as_deref(),
+                attachment: self.config.attachment_color.as_deref(),
+                material_seed,
+            },
+        )
+    }
+
     pub(crate) fn set_theme(&mut self, pref: ThemePref, system_dark: bool) {
         self.config.theme = pref;
         let _ = self.config.save();
+        if self.config.material_you {
+            self.material.invalidate_probe();
+        }
         self.refresh_theme_inputs(system_dark);
     }
 
+    pub(crate) fn toggle_material_you(&mut self, on: bool) {
+        self.config.material_you = on;
+        if on {
+            self.color_picker_target = None;
+            self.material.invalidate_probe();
+            let dark = self.effective_dark(self.last_system_dark);
+            let _ = self.material.poll(true, dark, &self.rt);
+        }
+        let _ = self.config.save();
+    }
+
+    pub(crate) fn pick_material_wallpaper(&mut self) {
+        self.material.start_upload(&self.rt);
+    }
+
     fn refresh_theme_inputs(&mut self, system_dark: bool) {
-        let pal = Palette::resolve(
-            self.config.theme,
-            system_dark,
-            self.config.accent_color.as_deref(),
-            self.config.bubble_out_color.as_deref(),
-            self.config.bubble_in_color.as_deref(),
-        );
+        let pal = self.resolve_palette(system_dark);
         if self.config.accent_color.is_none() {
             self.accent_hex_input = format_hex_rgb(pal.accent_hex);
         }
@@ -1387,6 +1450,9 @@ impl SeikaApp {
         }
         if self.config.bubble_in_color.is_none() {
             self.bubble_in_hex_input = format_hex_rgb(pal.bubble_in_hex);
+        }
+        if self.config.attachment_color.is_none() {
+            self.attachment_hex_input = format_hex_rgb(pal.attachment_hex);
         }
     }
 
@@ -1700,6 +1766,7 @@ impl SeikaApp {
         self.accent_hex_input = format_hex_rgb(pal.accent_hex);
         self.bubble_out_hex_input = format_hex_rgb(pal.bubble_out_hex);
         self.bubble_in_hex_input = format_hex_rgb(pal.bubble_in_hex);
+        self.attachment_hex_input = format_hex_rgb(pal.attachment_hex);
         self.prefs.focused = true;
     }
 
@@ -1753,6 +1820,12 @@ impl SeikaApp {
                 self.config.bubble_in_color = formatted.clone();
                 if let Some(s) = formatted {
                     self.bubble_in_hex_input = s;
+                }
+            }
+            ColorTarget::Attachment => {
+                self.config.attachment_color = formatted.clone();
+                if let Some(s) = formatted {
+                    self.attachment_hex_input = s;
                 }
             }
         }
@@ -1907,6 +1980,16 @@ impl SeikaApp {
                     let _ = self.config.save();
                 } else if let Some(hex) = parse_hex_rgb(&raw) {
                     self.config.bubble_in_color = Some(format_hex_rgb(hex));
+                    let _ = self.config.save();
+                }
+            }
+            ActiveField::ColorAttachmentHex => {
+                let raw = self.attachment_hex_input.trim().to_string();
+                if raw.is_empty() {
+                    self.config.attachment_color = None;
+                    let _ = self.config.save();
+                } else if let Some(hex) = parse_hex_rgb(&raw) {
+                    self.config.attachment_color = Some(format_hex_rgb(hex));
                     let _ = self.config.save();
                 }
             }
@@ -2230,6 +2313,7 @@ impl SeikaApp {
             ActiveField::ColorAccentHex => Some(&self.accent_hex_input),
             ActiveField::ColorBubbleOutHex => Some(&self.bubble_out_hex_input),
             ActiveField::ColorBubbleInHex => Some(&self.bubble_in_hex_input),
+            ActiveField::ColorAttachmentHex => Some(&self.attachment_hex_input),
             ActiveField::ColorPickerHex => Some(&self.color_picker_hex_input),
             ActiveField::Number(key) => self.numbers.get(&key).map(String::as_str),
             ActiveField::None => None,
@@ -2490,6 +2574,7 @@ impl SeikaApp {
                     | ActiveField::ColorAccentHex
                     | ActiveField::ColorBubbleOutHex
                     | ActiveField::ColorBubbleInHex
+                    | ActiveField::ColorAttachmentHex
                     | ActiveField::ColorPickerHex
             );
         }
@@ -2679,6 +2764,7 @@ impl SeikaApp {
             ActiveField::ColorAccentHex => Some(&self.accent_hex_input),
             ActiveField::ColorBubbleOutHex => Some(&self.bubble_out_hex_input),
             ActiveField::ColorBubbleInHex => Some(&self.bubble_in_hex_input),
+            ActiveField::ColorAttachmentHex => Some(&self.attachment_hex_input),
             ActiveField::ColorPickerHex => Some(&self.color_picker_hex_input),
             ActiveField::Number(key) => self.numbers.get(&key).map(String::as_str),
             ActiveField::None => None,
@@ -2713,6 +2799,7 @@ impl SeikaApp {
             ActiveField::ColorAccentHex => Some(&mut self.accent_hex_input),
             ActiveField::ColorBubbleOutHex => Some(&mut self.bubble_out_hex_input),
             ActiveField::ColorBubbleInHex => Some(&mut self.bubble_in_hex_input),
+            ActiveField::ColorAttachmentHex => Some(&mut self.attachment_hex_input),
             ActiveField::ColorPickerHex => Some(&mut self.color_picker_hex_input),
             ActiveField::Number(key) => self.numbers.get_mut(&key),
             ActiveField::None => None,
@@ -5036,6 +5123,10 @@ impl SeikaApp {
 
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_system_dark = matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        );
         if self.any_animating() && !self.fold.anim_loop_running {
             self.ensure_anim_loop(cx);
         }
@@ -5084,13 +5175,7 @@ impl SeikaApp {
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
         );
-        let pal = Palette::resolve(
-            self.config.theme,
-            system_dark,
-            self.config.accent_color.as_deref(),
-            self.config.bubble_out_color.as_deref(),
-            self.config.bubble_in_color.as_deref(),
-        );
+        let pal = self.resolve_palette(system_dark);
 
         let mut pal = pal;
         pal.metrics = self.metrics;

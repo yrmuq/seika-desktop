@@ -100,6 +100,12 @@ pub struct AppConfig {
     #[serde(default)]
     pub bubble_in_color: Option<String>,
     #[serde(default)]
+    pub attachment_color: Option<String>,
+    #[serde(default)]
+    pub material_you: bool,
+    #[serde(default)]
+    pub material_seed: Option<String>,
+    #[serde(default)]
     pub saved_username: String,
     #[serde(default)]
     pub refresh_token: Option<String>,
@@ -186,6 +192,9 @@ impl Default for AppConfig {
             accent_color: None,
             bubble_out_color: None,
             bubble_in_color: None,
+            attachment_color: None,
+            material_you: false,
+            material_seed: None,
             saved_username: String::new(),
             refresh_token: None,
             accounts: vec![],

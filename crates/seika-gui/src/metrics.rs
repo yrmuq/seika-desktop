@@ -14,7 +14,7 @@ macro_rules! metrics {
     }
 }
 metrics! {
-SettingsWidth => ("settings_width",620,540,1800,160),
+SettingsWidth => ("settings_width",690,540,1800,160),
 SettingsHeight => ("settings_height",640,300,1400,161),
 SelfAvatar => ("self_avatar",32,20,48,162),
 TabsHeight => ("tabs_height",44,32,88,339),
