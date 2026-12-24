@@ -12,9 +12,9 @@ use ego_tree::NodeRef;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
-    InteractiveText, IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Rgba, SharedString,
-    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, UnderlineStyle, canvas,
-    div, point, px, rgb,
+    InteractiveText, IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Rgba,
+    SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText,
+    UnderlineStyle, canvas, div, point, px, rgb,
 };
 use pulldown_cmark::{Event, Options, Parser, TagEnd, html};
 use scraper::{ElementRef, Html, Node};
