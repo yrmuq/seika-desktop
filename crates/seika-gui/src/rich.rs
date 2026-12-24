@@ -1,18 +1,20 @@
-//! Markdown and [spoiler] rendering. Raw HTML is escaped as literal text so only
-//! Markdown and single-level [spoiler] blocks format messages.
+//! Markdown, [spoiler], and [box] rendering. Raw HTML is escaped as literal text so only
+//! Markdown, single-level [spoiler] blocks, and [box]...[/box] / [box]...[/hide] work.
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     ops::Range,
     sync::LazyLock,
+    time::{Duration, Instant},
 };
 
 use ego_tree::NodeRef;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement, InteractiveText,
-    MouseButton, MouseDownEvent, ParentElement, Rgba, SharedString, StatefulInteractiveElement,
-    StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, px, rgb,
+    ClipboardItem, Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
+    InteractiveText, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Rgba, SharedString,
+    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, UnderlineStyle, canvas,
+    div, point, px, rgb,
 };
 use pulldown_cmark::{Event, Options, Parser, TagEnd, html};
 use scraper::{ElementRef, Html, Node};
@@ -45,6 +47,7 @@ struct Line {
     spans: Vec<(Range<usize>, Style)>,
     image: Option<(url::Url, String)>,
     collapsible: Option<(Option<String>, Vec<Line>)>,
+    copy_box: Option<(String, bool)>,
     rule: bool,
     table: bool,
 }
@@ -285,6 +288,46 @@ enum Segment<'a> {
         title: Option<String>,
         body: &'a str,
     },
+    CopyBox {
+        body: &'a str,
+        hidden: bool,
+    },
+}
+
+fn find_box_close(src: &str, from: usize) -> Option<(usize, usize, bool)> {
+    let bytes = src.as_bytes();
+    let close_box = b"[/box]";
+    let close_hide = b"[/hide]";
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if i + close_box.len() <= bytes.len()
+                && bytes[i..i + close_box.len()].eq_ignore_ascii_case(close_box)
+            {
+                return Some((i, i + close_box.len(), false));
+            }
+            if i + close_hide.len() <= bytes.len()
+                && bytes[i..i + close_hide.len()].eq_ignore_ascii_case(close_hide)
+            {
+                return Some((i, i + close_hide.len(), true));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn mask_text(src: &str) -> String {
+    src.split('\n')
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                "•".repeat(line.chars().count().clamp(8, 16))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn match_spoiler_open(src: &str, start: usize) -> Option<(Option<String>, usize)> {
@@ -338,8 +381,9 @@ fn find_spoiler_close(src: &str, from: usize) -> Option<usize> {
     None
 }
 
-fn split_spoilers(src: &str) -> Vec<Segment<'_>> {
+fn split_segments(src: &str, allow_spoilers: bool) -> Vec<Segment<'_>> {
     let bytes = src.as_bytes();
+    let box_open = b"[box]";
     let mut out = Vec::new();
     let mut last = 0;
     let mut i = 0;
@@ -356,22 +400,37 @@ fn split_spoilers(src: &str) -> Vec<Segment<'_>> {
             i += 1;
             continue;
         }
-        if !in_fence
-            && !in_inline
-            && bytes[i] == b'['
-            && let Some((title, body_start)) = match_spoiler_open(src, i)
-            && let Some(close_at) = find_spoiler_close(src, body_start)
-        {
-            if i > last {
-                out.push(Segment::Markdown(&src[last..i]));
+        if !in_fence && !in_inline && bytes[i] == b'[' {
+            if i + box_open.len() <= bytes.len()
+                && bytes[i..i + box_open.len()].eq_ignore_ascii_case(box_open)
+                && let Some((close_at, next_i, hidden)) = find_box_close(src, i + box_open.len())
+            {
+                if i > last {
+                    out.push(Segment::Markdown(&src[last..i]));
+                }
+                out.push(Segment::CopyBox {
+                    body: src[i + box_open.len()..close_at].trim_matches(['\r', '\n']),
+                    hidden,
+                });
+                i = next_i;
+                last = i;
+                continue;
             }
-            out.push(Segment::Spoiler {
-                title,
-                body: src[body_start..close_at].trim(),
-            });
-            i = close_at + "[/spoiler]".len();
-            last = i;
-            continue;
+            if allow_spoilers
+                && let Some((title, body_start)) = match_spoiler_open(src, i)
+                && let Some(close_at) = find_spoiler_close(src, body_start)
+            {
+                if i > last {
+                    out.push(Segment::Markdown(&src[last..i]));
+                }
+                out.push(Segment::Spoiler {
+                    title,
+                    body: src[body_start..close_at].trim(),
+                });
+                i = close_at + "[/spoiler]".len();
+                last = i;
+                continue;
+            }
         }
         i += 1;
     }
@@ -421,7 +480,11 @@ fn parse_markdown(src: &str) -> Vec<Line> {
 }
 
 fn parse(src: &str) -> Vec<Line> {
-    let segments = split_spoilers(src);
+    parse_with_spoilers(src, true)
+}
+
+fn parse_with_spoilers(src: &str, allow_spoilers: bool) -> Vec<Line> {
+    let segments = split_segments(src, allow_spoilers);
     if segments.len() == 1
         && let Segment::Markdown(chunk) = segments[0]
     {
@@ -433,7 +496,13 @@ fn parse(src: &str) -> Vec<Line> {
             Segment::Markdown(chunk) => rows.extend(parse_markdown(chunk)),
             Segment::Spoiler { title, body } => {
                 rows.push(Line {
-                    collapsible: Some((title, parse_markdown(body))),
+                    collapsible: Some((title, parse_with_spoilers(body, false))),
+                    ..Default::default()
+                });
+            }
+            Segment::CopyBox { body, hidden } => {
+                rows.push(Line {
+                    copy_box: Some((body.to_owned(), hidden)),
                     ..Default::default()
                 });
             }
@@ -442,7 +511,7 @@ fn parse(src: &str) -> Vec<Line> {
     rows
 }
 
-pub(crate) fn plain_preview(src: &str, spoiler_label: &str) -> String {
+pub(crate) fn plain_preview(src: &str, spoiler_label: &str, hidden_label: &str) -> String {
     let mut out = String::new();
     let options = Options::ENABLE_GFM
         | Options::ENABLE_TABLES
@@ -452,7 +521,7 @@ pub(crate) fn plain_preview(src: &str, spoiler_label: &str) -> String {
         | Options::ENABLE_DEFINITION_LIST
         | Options::ENABLE_SUPERSCRIPT
         | Options::ENABLE_SUBSCRIPT;
-    for seg in split_spoilers(src) {
+    for seg in split_segments(src, true) {
         match seg {
             Segment::Spoiler { title, .. } => {
                 let label = title
@@ -460,6 +529,12 @@ pub(crate) fn plain_preview(src: &str, spoiler_label: &str) -> String {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(spoiler_label);
                 out.push_str(label);
+            }
+            Segment::CopyBox { hidden: true, .. } => {
+                out.push_str(hidden_label);
+            }
+            Segment::CopyBox { body, .. } => {
+                out.push_str(body);
             }
             Segment::Markdown(chunk) => {
                 if chunk.trim().is_empty() {
@@ -507,7 +582,10 @@ pub(crate) fn plain_preview(src: &str, spoiler_label: &str) -> String {
 }
 
 fn single_link(rows: &[Line]) -> Option<(&url::Url, &str)> {
-    if rows.iter().any(|l| l.collapsible.is_some()) {
+    if rows
+        .iter()
+        .any(|l| l.collapsible.is_some() || l.copy_box.is_some())
+    {
         return None;
     }
     let mut links = rows.iter().flat_map(|line| {
@@ -551,6 +629,8 @@ struct Cached {
 pub(crate) struct Rich {
     cache: RefCell<HashMap<Uuid, Cached>>,
     shown: HashSet<(Uuid, usize)>,
+    revealed: HashSet<(Uuid, usize)>,
+    copied: HashMap<(Uuid, usize), Instant>,
 }
 impl Rich {
     pub fn trim(&mut self, max: usize) {
@@ -660,6 +740,46 @@ impl SeikaApp {
                     box_el = box_el.child(inner_div);
                 }
                 body = body.child(box_el);
+                continue;
+            }
+            if let Some((value, hidden)) = &line.copy_box {
+                let is_revealed = !hidden || self.rich.revealed.contains(&(id, i));
+                let display = if is_revealed {
+                    value.clone()
+                } else {
+                    mask_text(value)
+                };
+                let mut actions = div().flex().items_center().gap(px(2.)).flex_shrink_0();
+                if *hidden {
+                    actions = actions.child(self.render_eye_button(id, i, is_revealed, pal, cx));
+                }
+                actions = actions.child(self.render_copy_button(id, i, value.clone(), pal, cx));
+                body = body.child(
+                    div()
+                        .w_full()
+                        .rounded(px(8.))
+                        .bg(pal.attachment_bg)
+                        .text_color(pal.attachment_text)
+                        .border_1()
+                        .border_color(pal.border)
+                        .pl(px(10.))
+                        .pr(px(6.))
+                        .py(px(6.))
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .py(px(2.))
+                                .font_family("monospace")
+                                .text_size(px(pal.metrics.get(Metric::Code)))
+                                .child(display),
+                        )
+                        .child(actions),
+                );
                 continue;
             }
             let Some((_, first)) = line.spans.first() else {
@@ -779,6 +899,8 @@ impl SeikaApp {
                 links: originals,
                 layout: layout.clone(),
             });
+            let is_code = first.code;
+            let raw_code = is_code.then(|| line.text.trim_end_matches('\n').to_owned());
             let block = links::badges(div(), layout.clone(), badges, pal.attachment_bg, size)
                 .cursor_text()
                 .on_mouse_down(
@@ -813,34 +935,139 @@ impl SeikaApp {
                         .border_color(pal.accent)
                 })
                 .when(line.table, |el| el.border_b_1().border_color(pal.border))
-                .when(first.code, |el| {
+                .when(is_code, |el| {
                     el.font_family("monospace")
                         .bg(pal.attachment_bg)
                         .text_color(pal.attachment_text)
                         .rounded(px(8.))
                         .p(px(8.))
+                        .pr(px(34.))
+                        .w_full()
                 });
-            if ranges.is_empty() {
-                body = body.child(block.child(styled));
+            let block_el = if ranges.is_empty() {
+                block.child(styled).into_any_element()
             } else {
                 let this = cx.weak_entity();
-                body = body.child(block.child(
-                    InteractiveText::new(SharedString::from(key), styled).on_click(
-                        ranges,
-                        move |index, _, cx| {
-                            if this
-                                .upgrade()
-                                .is_none_or(|app| app.read(cx).chat.selected().is_some())
-                            {
-                                return;
-                            }
-                            cx.open_url(actions[index].as_str());
-                        },
-                    ),
-                ));
+                block
+                    .child(
+                        InteractiveText::new(SharedString::from(key), styled).on_click(
+                            ranges,
+                            move |index, _, cx| {
+                                if this
+                                    .upgrade()
+                                    .is_none_or(|app| app.read(cx).chat.selected().is_some())
+                                {
+                                    return;
+                                }
+                                cx.open_url(actions[index].as_str());
+                            },
+                        ),
+                    )
+                    .into_any_element()
+            };
+            if let Some(code_text) = raw_code {
+                body = body.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .max_w(px(532.))
+                        .child(block_el)
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(5.))
+                                .right(px(5.))
+                                .child(self.render_copy_button(id, i, code_text, pal, cx)),
+                        ),
+                );
+            } else {
+                body = body.child(block_el);
             }
         }
         (body, rows)
+    }
+
+    fn render_copy_button(
+        &self,
+        id: Uuid,
+        idx: usize,
+        value: String,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_copied = self
+            .rich
+            .copied
+            .get(&(id, idx))
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+        let icon_color = if is_copied {
+            pal.success
+        } else {
+            pal.attachment_text
+        };
+        div()
+            .id(SharedString::from(format!("rich-copy-{id}-{idx}")))
+            .w(px(24.))
+            .h(px(24.))
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.item_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+                app.rich.copied.insert((id, idx), Instant::now());
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1550))
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.rich
+                            .copied
+                            .retain(|_, t| t.elapsed() < Duration::from_millis(1500));
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.stop_propagation();
+            }))
+            .child(if is_copied {
+                render_rich_check_icon(icon_color).into_any_element()
+            } else {
+                render_rich_copy_icon(icon_color).into_any_element()
+            })
+    }
+
+    fn render_eye_button(
+        &self,
+        id: Uuid,
+        idx: usize,
+        revealed: bool,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!("rich-eye-{id}-{idx}")))
+            .w(px(24.))
+            .h(px(24.))
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.item_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |app, _, _, cx| {
+                if !app.rich.revealed.remove(&(id, idx)) {
+                    app.rich.revealed.insert((id, idx));
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }))
+            .child(render_rich_eye_icon(revealed, pal.attachment_text))
     }
 
     pub(crate) fn rich_message(
@@ -934,6 +1161,88 @@ impl SeikaApp {
         self.chat.rows.borrow_mut().insert(id, rows);
         body
     }
+}
+
+fn render_rich_copy_icon(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let mut back = PathBuilder::stroke(px(1.3));
+            back.move_to(point(px(x + 2.5), px(y + 9.5)));
+            back.line_to(point(px(x + 2.5), px(y + 2.5)));
+            back.line_to(point(px(x + 9.5), px(y + 2.5)));
+            if let Ok(path) = back.build() {
+                window.paint_path(path, color);
+            }
+            let mut front = PathBuilder::stroke(px(1.3));
+            front.move_to(point(px(x + 5.0), px(y + 5.0)));
+            front.line_to(point(px(x + 12.0), px(y + 5.0)));
+            front.line_to(point(px(x + 12.0), px(y + 12.0)));
+            front.line_to(point(px(x + 5.0), px(y + 12.0)));
+            front.close();
+            if let Ok(path) = front.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(14.))
+}
+
+fn render_rich_check_icon(color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let mut check = PathBuilder::stroke(px(1.6));
+            check.move_to(point(px(x + 2.5), px(y + 7.5)));
+            check.line_to(point(px(x + 5.8), px(y + 11.0)));
+            check.line_to(point(px(x + 11.8), px(y + 3.5)));
+            if let Ok(path) = check.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(14.))
+}
+
+fn render_rich_eye_icon(revealed: bool, color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let cy = y + 7.0;
+            let mut eye = PathBuilder::stroke(px(1.3));
+            eye.move_to(point(px(x + 1.5), px(cy)));
+            eye.line_to(point(px(x + 4.5), px(y + 3.5)));
+            eye.line_to(point(px(x + 9.5), px(y + 3.5)));
+            eye.line_to(point(px(x + 12.5), px(cy)));
+            eye.line_to(point(px(x + 9.5), px(y + 10.5)));
+            eye.line_to(point(px(x + 4.5), px(y + 10.5)));
+            eye.close();
+            if let Ok(path) = eye.build() {
+                window.paint_path(path, color);
+            }
+            let mut pupil = PathBuilder::stroke(px(1.5));
+            pupil.move_to(point(px(x + 6.2), px(cy)));
+            pupil.line_to(point(px(x + 7.8), px(cy)));
+            if let Ok(path) = pupil.build() {
+                window.paint_path(path, color);
+            }
+            if revealed {
+                let mut slash = PathBuilder::stroke(px(1.4));
+                slash.move_to(point(px(x + 2.5), px(y + 11.5)));
+                slash.line_to(point(px(x + 11.5), px(y + 2.5)));
+                if let Ok(path) = slash.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size(px(14.))
 }
 
 #[cfg(test)]
@@ -1046,20 +1355,50 @@ mod tests {
     #[test]
     fn plain_preview_strips_markdown_and_hides_spoilers() {
         assert_eq!(
-            plain_preview("**Жирный** и *курсив*, `код`.", "Спойлер"),
+            plain_preview("**Жирный** и *курсив*, `код`.", "Спойлер", "Скрыто"),
             "Жирный и курсив, код."
         );
         assert_eq!(
-            plain_preview("[ссылка](https://example.org)\nВторая строка", "Спойлер"),
+            plain_preview(
+                "[ссылка](https://example.org)\nВторая строка",
+                "Спойлер",
+                "Скрыто"
+            ),
             "ссылка\nВторая строка"
         );
         assert_eq!(
-            plain_preview("[spoiler=\"Лог\"]секрет[/spoiler]", "Спойлер"),
+            plain_preview("[spoiler=\"Лог\"]секрет[/spoiler]", "Спойлер", "Скрыто"),
             "Лог"
         );
         assert_eq!(
-            plain_preview("[spoiler]секрет[/spoiler]", "Спойлер"),
+            plain_preview("[spoiler]секрет[/spoiler]", "Спойлер", "Скрыто"),
             "Спойлер"
         );
+        assert_eq!(
+            plain_preview("[box]192.168.1.10[/box]", "Спойлер", "Скрыто"),
+            "192.168.1.10"
+        );
+        assert_eq!(
+            plain_preview("[box]sk-live-secret[/hide]", "Спойлер", "Скрыто"),
+            "Скрыто"
+        );
+    }
+
+    #[test]
+    fn box_and_hide_preserve_raw_multiline_text() {
+        let lines = parse(
+            "[box]\n**raw** line\n  indent\n[/box]\n[box]sec`ret[/hide]\n`[box]lit[/box]`",
+        );
+        assert_eq!(
+            lines[0].copy_box.as_ref(),
+            Some(&("**raw** line\n  indent".to_owned(), false))
+        );
+        assert_eq!(
+            lines[1].copy_box.as_ref(),
+            Some(&("sec`ret".to_owned(), true))
+        );
+        assert!(lines[2].copy_box.is_none());
+        assert!(lines[2].text.contains("[box]lit[/box]"));
+        assert!(mask_text("a\n\nb").starts_with("••••••••\n\n••••••••"));
     }
 }

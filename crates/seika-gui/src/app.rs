@@ -1485,7 +1485,8 @@ impl SeikaApp {
                     Some(t) => format!("{sender}: {t}"),
                     None => sender.to_string(),
                 };
-                let plain = crate::rich::plain_preview(&msg.body, self.i18n.t(151));
+                let plain =
+                    crate::rich::plain_preview(&msg.body, self.i18n.t(151), self.i18n.t(375));
                 let body = if !plain.trim().is_empty() {
                     plain
                 } else if let Some(t) = msg_title {

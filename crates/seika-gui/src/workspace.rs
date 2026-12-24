@@ -669,7 +669,7 @@ impl SeikaApp {
                 } else {
                     ""
                 });
-            crate::rich::plain_preview(raw, self.i18n.t(151))
+            crate::rich::plain_preview(raw, self.i18n.t(151), self.i18n.t(375))
         };
         let time_str = chat.last_message_at.map(format_hhmm).unwrap_or_default();
         let unread = chat.unread_count;
