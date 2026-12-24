@@ -525,8 +525,7 @@ impl SeikaApp {
         &self,
         id: Uuid,
         lines: &[Line],
-        bg: Rgba,
-        fg: Rgba,
+        (bg, fg): (Rgba, Rgba),
         has_single: bool,
         pal: Palette,
         cx: &mut Context<Self>,
@@ -589,8 +588,7 @@ impl SeikaApp {
                     let (inner_div, _) = self.render_lines(
                         sub_id,
                         inner_lines,
-                        pal.attachment_bg,
-                        pal.attachment_text,
+                        (pal.attachment_bg, pal.attachment_text),
                         false,
                         pal,
                         cx,
@@ -858,7 +856,7 @@ impl SeikaApp {
                 ));
         }
         let (mut body, rows) =
-            self.render_lines(id, &cached.rows, bg, fg, single.is_some(), pal, cx);
+            self.render_lines(id, &cached.rows, (bg, fg), single.is_some(), pal, cx);
         if let Some((url, _)) = single {
             body = body.children(self.link_card(
                 id,
