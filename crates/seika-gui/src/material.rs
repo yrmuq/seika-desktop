@@ -504,7 +504,10 @@ fn is_native_image(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico")
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico"
+    )
 }
 
 fn is_supported_image(path: &Path) -> bool {
@@ -720,7 +723,8 @@ fn parse_plasma_entries(text: &str) -> Vec<String> {
 }
 
 fn detect_kde_plasma_candidates(dark: bool) -> Vec<PathBuf> {
-    let Some(path) = config_home().map(|c| c.join("plasma-org.kde.plasma.desktop-appletsrc")) else {
+    let Some(path) = config_home().map(|c| c.join("plasma-org.kde.plasma.desktop-appletsrc"))
+    else {
         return Vec::new();
     };
     let Ok(text) = std::fs::read_to_string(path) else {

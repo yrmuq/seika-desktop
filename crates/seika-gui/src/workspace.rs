@@ -730,15 +730,11 @@ impl SeikaApp {
             preview_box = preview_box.child(div().truncate().child(SharedString::from(" ")));
         } else {
             for line in preview.split('\n').take(preview_lines) {
-                preview_box = preview_box.child(
-                    div()
-                        .truncate()
-                        .child(if line.is_empty() {
-                            SharedString::from(" ")
-                        } else {
-                            SharedString::from(line.to_owned())
-                        }),
-                );
+                preview_box = preview_box.child(div().truncate().child(if line.is_empty() {
+                    SharedString::from(" ")
+                } else {
+                    SharedString::from(line.to_owned())
+                }));
             }
         }
         let mut bottom_row = div()
@@ -6275,51 +6271,51 @@ impl SeikaApp {
             ))
             .child(div().h(px(1.)).bg(pal.border))
             .child(
-            div()
-                .flex()
-                .gap(px(16.))
-                .items_center()
-                .child(
-                    div()
-                        .w_1_2()
-                        .id("mic-test")
-                        .cursor_pointer()
-                        .flex()
-                        .justify_center()
-                        .rounded(px(8.))
-                        .py(px(10.))
-                        .bg(if self.mic_test.is_some() {
-                            pal.danger
-                        } else {
-                            pal.accent
-                        })
-                        .text_color(pal.accent_text)
-                        .text_size(px(pal.metrics.get(Metric::Action)))
-                        .child(
-                            self.i18n
-                                .t(if self.mic_test.is_some() { 263 } else { 262 })
-                                .to_string(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.mic_test.take().is_none() {
-                                let _enter = this.rt.enter();
-                                this.mic_test = Some(seika_media::rtc::MicTest::start(
-                                    &this.audio,
-                                    this.config.test_delay,
-                                ));
-                            }
-                            cx.notify();
-                        })),
-                )
-                .child(div().w_1_2().child(self.render_slider_control(
-                    "slider-delay",
-                    SliderKind::Delay,
-                    format!("{}  {delay} {}", self.i18n.t(132), self.i18n.t(133)),
-                    f32::from(delay) / 3000.,
-                    pal,
-                    cx,
-                ))),
-        )
+                div()
+                    .flex()
+                    .gap(px(16.))
+                    .items_center()
+                    .child(
+                        div()
+                            .w_1_2()
+                            .id("mic-test")
+                            .cursor_pointer()
+                            .flex()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .py(px(10.))
+                            .bg(if self.mic_test.is_some() {
+                                pal.danger
+                            } else {
+                                pal.accent
+                            })
+                            .text_color(pal.accent_text)
+                            .text_size(px(pal.metrics.get(Metric::Action)))
+                            .child(
+                                self.i18n
+                                    .t(if self.mic_test.is_some() { 263 } else { 262 })
+                                    .to_string(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.mic_test.take().is_none() {
+                                    let _enter = this.rt.enter();
+                                    this.mic_test = Some(seika_media::rtc::MicTest::start(
+                                        &this.audio,
+                                        this.config.test_delay,
+                                    ));
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().w_1_2().child(self.render_slider_control(
+                        "slider-delay",
+                        SliderKind::Delay,
+                        format!("{}  {delay} {}", self.i18n.t(132), self.i18n.t(133)),
+                        f32::from(delay) / 3000.,
+                        pal,
+                        cx,
+                    ))),
+            )
     }
 
     fn render_settings_notifications(

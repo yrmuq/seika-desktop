@@ -471,8 +471,10 @@ pub(crate) fn plain_preview(src: &str, spoiler_label: &str) -> String {
                     out.push('\n');
                 }
                 let core = chunk.trim_matches('\n');
-                let leading_indent: String =
-                    core.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+                let leading_indent: String = core
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
                 let mut rendered = String::new();
                 if !leading_indent.is_empty() && !core.starts_with("```") {
                     rendered.push_str(&leading_indent);
@@ -498,8 +500,7 @@ pub(crate) fn plain_preview(src: &str, spoiler_label: &str) -> String {
                     }
                 }
                 out.push_str(rendered.trim_end_matches('\n'));
-                let trailing_newlines =
-                    chunk.chars().rev().take_while(|c| *c == '\n').count();
+                let trailing_newlines = chunk.chars().rev().take_while(|c| *c == '\n').count();
                 for _ in 0..trailing_newlines {
                     out.push('\n');
                 }
@@ -1060,6 +1061,9 @@ mod tests {
             plain_preview("[spoiler=\"Лог\"]секрет[/spoiler]", "Спойлер"),
             "Лог"
         );
-        assert_eq!(plain_preview("[spoiler]секрет[/spoiler]", "Спойлер"), "Спойлер");
+        assert_eq!(
+            plain_preview("[spoiler]секрет[/spoiler]", "Спойлер"),
+            "Спойлер"
+        );
     }
 }
