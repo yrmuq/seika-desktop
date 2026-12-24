@@ -2867,13 +2867,32 @@ impl SeikaApp {
             }
 
             if let Some(card) = &msg.card {
-                let bar = match card.severity.as_deref() {
-                    Some("critical") => pal.danger,
-                    Some("warning") => rgb(0xd97706),
-                    Some("success") => pal.success,
-                    _ => pal.accent,
-                };
+                let bar = card
+                    .color
+                    .as_deref()
+                    .and_then(crate::theme::parse_hex_rgb)
+                    .map(rgb)
+                    .unwrap_or_else(|| match card.severity.as_deref() {
+                        Some("critical") => pal.danger,
+                        Some("warning") => rgb(0xd97706),
+                        Some("success") => pal.success,
+                        _ => pal.accent,
+                    });
                 let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
+                if let Some(sub) = card
+                    .subtitle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body = body.child(
+                        div()
+                            .text_size(px(pal.metrics.get(Metric::Time)))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(pal.attachment_muted)
+                            .child(sub.to_string()),
+                    );
+                }
                 if let Some(title) = card
                     .title
                     .as_deref()
@@ -2887,6 +2906,42 @@ impl SeikaApp {
                             .text_color(pal.attachment_text)
                             .child(title.to_string()),
                     );
+                }
+                if let Some(card_body) = card
+                    .body
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let sub_id = uuid::Uuid::from_u128(msg.id.as_u128() ^ 0x4341_5244);
+                    body = body.child(self.rich_message(
+                        sub_id,
+                        card_body,
+                        pal.attachment_bg,
+                        pal.attachment_text,
+                        pal,
+                        cx,
+                    ));
+                }
+                if let Some(fid) = card.image_file_id {
+                    body = body.child(self.preview(
+                        crate::preview::Source::File(fid),
+                        format!("card-img-{}", msg.id),
+                        "Poster",
+                        cx,
+                    ));
+                } else if let Some(img_url) = card
+                    .image_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                {
+                    body = body.child(self.preview(
+                        crate::preview::Source::Proxied(img_url.to_string()),
+                        format!("card-img-{}", msg.id),
+                        "Poster",
+                        cx,
+                    ));
                 }
                 for field in &card.fields {
                     body = body.child(
@@ -3047,10 +3102,12 @@ impl SeikaApp {
                             .as_deref()
                             .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                             .map(ToString::to_string);
-                        let busy = self
-                            .pending_bot_actions
-                            .contains_key(&(msg.id, b.id.clone()));
-                        let disabled = b.disabled || busy;
+                        let is_done = b.state.as_deref() == Some("done");
+                        let key = (msg.id, b.id.clone());
+                        let busy = self.pending_bot_actions.contains_key(&key)
+                            || self.accepted_bot_actions.contains_key(&key);
+                        let disabled =
+                            b.disabled || is_done || b.state.as_deref() == Some("disabled") || busy;
                         let bg = match b.style.as_str() {
                             "primary" => pal.accent,
                             "danger" => pal.danger,
@@ -3062,6 +3119,8 @@ impl SeikaApp {
                         };
                         let label = if busy {
                             "…".to_string()
+                        } else if is_done {
+                            format!("✓ {}", b.label)
                         } else if url.is_some() {
                             format!("{} ↗", b.label)
                         } else {
@@ -3091,16 +3150,28 @@ impl SeikaApp {
                             let msg_id = msg.id;
                             let act_id = b.id.clone();
                             let confirm = b.confirm.clone();
+                            let input_prompt = b.input_prompt.clone();
+                            let input_placeholder = b.input_placeholder.clone().unwrap_or_default();
                             btn = btn.cursor_pointer().on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    if let Some(prompt) = &confirm {
+                                    if let Some(prompt) = &input_prompt {
+                                        this.bot_action_input.clear();
+                                        this.pending_confirm =
+                                            Some(ConfirmAction::BotActionInput {
+                                                msg_id,
+                                                action_id: act_id.clone(),
+                                                prompt: prompt.clone(),
+                                                placeholder: input_placeholder.clone(),
+                                            });
+                                        this.select_field_end(ActiveField::BotActionInput);
+                                    } else if let Some(prompt) = &confirm {
                                         this.pending_confirm = Some(ConfirmAction::BotAction {
                                             msg_id,
                                             action_id: act_id.clone(),
                                             prompt: prompt.clone(),
                                         });
                                     } else {
-                                        this.click_bot_button(msg_id, &act_id);
+                                        this.click_bot_button(msg_id, &act_id, None);
                                     }
                                     cx.notify();
                                 },
@@ -4709,6 +4780,27 @@ impl SeikaApp {
                             .child(self.i18n.t(349).to_string()),
                     )
             })
+            .child({
+                let bid = bot.id;
+                let current_crit = bot.allow_critical_push;
+                div()
+                    .id("bot-profile-critical-push")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_bot_critical_push(bid, !current_crit);
+                        cx.notify();
+                    }))
+                    .child(fold_ui::render_checkbox(current_crit, pal))
+                    .child(
+                        div()
+                            .text_size(px(pal.metrics.get(Metric::Setting)))
+                            .text_color(pal.text)
+                            .child("Critical alerts (bypass mute)"),
+                    )
+            })
             .child(
                 div()
                     .flex()
@@ -5127,9 +5219,16 @@ impl SeikaApp {
             ConfirmAction::BotAction { prompt, .. } => {
                 (prompt.clone(), self.i18n.t(102).to_string(), false)
             }
+            ConfirmAction::BotActionInput { prompt, .. } => {
+                (prompt.clone(), self.i18n.t(102).to_string(), false)
+            }
+        };
+        let input_placeholder = match action {
+            ConfirmAction::BotActionInput { placeholder, .. } => Some(placeholder.as_str()),
+            _ => None,
         };
 
-        let card = div()
+        let mut card = div()
             .id("confirm-dialog-card")
             .relative()
             .occlude()
@@ -5165,59 +5264,70 @@ impl SeikaApp {
                             cx.notify();
                         }),
                     )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .id("btn-confirm-cancel")
-                            .flex_1()
-                            .min_h(px(38.0))
-                            .py(px(6.))
-                            .flex_shrink_0()
-                            .rounded(px(8.0))
-                            .bg(pal.surface_alt)
-                            .hover(|s| s.bg(pal.item_hover))
-                            .text_color(pal.text)
-                            .text_size(px(pal.metrics.get(Metric::Action)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pending_confirm = None;
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(101).to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("btn-confirm-ok")
-                            .flex_1()
-                            .min_h(px(38.0))
-                            .py(px(6.))
-                            .flex_shrink_0()
-                            .rounded(px(8.0))
-                            .bg(if is_danger { pal.danger } else { pal.accent })
-                            .text_color(if is_danger {
-                                rgb(0xffffff)
-                            } else {
-                                pal.accent_text
-                            })
-                            .text_size(px(pal.metrics.get(Metric::Action)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.execute_pending_confirm();
-                                cx.notify();
-                            }))
-                            .child(confirm_label),
-                    ),
             );
+        if let Some(ph) = input_placeholder {
+            card = card.child(self.render_compact_input(
+                "modal-bot-action-input",
+                ph,
+                &self.bot_action_input,
+                false,
+                ActiveField::BotActionInput,
+                pal,
+                cx,
+            ));
+        }
+        let card = card.child(
+            div()
+                .flex()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .id("btn-confirm-cancel")
+                        .flex_1()
+                        .min_h(px(38.0))
+                        .py(px(6.))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .bg(pal.surface_alt)
+                        .hover(|s| s.bg(pal.item_hover))
+                        .text_color(pal.text)
+                        .text_size(px(pal.metrics.get(Metric::Action)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pending_confirm = None;
+                            cx.notify();
+                        }))
+                        .child(self.i18n.t(101).to_string()),
+                )
+                .child(
+                    div()
+                        .id("btn-confirm-ok")
+                        .flex_1()
+                        .min_h(px(38.0))
+                        .py(px(6.))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .bg(if is_danger { pal.danger } else { pal.accent })
+                        .text_color(if is_danger {
+                            rgb(0xffffff)
+                        } else {
+                            pal.accent_text
+                        })
+                        .text_size(px(pal.metrics.get(Metric::Action)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.execute_pending_confirm();
+                            cx.notify();
+                        }))
+                        .child(confirm_label),
+                ),
+        );
 
         div()
             .id("confirm-dialog-backdrop")

@@ -790,6 +790,32 @@ impl SeikaClient {
         self.decode_response(resp, "SEIKA-DESK-3001").await
     }
 
+    pub async fn update_bot_critical_push(
+        &self,
+        bot_id: Uuid,
+        allow_critical_push: bool,
+    ) -> ClientResult<BotInfo> {
+        let resp = self
+            .auth_header(self.http.patch(self.url(&format!("/api/v1/bots/{bot_id}"))))
+            .json(&serde_json::json!({
+                "allow_critical_push": allow_critical_push,
+            }))
+            .send()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
+        self.decode_response(resp, "SEIKA-DESK-3001").await
+    }
+
+    pub async fn fetch_proxied_image(&self, url: &str) -> reqwest::Result<reqwest::Response> {
+        self.auth_header(
+            self.http
+                .get(self.url("/api/v1/bots/image-proxy"))
+                .query(&[("url", url)]),
+        )
+        .send()
+        .await
+    }
+
     pub async fn delete_bot(&self, bot_id: Uuid) -> ClientResult<serde_json::Value> {
         let resp = self
             .auth_header(
@@ -863,11 +889,17 @@ impl SeikaClient {
         &self,
         message_id: Uuid,
         action_id: &str,
+        input: Option<&str>,
     ) -> ClientResult<serde_json::Value> {
-        let resp = self
-            .auth_header(self.http.post(self.url(&format!(
-                "/api/v1/messages/{message_id}/actions/{action_id}"
-            ))))
+        let req = self.auth_header(self.http.post(self.url(&format!(
+            "/api/v1/messages/{message_id}/actions/{action_id}"
+        ))));
+        let req = if let Some(text) = input {
+            req.json(&serde_json::json!({ "input": text }))
+        } else {
+            req
+        };
+        let resp = req
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;

@@ -185,6 +185,12 @@ pub struct BotButton {
     pub row: Option<u8>,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub input_prompt: Option<String>,
+    #[serde(default)]
+    pub input_placeholder: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -197,8 +203,18 @@ pub struct BotCardField {
 pub struct BotCard {
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, alias = "category")]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
     #[serde(default)]
     pub severity: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default, alias = "file_id")]
+    pub image_file_id: Option<Uuid>,
     #[serde(default)]
     pub fields: Vec<BotCardField>,
     #[serde(default)]
@@ -269,6 +285,10 @@ pub struct ChatMessage {
     pub buttons: Vec<BotButton>,
     #[serde(default)]
     pub card: Option<BotCard>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub shares: Vec<ShareCard>,
     pub created_at: DateTime<Utc>,

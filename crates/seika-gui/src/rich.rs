@@ -271,20 +271,13 @@ impl Document {
                     .find(|c| c.value().name().eq_ignore_ascii_case("summary"))
                 {
                     let summary_text = sum.text().collect::<String>().trim().to_owned();
-                    let mut body_parts = Vec::new();
-                    for child in el.children() {
-                        if ElementRef::wrap(child)
-                            .is_some_and(|c| c.value().name().eq_ignore_ascii_case("summary"))
-                        {
-                            continue;
-                        }
-                        if let Some(t) = child.value().as_text() {
-                            body_parts.push(t.to_string());
-                        } else if let Some(c) = ElementRef::wrap(child) {
-                            body_parts.push(c.text().collect::<String>());
-                        }
-                    }
-                    let body_text = body_parts.concat().trim().to_owned();
+                    let raw_inner = el.inner_html();
+                    let body_text =
+                        if let Some(end) = raw_inner.to_ascii_lowercase().find("</summary>") {
+                            raw_inner[end + "</summary>".len()..].trim().to_owned()
+                        } else {
+                            String::new()
+                        };
                     if !summary_text.is_empty() && !body_text.is_empty() {
                         self.finish();
                         self.rows.push(Line {
@@ -626,13 +619,26 @@ impl SeikaApp {
                             .child(format!("{} {summary}", if open { "▾" } else { "▸" })),
                     );
                 if open {
-                    box_el = box_el.child(
+                    let inner = if details_body.to_ascii_lowercase().contains("<details") {
                         div()
                             .font_family("monospace")
                             .text_size(px(pal.metrics.get(Metric::Code)))
                             .text_color(pal.attachment_text)
-                            .child(details_body.clone()),
-                    );
+                            .child(details_body.clone())
+                    } else {
+                        let sub_id = Uuid::from_u128(
+                            id.as_u128() ^ (((i as u128) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                        );
+                        self.rich_message(
+                            sub_id,
+                            details_body,
+                            pal.attachment_bg,
+                            pal.attachment_text,
+                            pal,
+                            cx,
+                        )
+                    };
+                    box_el = box_el.child(inner);
                 }
                 body = body.child(box_el);
                 continue;

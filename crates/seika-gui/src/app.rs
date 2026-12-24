@@ -62,6 +62,7 @@ pub(crate) enum ActiveField {
     BotEditName,
     BotEditUsername,
     BotEditWebhookUrl,
+    BotActionInput,
     ProfileDisplayName,
     ProfileUsername,
     ColorAccentHex,
@@ -89,6 +90,12 @@ pub(crate) enum ConfirmAction {
         msg_id: Uuid,
         action_id: String,
         prompt: String,
+    },
+    BotActionInput {
+        msg_id: Uuid,
+        action_id: String,
+        prompt: String,
+        placeholder: String,
     },
 }
 
@@ -396,10 +403,12 @@ pub struct SeikaApp {
     pub(crate) inline_info_open: bool,
     pub(crate) avatar_hovered: bool,
     pub(crate) pending_confirm: Option<ConfirmAction>,
+    pub(crate) bot_action_input: String,
     pub(crate) pending_bot_actions: HashMap<
         (Uuid, String),
         oneshot::Receiver<seika_core::errors::ClientResult<serde_json::Value>>,
     >,
+    pub(crate) accepted_bot_actions: HashMap<(Uuid, String), Instant>,
     pub(crate) last_created_bot_token: Option<String>,
     pub(crate) show_owner_leave_prompt: bool,
 
@@ -661,7 +670,9 @@ impl SeikaApp {
             inline_info_open: false,
             avatar_hovered: false,
             pending_confirm: None,
+            bot_action_input: String::new(),
             pending_bot_actions: HashMap::new(),
+            accepted_bot_actions: HashMap::new(),
             last_created_bot_token: None,
             show_owner_leave_prompt: false,
             active_call: None,
@@ -815,12 +826,18 @@ impl SeikaApp {
             changed = true;
             false
         });
+        let prev_accepted = self.accepted_bot_actions.len();
+        self.accepted_bot_actions
+            .retain(|_, started| started.elapsed().as_secs() < 30);
+        if self.accepted_bot_actions.len() != prev_accepted {
+            changed = true;
+        }
         let mut bot_done = Vec::new();
         self.pending_bot_actions
-            .retain(|_, rx| match rx.try_recv() {
+            .retain(|key, rx| match rx.try_recv() {
                 Err(TryRecvError::Empty) => true,
                 Ok(res) => {
-                    bot_done.push(res);
+                    bot_done.push((key.clone(), res));
                     changed = true;
                     false
                 }
@@ -829,17 +846,19 @@ impl SeikaApp {
                     false
                 }
             });
-        for res in bot_done {
+        for (key, res) in bot_done {
             match res {
                 Ok(val) => {
                     if let Some(notice) = val.get("ephemeral_notice").and_then(|v| v.as_str()) {
                         self.status_banner = Some(notice.to_string());
                     }
-                    if !val
+                    if val
                         .get("accepted")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false)
                     {
+                        self.accepted_bot_actions.insert(key, Instant::now());
+                    } else {
                         self.refresh_selected_chat();
                     }
                 }
@@ -1302,6 +1321,8 @@ impl SeikaApp {
             }
             "message.updated" => {
                 if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
+                    self.accepted_bot_actions
+                        .retain(|(mid, _), _| *mid != msg.id);
                     self.update_message(msg);
                 }
             }
@@ -2324,6 +2345,7 @@ impl SeikaApp {
                     | ActiveField::BotEditWebhookUrl
                     | ActiveField::ProfileDisplayName
                     | ActiveField::ProfileUsername => self.commit_inline_edit(),
+                    ActiveField::BotActionInput => self.execute_pending_confirm(),
                     ActiveField::ColorPickerHex => self.close_color_picker(),
                     ActiveField::None
                         if self.can_auto_focus_composer()
@@ -2362,6 +2384,7 @@ impl SeikaApp {
             ActiveField::BotEditName => Some(&self.bot_edit_name),
             ActiveField::BotEditUsername => Some(&self.bot_edit_username),
             ActiveField::BotEditWebhookUrl => Some(&self.bot_edit_webhook),
+            ActiveField::BotActionInput => Some(&self.bot_action_input),
             ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
             ActiveField::ProfileUsername => Some(&self.profile_username_draft),
             ActiveField::ColorAccentHex => Some(&self.accent_hex_input),
@@ -2813,6 +2836,7 @@ impl SeikaApp {
             ActiveField::BotEditName => Some(&self.bot_edit_name),
             ActiveField::BotEditUsername => Some(&self.bot_edit_username),
             ActiveField::BotEditWebhookUrl => Some(&self.bot_edit_webhook),
+            ActiveField::BotActionInput => Some(&self.bot_action_input),
             ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
             ActiveField::ProfileUsername => Some(&self.profile_username_draft),
             ActiveField::ColorAccentHex => Some(&self.accent_hex_input),
@@ -2848,6 +2872,7 @@ impl SeikaApp {
             ActiveField::BotEditName => Some(&mut self.bot_edit_name),
             ActiveField::BotEditUsername => Some(&mut self.bot_edit_username),
             ActiveField::BotEditWebhookUrl => Some(&mut self.bot_edit_webhook),
+            ActiveField::BotActionInput => Some(&mut self.bot_action_input),
             ActiveField::ProfileDisplayName => Some(&mut self.profile_name_draft),
             ActiveField::ProfileUsername => Some(&mut self.profile_username_draft),
             ActiveField::ColorAccentHex => Some(&mut self.accent_hex_input),
@@ -3377,7 +3402,21 @@ impl SeikaApp {
             ConfirmAction::RerollBotToken => self.reroll_profile_bot_token(),
             ConfirmAction::BotAction {
                 msg_id, action_id, ..
-            } => self.click_bot_button(msg_id, &action_id),
+            } => self.click_bot_button(msg_id, &action_id, None),
+            ConfirmAction::BotActionInput {
+                msg_id, action_id, ..
+            } => {
+                let text = std::mem::take(&mut self.bot_action_input);
+                if self.active_field == ActiveField::BotActionInput {
+                    self.active_field = ActiveField::None;
+                }
+                let trimmed = text.trim();
+                self.click_bot_button(
+                    msg_id,
+                    &action_id,
+                    (!trimmed.is_empty()).then(|| trimmed.to_string()),
+                );
+            }
         }
     }
 
@@ -3868,9 +3907,16 @@ impl SeikaApp {
         }
     }
 
-    pub(crate) fn click_bot_button(&mut self, msg_id: Uuid, action_id: &str) {
+    pub(crate) fn click_bot_button(
+        &mut self,
+        msg_id: Uuid,
+        action_id: &str,
+        input: Option<String>,
+    ) {
         let key = (msg_id, action_id.to_string());
-        if self.pending_bot_actions.contains_key(&key) {
+        if self.pending_bot_actions.contains_key(&key)
+            || self.accepted_bot_actions.contains_key(&key)
+        {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -3880,7 +3926,7 @@ impl SeikaApp {
         self.pending_bot_actions.insert(key, rx);
         let action = action_id.to_string();
         self.rt.spawn(async move {
-            let _ = tx.send(client.click_button(msg_id, &action).await);
+            let _ = tx.send(client.click_button(msg_id, &action, input.as_deref()).await);
         });
     }
 

@@ -290,6 +290,29 @@ impl SeikaApp {
         }
     }
 
+    pub(crate) fn toggle_bot_critical_push(&mut self, bot_id: Uuid, allow: bool) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        match self
+            .rt
+            .block_on(client.update_bot_critical_push(bot_id, allow))
+        {
+            Ok(updated) => {
+                self.profile_bot = Some(updated.clone());
+                if let Some(b) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+                    *b = updated;
+                }
+            }
+            Err(e) => {
+                self.error_banner = Some(
+                    self.i18n
+                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                );
+            }
+        }
+    }
+
     pub(crate) fn shareable_groups(&self) -> Vec<ChatSummary> {
         let Some(my_id) = self.session.as_ref().map(|s| s.user.id) else {
             return Vec::new();
