@@ -2845,25 +2845,34 @@ impl SeikaApp {
                     cx,
                 ));
             }
+            let has_title = msg
+                .title
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let has_body = !legacy_caption && !msg.body.trim().is_empty();
+            let has_above_image =
+                (!is_mine && is_group) || msg.reply.is_some() || has_title || has_body;
+            let image_top_gap = if has_above_image { 6.0 } else { 0.0 };
             if let Some(fid) = msg.image_file {
-                bubble = bubble.child(self.preview(
+                bubble = bubble.child(div().mt(px(image_top_gap)).child(self.preview(
                     crate::preview::Source::File(fid),
                     format!("msg-img-{}", msg.id),
                     "Poster",
                     cx,
-                ));
+                )));
             } else if let Some(img_url) = msg
                 .image_url
                 .as_deref()
                 .map(str::trim)
                 .and_then(crate::preview::web_url)
             {
-                bubble = bubble.child(self.preview(
+                bubble = bubble.child(div().mt(px(image_top_gap)).child(self.preview(
                     crate::preview::Source::External(img_url),
                     format!("msg-img-{}", msg.id),
                     "Poster",
                     cx,
-                ));
+                )));
             }
 
             for (index, att) in msg.attachments.iter().enumerate() {
@@ -3025,6 +3034,7 @@ impl SeikaApp {
                 let make_btn = |idx: usize, sign: String, target_str: String| {
                     div()
                         .id(SharedString::from(format!("bot-btn-{}-{idx}", msg.id)))
+                        .relative()
                         .flex_1()
                         .min_w_0()
                         .px(px(12.0))
@@ -3040,7 +3050,14 @@ impl SeikaApp {
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.open_url(&target_str);
                         }))
-                        .child(div().truncate().child(format!("{sign} ↗")))
+                        .child(div().truncate().child(sign))
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(5.0))
+                                .child(render_link_arrow_icon(pal.attachment_text)),
+                        )
                 };
                 if valid_buttons.len() == 1 {
                     let (sign, url) = valid_buttons[0].clone();
@@ -7773,6 +7790,30 @@ fn render_file_icon(download: bool, color: gpui::Rgba) -> impl IntoElement {
         },
     )
     .size(px(side))
+}
+
+fn render_link_arrow_icon(color: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let mut shaft = PathBuilder::stroke(px(1.8));
+            shaft.move_to(point(px(x + 2.0), px(y + 8.0)));
+            shaft.line_to(point(px(x + 8.0), px(y + 2.0)));
+            if let Ok(path) = shaft.build() {
+                window.paint_path(path, color);
+            }
+            let mut head = PathBuilder::stroke(px(1.8));
+            head.move_to(point(px(x + 3.2), px(y + 2.0)));
+            head.line_to(point(px(x + 8.0), px(y + 2.0)));
+            head.line_to(point(px(x + 8.0), px(y + 6.8)));
+            if let Ok(path) = head.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(10.0))
 }
 
 fn render_speaker_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
