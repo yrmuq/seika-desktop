@@ -1386,9 +1386,8 @@ mod tests {
 
     #[test]
     fn box_and_hide_preserve_raw_multiline_text() {
-        let lines = parse(
-            "[box]\n**raw** line\n  indent\n[/box]\n[box]sec`ret[/hide]\n`[box]lit[/box]`",
-        );
+        let lines =
+            parse("[box]\n**raw** line\n  indent\n[/box]\n[box]sec`ret[/hide]\n`[box]lit[/box]`");
         assert_eq!(
             lines[0].copy_box.as_ref(),
             Some(&("**raw** line\n  indent".to_owned(), false))
