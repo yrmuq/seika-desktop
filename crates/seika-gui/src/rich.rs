@@ -12,7 +12,7 @@ use ego_tree::NodeRef;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
-    InteractiveText, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Rgba, SharedString,
+    InteractiveText, IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Rgba, SharedString,
     StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, UnderlineStyle, canvas,
     div, point, px, rgb,
 };
