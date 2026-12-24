@@ -15,7 +15,6 @@ use crate::app::SeikaApp;
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(crate) enum Source {
     File(Uuid),
-    Proxied(String),
     Local(std::path::PathBuf),
     External(Url),
 }
@@ -97,7 +96,6 @@ async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
             return tokio::fs::read(path).await.ok();
         }
         Source::File(id) => client?.preview_file(id).await.ok()?,
-        Source::Proxied(url) => client?.fetch_proxied_image(&url).await.ok()?,
         Source::External(url) => external(url).await?,
     };
     if response
@@ -216,7 +214,7 @@ impl SeikaApp {
         let (mut tx, rx) = oneshot::channel();
         cache.insert(key.clone(), State::Loading(rx));
         let client = match key {
-            Source::File(_) | Source::Proxied(_) => self.client.clone(),
+            Source::File(_) => self.client.clone(),
             Source::External(_) | Source::Local(_) => None,
         };
         self.rt.spawn(async move {

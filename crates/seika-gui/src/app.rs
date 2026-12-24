@@ -58,11 +58,8 @@ pub(crate) enum ActiveField {
     VoteNameDraft,
     BotUsername,
     BotName,
-    BotWebhookUrl,
     BotEditName,
     BotEditUsername,
-    BotEditWebhookUrl,
-    BotActionInput,
     ProfileDisplayName,
     ProfileUsername,
     ColorAccentHex,
@@ -78,7 +75,6 @@ pub(crate) enum InlineEditField {
     ProfileUsername,
     BotName,
     BotUsername,
-    BotWebhook,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,17 +82,6 @@ pub(crate) enum ConfirmAction {
     SignOut,
     DeleteBot,
     RerollBotToken,
-    BotAction {
-        msg_id: Uuid,
-        action_id: String,
-        prompt: String,
-    },
-    BotActionInput {
-        msg_id: Uuid,
-        action_id: String,
-        prompt: String,
-        placeholder: String,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,14 +373,12 @@ pub struct SeikaApp {
     bot_pulse: Option<Instant>,
     pub(crate) new_bot_username: String,
     pub(crate) new_bot_name: String,
-    pub(crate) new_bot_webhook: String,
     pub(crate) new_bot_avatar_path: Option<PathBuf>,
     pub(crate) new_bot_avatar_preview: Option<Arc<RenderImage>>,
     pub(crate) last_created_bot_webhook: Option<String>,
     pub(crate) profile_bot: Option<BotInfo>,
     pub(crate) bot_edit_name: String,
     pub(crate) bot_edit_username: String,
-    pub(crate) bot_edit_webhook: String,
     pub(crate) bot_profile_token_notice: Option<String>,
     pub(crate) profile_name_draft: String,
     pub(crate) profile_username_draft: String,
@@ -403,12 +386,6 @@ pub struct SeikaApp {
     pub(crate) inline_info_open: bool,
     pub(crate) avatar_hovered: bool,
     pub(crate) pending_confirm: Option<ConfirmAction>,
-    pub(crate) bot_action_input: String,
-    pub(crate) pending_bot_actions: HashMap<
-        (Uuid, String),
-        oneshot::Receiver<seika_core::errors::ClientResult<serde_json::Value>>,
-    >,
-    pub(crate) accepted_bot_actions: HashMap<(Uuid, String), Instant>,
     pub(crate) last_created_bot_token: Option<String>,
     pub(crate) show_owner_leave_prompt: bool,
 
@@ -655,14 +632,12 @@ impl SeikaApp {
             bot_pulse: None,
             new_bot_username: String::new(),
             new_bot_name: String::new(),
-            new_bot_webhook: String::new(),
             new_bot_avatar_path: None,
             new_bot_avatar_preview: None,
             last_created_bot_webhook: None,
             profile_bot: None,
             bot_edit_name: String::new(),
             bot_edit_username: String::new(),
-            bot_edit_webhook: String::new(),
             bot_profile_token_notice: None,
             profile_name_draft: String::new(),
             profile_username_draft: String::new(),
@@ -670,9 +645,6 @@ impl SeikaApp {
             inline_info_open: false,
             avatar_hovered: false,
             pending_confirm: None,
-            bot_action_input: String::new(),
-            pending_bot_actions: HashMap::new(),
-            accepted_bot_actions: HashMap::new(),
             last_created_bot_token: None,
             show_owner_leave_prompt: false,
             active_call: None,
@@ -826,50 +798,6 @@ impl SeikaApp {
             changed = true;
             false
         });
-        let prev_accepted = self.accepted_bot_actions.len();
-        self.accepted_bot_actions
-            .retain(|_, started| started.elapsed().as_secs() < 30);
-        if self.accepted_bot_actions.len() != prev_accepted {
-            changed = true;
-        }
-        let mut bot_done = Vec::new();
-        self.pending_bot_actions
-            .retain(|key, rx| match rx.try_recv() {
-                Err(TryRecvError::Empty) => true,
-                Ok(res) => {
-                    bot_done.push((key.clone(), res));
-                    changed = true;
-                    false
-                }
-                Err(TryRecvError::Closed) => {
-                    changed = true;
-                    false
-                }
-            });
-        for (key, res) in bot_done {
-            match res {
-                Ok(val) => {
-                    if let Some(notice) = val.get("ephemeral_notice").and_then(|v| v.as_str()) {
-                        self.status_banner = Some(notice.to_string());
-                    }
-                    if val
-                        .get("accepted")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        self.accepted_bot_actions.insert(key, Instant::now());
-                    } else {
-                        self.refresh_selected_chat();
-                    }
-                }
-                Err(e) => {
-                    self.error_banner = Some(
-                        self.i18n
-                            .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                    );
-                }
-            }
-        }
 
         // -2. Poll non-blocking auth / TOTP task
         if let Some(rx) = self.pending_auth_rx.as_mut() {
@@ -1273,17 +1201,16 @@ impl SeikaApp {
                 if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
                     let my_id = self.session.as_ref().map(|s| s.user.id);
                     let preview = {
-                        let trimmed = msg.content.trim();
-                        if !trimmed.is_empty() {
-                            trimmed.chars().take(80).collect::<String>()
-                        } else if let Some(title) = msg
-                            .card
-                            .as_ref()
-                            .and_then(|c| c.title.as_deref())
+                        let title_trimmed = msg
+                            .title
+                            .as_deref()
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
+                            .filter(|s| !s.is_empty());
+                        let body_trimmed = msg.body.trim();
+                        if let Some(title) = title_trimmed {
                             title.chars().take(80).collect::<String>()
+                        } else if !body_trimmed.is_empty() {
+                            body_trimmed.chars().take(80).collect::<String>()
                         } else if !msg.attachments.is_empty() {
                             "[File]".to_string()
                         } else {
@@ -1321,8 +1248,6 @@ impl SeikaApp {
             }
             "message.updated" => {
                 if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
-                    self.accepted_bot_actions
-                        .retain(|(mid, _), _| *mid != msg.id);
                     self.update_message(msg);
                 }
             }
@@ -2268,11 +2193,9 @@ impl SeikaApp {
                     }
                     ActiveField::InviteCode => ActiveField::ServerUrl,
                     ActiveField::BotName => ActiveField::BotUsername,
-                    ActiveField::BotUsername => ActiveField::BotWebhookUrl,
-                    ActiveField::BotWebhookUrl => ActiveField::BotName,
+                    ActiveField::BotUsername => ActiveField::BotName,
                     ActiveField::BotEditName => ActiveField::BotEditUsername,
-                    ActiveField::BotEditUsername => ActiveField::BotEditWebhookUrl,
-                    ActiveField::BotEditWebhookUrl => ActiveField::BotEditName,
+                    ActiveField::BotEditUsername => ActiveField::BotEditName,
                     other => other,
                 };
                 self.select_field_end(next);
@@ -2339,13 +2262,11 @@ impl SeikaApp {
                     ActiveField::GroupName => self.create_new_group(),
                     ActiveField::VoteNameDraft => self.propose_group_name_vote(),
                     ActiveField::BotName => self.select_field_end(ActiveField::BotUsername),
-                    ActiveField::BotUsername | ActiveField::BotWebhookUrl => self.create_new_bot(),
+                    ActiveField::BotUsername => self.create_new_bot(),
                     ActiveField::BotEditName
                     | ActiveField::BotEditUsername
-                    | ActiveField::BotEditWebhookUrl
                     | ActiveField::ProfileDisplayName
                     | ActiveField::ProfileUsername => self.commit_inline_edit(),
-                    ActiveField::BotActionInput => self.execute_pending_confirm(),
                     ActiveField::ColorPickerHex => self.close_color_picker(),
                     ActiveField::None
                         if self.can_auto_focus_composer()
@@ -2380,11 +2301,8 @@ impl SeikaApp {
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
             ActiveField::BotUsername => Some(&self.new_bot_username),
             ActiveField::BotName => Some(&self.new_bot_name),
-            ActiveField::BotWebhookUrl => Some(&self.new_bot_webhook),
             ActiveField::BotEditName => Some(&self.bot_edit_name),
             ActiveField::BotEditUsername => Some(&self.bot_edit_username),
-            ActiveField::BotEditWebhookUrl => Some(&self.bot_edit_webhook),
-            ActiveField::BotActionInput => Some(&self.bot_action_input),
             ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
             ActiveField::ProfileUsername => Some(&self.profile_username_draft),
             ActiveField::ColorAccentHex => Some(&self.accent_hex_input),
@@ -2832,11 +2750,8 @@ impl SeikaApp {
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
             ActiveField::BotUsername => Some(&self.new_bot_username),
             ActiveField::BotName => Some(&self.new_bot_name),
-            ActiveField::BotWebhookUrl => Some(&self.new_bot_webhook),
             ActiveField::BotEditName => Some(&self.bot_edit_name),
             ActiveField::BotEditUsername => Some(&self.bot_edit_username),
-            ActiveField::BotEditWebhookUrl => Some(&self.bot_edit_webhook),
-            ActiveField::BotActionInput => Some(&self.bot_action_input),
             ActiveField::ProfileDisplayName => Some(&self.profile_name_draft),
             ActiveField::ProfileUsername => Some(&self.profile_username_draft),
             ActiveField::ColorAccentHex => Some(&self.accent_hex_input),
@@ -2868,11 +2783,8 @@ impl SeikaApp {
             ActiveField::VoteNameDraft => Some(&mut self.vote_name_draft),
             ActiveField::BotUsername => Some(&mut self.new_bot_username),
             ActiveField::BotName => Some(&mut self.new_bot_name),
-            ActiveField::BotWebhookUrl => Some(&mut self.new_bot_webhook),
             ActiveField::BotEditName => Some(&mut self.bot_edit_name),
             ActiveField::BotEditUsername => Some(&mut self.bot_edit_username),
-            ActiveField::BotEditWebhookUrl => Some(&mut self.bot_edit_webhook),
-            ActiveField::BotActionInput => Some(&mut self.bot_action_input),
             ActiveField::ProfileDisplayName => Some(&mut self.profile_name_draft),
             ActiveField::ProfileUsername => Some(&mut self.profile_username_draft),
             ActiveField::ColorAccentHex => Some(&mut self.accent_hex_input),
@@ -3198,14 +3110,6 @@ impl SeikaApp {
                     None
                 }
             }
-            InlineEditField::BotWebhook => {
-                let t = self.bot_edit_webhook.trim();
-                if !t.is_empty() && !t.starts_with("https://") && !t.starts_with("http://") {
-                    Some("https://")
-                } else {
-                    None
-                }
-            }
         }
     }
 
@@ -3220,7 +3124,6 @@ impl SeikaApp {
         if let Some(bot) = &self.profile_bot {
             self.bot_edit_name = bot.name.clone();
             self.bot_edit_username = bot.username.clone();
-            self.bot_edit_webhook = bot.outbound_webhook_url.clone().unwrap_or_default();
         }
         self.editing_inline = Some(field);
         self.inline_info_open = false;
@@ -3229,7 +3132,6 @@ impl SeikaApp {
             InlineEditField::ProfileUsername => ActiveField::ProfileUsername,
             InlineEditField::BotName => ActiveField::BotEditName,
             InlineEditField::BotUsername => ActiveField::BotEditUsername,
-            InlineEditField::BotWebhook => ActiveField::BotEditWebhookUrl,
         };
         self.select_field_end(af);
     }
@@ -3242,7 +3144,6 @@ impl SeikaApp {
         if let Some(bot) = &self.profile_bot {
             self.bot_edit_name = bot.name.clone();
             self.bot_edit_username = bot.username.clone();
-            self.bot_edit_webhook = bot.outbound_webhook_url.clone().unwrap_or_default();
         }
         self.editing_inline = None;
         self.inline_info_open = false;
@@ -3317,7 +3218,7 @@ impl SeikaApp {
                 let name = self.bot_edit_name.trim().to_string();
                 match self
                     .rt
-                    .block_on(client.update_bot(bot.id, None, Some(&name), None, None))
+                    .block_on(client.update_bot(bot.id, None, Some(&name), None))
                 {
                     Ok(updated) => {
                         self.bot_edit_name = updated.name.clone();
@@ -3343,37 +3244,10 @@ impl SeikaApp {
                 let username = self.bot_edit_username.trim().to_string();
                 match self
                     .rt
-                    .block_on(client.update_bot(bot.id, Some(&username), None, None, None))
+                    .block_on(client.update_bot(bot.id, Some(&username), None, None))
                 {
                     Ok(updated) => {
                         self.bot_edit_username = updated.username.clone();
-                        self.profile_bot = Some(updated);
-                        self.editing_inline = None;
-                        self.inline_info_open = false;
-                        self.active_field = ActiveField::None;
-                        self.error_banner = None;
-                        self.refresh_workspace();
-                    }
-                    Err(e) => {
-                        self.error_banner = Some(
-                            self.i18n
-                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                        );
-                    }
-                }
-            }
-            InlineEditField::BotWebhook => {
-                let Some(bot) = self.profile_bot.clone() else {
-                    return;
-                };
-                let webhook = self.bot_edit_webhook.trim().to_string();
-                match self
-                    .rt
-                    .block_on(client.update_bot(bot.id, None, None, Some(&webhook), None))
-                {
-                    Ok(updated) => {
-                        self.bot_edit_webhook =
-                            updated.outbound_webhook_url.clone().unwrap_or_default();
                         self.profile_bot = Some(updated);
                         self.editing_inline = None;
                         self.inline_info_open = false;
@@ -3400,23 +3274,6 @@ impl SeikaApp {
             ConfirmAction::SignOut => self.sign_out(),
             ConfirmAction::DeleteBot => self.delete_profile_bot(),
             ConfirmAction::RerollBotToken => self.reroll_profile_bot_token(),
-            ConfirmAction::BotAction {
-                msg_id, action_id, ..
-            } => self.click_bot_button(msg_id, &action_id, None),
-            ConfirmAction::BotActionInput {
-                msg_id, action_id, ..
-            } => {
-                let text = std::mem::take(&mut self.bot_action_input);
-                if self.active_field == ActiveField::BotActionInput {
-                    self.active_field = ActiveField::None;
-                }
-                let trimmed = text.trim();
-                self.click_bot_button(
-                    msg_id,
-                    &action_id,
-                    (!trimmed.is_empty()).then(|| trimmed.to_string()),
-                );
-            }
         }
     }
 
@@ -3661,7 +3518,6 @@ impl SeikaApp {
         self.new_bot_name.clear();
         self.bot_pulse = None;
         self.new_bot_username.clear();
-        self.new_bot_webhook.clear();
         self.new_bot_avatar_path = None;
         if let Some(old) = self.new_bot_avatar_preview.take() {
             self.retired_images.push(old);
@@ -3748,7 +3604,6 @@ impl SeikaApp {
         }
         self.bot_edit_name = bot.name.clone();
         self.bot_edit_username = bot.username.clone();
-        self.bot_edit_webhook = bot.outbound_webhook_url.clone().unwrap_or_default();
         self.profile_bot = Some(bot);
         self.active_modal = Some(ActiveModal::BotProfile);
     }
@@ -3860,15 +3715,9 @@ impl SeikaApp {
             self.bot_pulse = Some(Instant::now());
             return;
         }
-        let webhook = self.new_bot_webhook.trim().to_string();
         match self.rt.block_on(client.create_bot(
             &username,
             &name,
-            if webhook.is_empty() {
-                None
-            } else {
-                Some(webhook.as_str())
-            },
             self.fold.new_bot_private,
         )) {
             Ok(mut bot) => {
@@ -3894,7 +3743,6 @@ impl SeikaApp {
                 self.bot_pulse = None;
                 self.new_bot_username.clear();
                 self.new_bot_name.clear();
-                self.new_bot_webhook.clear();
                 self.bots.insert(0, bot);
                 self.refresh_workspace();
             }
@@ -3905,29 +3753,6 @@ impl SeikaApp {
                 );
             }
         }
-    }
-
-    pub(crate) fn click_bot_button(
-        &mut self,
-        msg_id: Uuid,
-        action_id: &str,
-        input: Option<String>,
-    ) {
-        let key = (msg_id, action_id.to_string());
-        if self.pending_bot_actions.contains_key(&key)
-            || self.accepted_bot_actions.contains_key(&key)
-        {
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let (tx, rx) = oneshot::channel();
-        self.pending_bot_actions.insert(key, rx);
-        let action = action_id.to_string();
-        self.rt.spawn(async move {
-            let _ = tx.send(client.click_button(msg_id, &action, input.as_deref()).await);
-        });
     }
 
     fn load_group_faces(&mut self) {

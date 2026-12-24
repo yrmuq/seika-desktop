@@ -2657,7 +2657,11 @@ impl SeikaApp {
         self.chat.rows.borrow_mut().clear();
         for msg in &self.messages {
             if !msg_query.is_empty()
-                && !msg.content.to_ascii_lowercase().contains(&msg_query)
+                && !msg.body.to_ascii_lowercase().contains(&msg_query)
+                && !msg
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&msg_query))
                 && !msg.shares.iter().any(|s| {
                     s.name
                         .as_deref()
@@ -2819,7 +2823,7 @@ impl SeikaApp {
                 pal.bubble_in_text
             };
 
-            if let Some(target) = msg.reply_to {
+            if let Some(target) = msg.reply {
                 let quote = div()
                     .id(SharedString::from(format!("reply-{message_id}")))
                     .rounded(px(8.))
@@ -2849,12 +2853,26 @@ impl SeikaApp {
                     quote.child(self.i18n.t(294).to_owned())
                 });
             }
+            if let Some(title) = msg
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                bubble = bubble.child(
+                    div()
+                        .text_size(px(pal.metrics.get(Metric::Message)))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(bubble_text_color)
+                        .child(title.to_string()),
+                );
+            }
             let legacy_caption = matches!(msg.attachments.as_slice(), [file]
-                if msg.content.strip_prefix("Uploaded ") == Some(file.filename.as_str()));
-            if !legacy_caption && !msg.content.trim().is_empty() {
+                if msg.body.strip_prefix("Uploaded ") == Some(file.filename.as_str()));
+            if !legacy_caption && !msg.body.trim().is_empty() {
                 bubble = bubble.child(self.rich_message(
                     msg.id,
-                    &msg.content,
+                    &msg.body,
                     if is_mine {
                         pal.bubble_out
                     } else {
@@ -2865,130 +2883,25 @@ impl SeikaApp {
                     cx,
                 ));
             }
-
-            if let Some(card) = &msg.card {
-                let bar = card
-                    .color
-                    .as_deref()
-                    .and_then(crate::theme::parse_hex_rgb)
-                    .map(rgb)
-                    .unwrap_or_else(|| match card.severity.as_deref() {
-                        Some("critical") => pal.danger,
-                        Some("warning") => rgb(0xd97706),
-                        Some("success") => pal.success,
-                        _ => pal.accent,
-                    });
-                let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
-                if let Some(sub) = card
-                    .subtitle
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    body = body.child(
-                        div()
-                            .text_size(px(pal.metrics.get(Metric::Time)))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(pal.attachment_muted)
-                            .child(sub.to_string()),
-                    );
-                }
-                if let Some(title) = card
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    body = body.child(
-                        div()
-                            .text_size(px(pal.metrics.get(Metric::Message)))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(pal.attachment_text)
-                            .child(title.to_string()),
-                    );
-                }
-                if let Some(card_body) = card
-                    .body
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let sub_id = uuid::Uuid::from_u128(msg.id.as_u128() ^ 0x4341_5244);
-                    body = body.child(self.rich_message(
-                        sub_id,
-                        card_body,
-                        pal.attachment_bg,
-                        pal.attachment_text,
-                        pal,
-                        cx,
-                    ));
-                }
-                if let Some(fid) = card.image_file_id {
-                    body = body.child(self.preview(
-                        crate::preview::Source::File(fid),
-                        format!("card-img-{}", msg.id),
-                        "Poster",
-                        cx,
-                    ));
-                } else if let Some(img_url) = card
-                    .image_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                {
-                    body = body.child(self.preview(
-                        crate::preview::Source::Proxied(img_url.to_string()),
-                        format!("card-img-{}", msg.id),
-                        "Poster",
-                        cx,
-                    ));
-                }
-                for field in &card.fields {
-                    body = body.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .text_size(px(pal.metrics.get(Metric::Preview)))
-                            .child(
-                                div()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(pal.attachment_muted)
-                                    .child(format!("{}:", field.label)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(pal.attachment_text)
-                                    .child(field.value.clone()),
-                            ),
-                    );
-                }
-                if let Some(footer) = card
-                    .footer
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    body = body.child(
-                        div()
-                            .pt(px(2.0))
-                            .text_size(px(pal.metrics.get(Metric::Time)))
-                            .text_color(pal.attachment_muted)
-                            .child(footer.to_string()),
-                    );
-                }
-                bubble = bubble.child(
-                    div()
-                        .mt(px(2.0))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(10.0))
-                        .bg(pal.attachment_bg)
-                        .border_l(px(3.0))
-                        .border_color(bar)
-                        .flex()
-                        .child(body),
-                );
+            if let Some(fid) = msg.image_file {
+                bubble = bubble.child(self.preview(
+                    crate::preview::Source::File(fid),
+                    format!("msg-img-{}", msg.id),
+                    "Poster",
+                    cx,
+                ));
+            } else if let Some(img_url) = msg
+                .image_url
+                .as_deref()
+                .map(str::trim)
+                .and_then(crate::preview::web_url)
+            {
+                bubble = bubble.child(self.preview(
+                    crate::preview::Source::External(img_url),
+                    format!("msg-img-{}", msg.id),
+                    "Poster",
+                    cx,
+                ));
             }
 
             for (index, att) in msg.attachments.iter().enumerate() {
@@ -3086,102 +2999,32 @@ impl SeikaApp {
             }
 
             if !msg.buttons.is_empty() {
-                let mut grouped: std::collections::BTreeMap<
-                    u8,
-                    Vec<&seika_core::models::BotButton>,
-                > = std::collections::BTreeMap::new();
-                for b in &msg.buttons {
-                    grouped.entry(b.row.unwrap_or(0)).or_default().push(b);
+                let mut btn_row = div().flex().flex_wrap().gap(px(6.0)).pt(px(4.0));
+                for (btn_idx, b) in msg.buttons.iter().enumerate() {
+                    let Some(target_url) = crate::preview::web_url(&b.url) else {
+                        continue;
+                    };
+                    let target_str = target_url.to_string();
+                    let label = format!("{} ↗", b.sign);
+                    let btn = div()
+                        .id(SharedString::from(format!("bot-btn-{}-{btn_idx}", msg.id)))
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(pal.attachment_bg)
+                        .text_color(pal.attachment_text)
+                        .text_size(px(pal.metrics.get(Metric::BotButton)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.open_url(&target_str);
+                        }))
+                        .child(label);
+                    btn_row = btn_row.child(btn);
                 }
-                let mut col = div().flex().flex_col().gap(px(6.0)).pt(px(4.0));
-                for row_buttons in grouped.into_values() {
-                    let mut btn_row = div().flex().flex_wrap().gap(px(6.0));
-                    for b in row_buttons {
-                        let url = b
-                            .url
-                            .as_deref()
-                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                            .map(ToString::to_string);
-                        let is_done = b.state.as_deref() == Some("done");
-                        let key = (msg.id, b.id.clone());
-                        let busy = self.pending_bot_actions.contains_key(&key)
-                            || self.accepted_bot_actions.contains_key(&key);
-                        let disabled =
-                            b.disabled || is_done || b.state.as_deref() == Some("disabled") || busy;
-                        let bg = match b.style.as_str() {
-                            "primary" => pal.accent,
-                            "danger" => pal.danger,
-                            _ => pal.attachment_bg,
-                        };
-                        let fg = match b.style.as_str() {
-                            "primary" | "danger" => pal.accent_text,
-                            _ => pal.attachment_text,
-                        };
-                        let label = if busy {
-                            "…".to_string()
-                        } else if is_done {
-                            format!("✓ {}", b.label)
-                        } else if url.is_some() {
-                            format!("{} ↗", b.label)
-                        } else {
-                            b.label.clone()
-                        };
-                        let mut btn = div()
-                            .id(SharedString::from(format!("bot-btn-{}-{}", msg.id, b.id)))
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(bg)
-                            .text_color(fg)
-                            .text_size(px(pal.metrics.get(Metric::BotButton)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(label);
-                        if disabled {
-                            btn = btn.opacity(0.55);
-                        } else if let Some(target_url) = url {
-                            btn = btn
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.open_url(&target_url);
-                                }));
-                        } else {
-                            let msg_id = msg.id;
-                            let act_id = b.id.clone();
-                            let confirm = b.confirm.clone();
-                            let input_prompt = b.input_prompt.clone();
-                            let input_placeholder = b.input_placeholder.clone().unwrap_or_default();
-                            btn = btn.cursor_pointer().on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    if let Some(prompt) = &input_prompt {
-                                        this.bot_action_input.clear();
-                                        this.pending_confirm =
-                                            Some(ConfirmAction::BotActionInput {
-                                                msg_id,
-                                                action_id: act_id.clone(),
-                                                prompt: prompt.clone(),
-                                                placeholder: input_placeholder.clone(),
-                                            });
-                                        this.select_field_end(ActiveField::BotActionInput);
-                                    } else if let Some(prompt) = &confirm {
-                                        this.pending_confirm = Some(ConfirmAction::BotAction {
-                                            msg_id,
-                                            action_id: act_id.clone(),
-                                            prompt: prompt.clone(),
-                                        });
-                                    } else {
-                                        this.click_bot_button(msg_id, &act_id, None);
-                                    }
-                                    cx.notify();
-                                },
-                            ));
-                        }
-                        btn_row = btn_row.child(btn);
-                    }
-                    col = col.child(btn_row);
-                }
-                bubble = bubble.child(col);
+                bubble = bubble.child(btn_row);
             }
 
             let mut bottom = div()
@@ -4367,16 +4210,6 @@ impl SeikaApp {
             None
         };
 
-        let hook_raw = self.new_bot_webhook.trim();
-        let hook_err = if !hook_raw.is_empty()
-            && !hook_raw.starts_with("https://")
-            && !hook_raw.starts_with("http://")
-        {
-            Some("https://")
-        } else {
-            None
-        };
-
         let preview_label = if self.new_bot_name.trim().is_empty() {
             "B"
         } else {
@@ -4450,16 +4283,6 @@ impl SeikaApp {
                 &self.new_bot_username,
                 false,
                 ActiveField::BotUsername,
-                pal,
-                cx,
-            ))
-            .child(self.render_input_box_validated(
-                "modal-bot-webhook",
-                self.i18n.t(70).to_string(),
-                hook_err,
-                &self.new_bot_webhook,
-                false,
-                ActiveField::BotWebhookUrl,
                 pal,
                 cx,
             ))
@@ -4748,17 +4571,6 @@ impl SeikaApp {
                     ),
             )
             .child(div().h(px(1.0)).bg(pal.divider))
-            .child(self.render_inline_editable_field(
-                "bot-inline-webhook",
-                InlineEditField::BotWebhook,
-                ActiveField::BotEditWebhookUrl,
-                self.i18n.t(70).to_string(),
-                bot.outbound_webhook_url.as_deref().unwrap_or("—"),
-                &self.bot_edit_webhook,
-                bot.outbound_webhook_url.clone(),
-                pal,
-                cx,
-            ))
             .child({
                 let bid = bot.id;
                 let current_private = bot.is_private;
@@ -4782,7 +4594,7 @@ impl SeikaApp {
             })
             .child({
                 let bid = bot.id;
-                let current_crit = bot.allow_critical_push;
+                let current_crit = bot.critical_push;
                 div()
                     .id("bot-profile-critical-push")
                     .flex()
@@ -5216,19 +5028,9 @@ impl SeikaApp {
                 self.i18n.t(102).to_string(),
                 false,
             ),
-            ConfirmAction::BotAction { prompt, .. } => {
-                (prompt.clone(), self.i18n.t(102).to_string(), false)
-            }
-            ConfirmAction::BotActionInput { prompt, .. } => {
-                (prompt.clone(), self.i18n.t(102).to_string(), false)
-            }
-        };
-        let input_placeholder = match action {
-            ConfirmAction::BotActionInput { placeholder, .. } => Some(placeholder.as_str()),
-            _ => None,
         };
 
-        let mut card = div()
+        let card = div()
             .id("confirm-dialog-card")
             .relative()
             .occlude()
@@ -5264,19 +5066,8 @@ impl SeikaApp {
                             cx.notify();
                         }),
                     )),
-            );
-        if let Some(ph) = input_placeholder {
-            card = card.child(self.render_compact_input(
-                "modal-bot-action-input",
-                ph,
-                &self.bot_action_input,
-                false,
-                ActiveField::BotActionInput,
-                pal,
-                cx,
-            ));
-        }
-        let card = card.child(
+            )
+            .child(
             div()
                 .flex()
                 .gap(px(10.0))

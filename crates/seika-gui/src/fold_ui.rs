@@ -94,7 +94,6 @@ impl SeikaApp {
         self.last_created_bot_webhook = None;
         self.new_bot_name.clear();
         self.new_bot_username.clear();
-        self.new_bot_webhook.clear();
         self.fold.new_bot_private = true;
         self.new_bot_avatar_path = None;
         if let Some(old) = self.new_bot_avatar_preview.take() {
@@ -273,7 +272,7 @@ impl SeikaApp {
         };
         match self
             .rt
-            .block_on(client.update_bot(bot_id, None, None, None, Some(is_private)))
+            .block_on(client.update_bot(bot_id, None, None, Some(is_private)))
         {
             Ok(updated) => {
                 self.profile_bot = Some(updated.clone());

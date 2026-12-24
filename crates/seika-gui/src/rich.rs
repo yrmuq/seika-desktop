@@ -1,5 +1,5 @@
-//! Markdown and inert HTML share a single allowlist. No DOM or raw attributes
-//! enter the UI. Parsing and syntax highlighting happen off the render thread.
+//! Markdown and [spoiler] rendering. Raw HTML is escaped as literal text so only
+//! Markdown and single-level [spoiler] blocks format messages.
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -32,21 +32,19 @@ use crate::{
 struct Style {
     highlight: HighlightStyle,
     link: Option<url::Url>,
-    spoiler: bool,
     quote: bool,
     indent: u8,
     heading: u8,
     code: bool,
     inline_code: bool,
     literal: bool,
-    size: Option<u8>,
 }
 #[derive(Default)]
 struct Line {
     text: String,
     spans: Vec<(Range<usize>, Style)>,
     image: Option<(url::Url, String)>,
-    collapsible: Option<(String, String)>,
+    collapsible: Option<(Option<String>, Vec<Line>)>,
     rule: bool,
     table: bool,
 }
@@ -98,68 +96,7 @@ struct Document {
     rows: Vec<Line>,
     line: Line,
     lists: Vec<Option<u32>>,
-    in_spoiler: bool,
     in_row: bool,
-}
-fn color(value: &str) -> Option<gpui::Hsla> {
-    let s = value.trim().to_ascii_lowercase();
-    let n = match s.as_str() {
-        "red" => 0xff0000,
-        "blue" => 0x0000ff,
-        "green" => 0x008000,
-        "yellow" => 0xffff00,
-        "purple" => 0x800080,
-        "orange" => 0xffa500,
-        "white" => 0xffffff,
-        "black" => 0,
-        "gray" | "grey" => 0x808080,
-        "pink" => 0xffc0cb,
-        _ => {
-            let hex = s.strip_prefix('#')?;
-            let n = u32::from_str_radix(hex, 16).ok()?;
-            match hex.len() {
-                6 => n,
-                3 => ((n & 0xf00) << 8 | (n & 0xf0) << 4 | n & 15) * 17,
-                _ => return None,
-            }
-        }
-    };
-    Some(rgb(n).into())
-}
-
-fn formatting(el: ElementRef, style: &mut Style) {
-    if let Some(value) = el.attr("color") {
-        style.highlight.color = color(value);
-    }
-    for css in el.attr("style").unwrap_or_default().split(';') {
-        let Some((name, value)) = css.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        match name.trim() {
-            "color" => style.highlight.color = color(value),
-            "background-color" => style.highlight.background_color = color(value),
-            "font-size" => {
-                style.size = value
-                    .strip_suffix("px")
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .map(|n| n.clamp(8, 40))
-            }
-            "font-weight" if matches!(value, "bold" | "700" | "800" | "900") => {
-                style.highlight.font_weight = Some(FontWeight::BOLD)
-            }
-            "font-style" if value == "italic" => {
-                style.highlight.font_style = Some(FontStyle::Italic)
-            }
-            "text-decoration" if value == "underline" => {
-                style.highlight.underline = Some(UnderlineStyle::default())
-            }
-            "text-decoration" if value == "line-through" => {
-                style.highlight.strikethrough = Some(StrikethroughStyle::default())
-            }
-            _ => {}
-        }
-    }
 }
 
 impl Document {
@@ -209,19 +146,7 @@ impl Document {
             if self.line.text.is_empty() && t.trim().is_empty() {
                 return;
             }
-            if style.code || style.literal || !t.contains("||") {
-                style.spoiler |= self.in_spoiler;
-                self.line.push(t, &style);
-            } else {
-                for (i, piece) in t.split("||").enumerate() {
-                    if i > 0 {
-                        self.in_spoiler = !self.in_spoiler;
-                    }
-                    let mut part = style.clone();
-                    part.spoiler |= self.in_spoiler;
-                    self.line.push(piece, &part);
-                }
-            }
+            self.line.push(t, &style);
             return;
         }
         let Some(el) = ElementRef::wrap(node) else {
@@ -231,70 +156,31 @@ impl Document {
         let block = matches!(
             tag,
             "p" | "div"
-                | "section"
                 | "blockquote"
                 | "pre"
                 | "ul"
                 | "ol"
                 | "li"
                 | "tr"
-                | "dt"
-                | "dd"
                 | "h1"
                 | "h2"
                 | "h3"
                 | "h4"
                 | "h5"
                 | "h6"
-                | "summary"
-                | "details"
         );
         if block {
             self.finish();
         }
         match tag {
-            "b" | "strong" => style.highlight.font_weight = Some(FontWeight::BOLD),
-            "i" | "em" | "cite" => style.highlight.font_style = Some(FontStyle::Italic),
-            "ins" | "u" => style.highlight.underline = Some(UnderlineStyle::default()),
-            "del" | "s" | "strike" => {
-                style.highlight.strikethrough = Some(StrikethroughStyle::default())
-            }
-            "mark" => {
-                style.highlight.background_color = Some(rgb(0xffdf75).into());
-                style.highlight.color = Some(rgb(0x171717).into());
-            }
-            "spoiler" => style.spoiler = true,
-            "details" => {
-                if let Some(sum) = el
-                    .children()
-                    .filter_map(ElementRef::wrap)
-                    .find(|c| c.value().name().eq_ignore_ascii_case("summary"))
-                {
-                    let summary_text = sum.text().collect::<String>().trim().to_owned();
-                    let raw_inner = el.inner_html();
-                    let body_text =
-                        if let Some(end) = raw_inner.to_ascii_lowercase().find("</summary>") {
-                            raw_inner[end + "</summary>".len()..].trim().to_owned()
-                        } else {
-                            String::new()
-                        };
-                    if !summary_text.is_empty() && !body_text.is_empty() {
-                        self.finish();
-                        self.rows.push(Line {
-                            collapsible: Some((summary_text, body_text)),
-                            ..Default::default()
-                        });
-                        return;
-                    }
-                }
-                style.spoiler = true;
-            }
-            "span" if el.attr("class") == Some("spoiler") => style.spoiler = true,
+            "strong" => style.highlight.font_weight = Some(FontWeight::BOLD),
+            "em" => style.highlight.font_style = Some(FontStyle::Italic),
+            "del" => style.highlight.strikethrough = Some(StrikethroughStyle::default()),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 style.heading = tag.as_bytes()[1] - b'0';
                 style.highlight.font_weight = Some(FontWeight::BOLD);
             }
-            "code" | "kbd" | "samp" => {
+            "code" => {
                 style.literal = true;
                 style.inline_code = true;
             }
@@ -356,11 +242,7 @@ impl Document {
             }
             "img" => {
                 let alt = el.attr("alt").unwrap_or_default();
-                if let Some(url) = el
-                    .attr("src")
-                    .and_then(web_url)
-                    .filter(|_| !self.in_spoiler && !style.spoiler)
-                {
+                if let Some(url) = el.attr("src").and_then(web_url) {
                     self.finish();
                     self.rows.push(Line {
                         image: Some((url, alt.to_owned())),
@@ -378,12 +260,10 @@ impl Document {
                     style.highlight.underline = Some(UnderlineStyle::default());
                 }
             }
-            "span" | "font" | "div" | "p" | "section" | "summary" | "table" | "thead" | "tbody"
-            | "tfoot" | "dl" | "dd" | "dt" | "sup" | "sub" | "small" | "big" | "abbr" | "q"
-            | "time" | "figure" | "figcaption" => {}
+            "p" | "div" | "table" | "thead" | "tbody" | "tfoot" | "sup" | "sub" | "dl" | "dd"
+            | "dt" => {}
             _ => return,
         }
-        formatting(el, &mut style);
         for child in node.children() {
             self.walk(child, style.clone(), depth + 1);
         }
@@ -399,9 +279,113 @@ impl Document {
     }
 }
 
-fn parse(src: &str) -> Vec<Line> {
-    // A standalone URL may contain Markdown delimiters in its path or query.
+enum Segment<'a> {
+    Markdown(&'a str),
+    Spoiler {
+        title: Option<String>,
+        body: &'a str,
+    },
+}
+
+fn match_spoiler_open(src: &str, start: usize) -> Option<(Option<String>, usize)> {
+    let rest = src.get(start..)?;
+    if rest.len() < "[spoiler]".len() || !rest[..8].eq_ignore_ascii_case("[spoiler") {
+        return None;
+    }
+    let after = &rest[8..];
+    if after.starts_with(']') {
+        return Some((None, start + 9));
+    }
+    if let Some(titled) = after.strip_prefix("=\"") {
+        let end = titled.find("\"]")?;
+        let raw_title = &titled[..end];
+        if raw_title.contains('\n') {
+            return None;
+        }
+        let clean = raw_title.trim();
+        let title = (!clean.is_empty()).then(|| clean.to_owned());
+        return Some((title, start + 8 + 2 + end + 2));
+    }
+    None
+}
+
+fn find_spoiler_close(src: &str, from: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let close = b"[/spoiler]";
+    let mut i = from;
+    let mut in_fence = false;
+    let mut in_inline = false;
+    while i < bytes.len() {
+        if !in_inline && bytes[i..].starts_with(b"```") {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if !in_fence && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            i += 1;
+            continue;
+        }
+        if !in_fence
+            && !in_inline
+            && i + close.len() <= bytes.len()
+            && bytes[i..i + close.len()].eq_ignore_ascii_case(close)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_spoilers(src: &str) -> Vec<Segment<'_>> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut last = 0;
+    let mut i = 0;
+    let mut in_fence = false;
+    let mut in_inline = false;
+    while i < bytes.len() {
+        if !in_inline && bytes[i..].starts_with(b"```") {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if !in_fence && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            i += 1;
+            continue;
+        }
+        if !in_fence
+            && !in_inline
+            && bytes[i] == b'['
+            && let Some((title, body_start)) = match_spoiler_open(src, i)
+            && let Some(close_at) = find_spoiler_close(src, body_start)
+        {
+            if i > last {
+                out.push(Segment::Markdown(&src[last..i]));
+            }
+            out.push(Segment::Spoiler {
+                title,
+                body: src[body_start..close_at].trim(),
+            });
+            i = close_at + "[/spoiler]".len();
+            last = i;
+            continue;
+        }
+        i += 1;
+    }
+    if last < src.len() {
+        out.push(Segment::Markdown(&src[last..]));
+    }
+    out
+}
+
+fn parse_markdown(src: &str) -> Vec<Line> {
     let raw = src.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
     if !raw.contains(char::is_whitespace)
         && !raw.contains(['<', '>'])
         && links::plain_url(raw).is_some()
@@ -423,7 +407,8 @@ fn parse(src: &str) -> Vec<Line> {
         &mut html,
         Parser::new_ext(src, options).map(|event| match event {
             Event::SoftBreak => Event::HardBreak,
-            _ => event,
+            Event::Html(text) | Event::InlineHtml(text) => Event::Text(text),
+            other => other,
         }),
     );
     let dom = Html::parse_fragment(&html);
@@ -434,14 +419,40 @@ fn parse(src: &str) -> Vec<Line> {
     doc.finish();
     doc.rows
 }
+
+fn parse(src: &str) -> Vec<Line> {
+    let segments = split_spoilers(src);
+    if segments.len() == 1
+        && let Segment::Markdown(chunk) = segments[0]
+    {
+        return parse_markdown(chunk);
+    }
+    let mut rows = Vec::new();
+    for seg in segments {
+        match seg {
+            Segment::Markdown(chunk) => rows.extend(parse_markdown(chunk)),
+            Segment::Spoiler { title, body } => {
+                rows.push(Line {
+                    collapsible: Some((title, parse_markdown(body))),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    rows
+}
+
 fn single_link(rows: &[Line]) -> Option<(&url::Url, &str)> {
+    if rows.iter().any(|l| l.collapsible.is_some()) {
+        return None;
+    }
     let mut links = rows.iter().flat_map(|line| {
         line.spans.iter().filter_map(move |(range, style)| {
             Some((style.link.as_ref()?, &line.text[range.clone()], style))
         })
     });
     let (url, raw, style) = links.next()?;
-    (!style.literal && !style.spoiler && links.next().is_none()).then_some((url, raw))
+    (!style.literal && links.next().is_none()).then_some((url, raw))
 }
 
 fn link_color(bg: Rgba) -> Rgba {
@@ -475,7 +486,7 @@ struct Cached {
 #[derive(Default)]
 pub(crate) struct Rich {
     cache: RefCell<HashMap<Uuid, Cached>>,
-    shown: HashSet<(Uuid, usize, usize)>,
+    shown: HashSet<(Uuid, usize)>,
 }
 impl Rich {
     pub fn trim(&mut self, max: usize) {
@@ -510,50 +521,16 @@ impl Rich {
 }
 
 impl SeikaApp {
-    pub(crate) fn rich_message(
+    fn render_lines(
         &self,
         id: Uuid,
-        src: &str,
+        lines: &[Line],
         bg: Rgba,
         fg: Rgba,
+        has_single: bool,
         pal: Palette,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let mut cache = self.rich.cache.borrow_mut();
-        if cache.get(&id).is_none_or(|old| old.src != src) {
-            let heavy = src.len() > 4096 || src.contains("```") || src.contains("<pre");
-            if !heavy {
-                cache.insert(
-                    id,
-                    Cached {
-                        src: src.to_owned(),
-                        pending: None,
-                        rows: parse(src),
-                    },
-                );
-            } else {
-                let text = src.to_owned();
-                let (tx, rx) = oneshot::channel();
-                cache.insert(
-                    id,
-                    Cached {
-                        src: text.clone(),
-                        pending: Some(rx),
-                        rows: vec![],
-                    },
-                );
-                self.rt.spawn(async move {
-                    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-                    let Ok(_permit) = WORKERS.acquire().await else {
-                        return;
-                    };
-                    if !tx.is_closed() {
-                        let _ = tokio::task::spawn_blocking(move || tx.send(parse(&text))).await;
-                    }
-                });
-            }
-        }
-        let cached = &cache[&id];
+    ) -> (Div, Vec<crate::app::chat::TextRow>) {
         let normal = pal.metrics.get(Metric::Message);
         let mut body = div()
             .text_color(fg)
@@ -562,25 +539,8 @@ impl SeikaApp {
             .flex_col()
             .gap(px(4.))
             .max_w(px(532.));
-        if cached.pending.is_some() {
-            return body.child("…");
-        }
-        let single = single_link(&cached.rows);
-        if let Some((url, raw)) = single
-            && raw == src.trim()
-        {
-            self.chat.rows.borrow_mut().remove(&id);
-            return body.children(self.link_card(
-                id,
-                url.clone(),
-                Some(links::label(raw, url)),
-                pal.attachment_bg,
-                pal.attachment_text,
-                cx,
-            ));
-        }
         let mut rows = Vec::new();
-        for (i, line) in cached.rows.iter().enumerate() {
+        for (i, line) in lines.iter().enumerate() {
             let key = format!("message-{id}-{i}");
             if let Some((url, alt)) = &line.image {
                 body = body.child(self.preview(Source::External(url.clone()), key, alt, cx));
@@ -590,8 +550,12 @@ impl SeikaApp {
                 body = body.child(div().h(px(1.)).w_full().bg(pal.border));
                 continue;
             }
-            if let Some((summary, details_body)) = &line.collapsible {
-                let open = self.rich.shown.contains(&(id, i, 0));
+            if let Some((title, inner_lines)) = &line.collapsible {
+                let open = self.rich.shown.contains(&(id, i));
+                let label = title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.i18n.t(151));
                 let mut box_el = div()
                     .w_full()
                     .rounded(px(8.))
@@ -606,39 +570,32 @@ impl SeikaApp {
                     .gap(px(6.))
                     .child(
                         div()
-                            .id(SharedString::from(format!("details-{id}-{i}")))
+                            .id(SharedString::from(format!("spoiler-{id}-{i}")))
                             .cursor_pointer()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(normal))
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                if !app.rich.shown.remove(&(id, i, 0)) {
-                                    app.rich.shown.insert((id, i, 0));
+                                if !app.rich.shown.remove(&(id, i)) {
+                                    app.rich.shown.insert((id, i));
                                 }
                                 cx.notify();
                             }))
-                            .child(format!("{} {summary}", if open { "▾" } else { "▸" })),
+                            .child(format!("{} {label}", if open { "▾" } else { "▸" })),
                     );
-                if open {
-                    let inner = if details_body.to_ascii_lowercase().contains("<details") {
-                        div()
-                            .font_family("monospace")
-                            .text_size(px(pal.metrics.get(Metric::Code)))
-                            .text_color(pal.attachment_text)
-                            .child(details_body.clone())
-                    } else {
-                        let sub_id = Uuid::from_u128(
-                            id.as_u128() ^ (((i as u128) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
-                        );
-                        self.rich_message(
-                            sub_id,
-                            details_body,
-                            pal.attachment_bg,
-                            pal.attachment_text,
-                            pal,
-                            cx,
-                        )
-                    };
-                    box_el = box_el.child(inner);
+                if open && !inner_lines.is_empty() {
+                    let sub_id = Uuid::from_u128(
+                        id.as_u128() ^ (((i as u128) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+                    );
+                    let (inner_div, _) = self.render_lines(
+                        sub_id,
+                        inner_lines,
+                        pal.attachment_bg,
+                        pal.attachment_text,
+                        false,
+                        pal,
+                        cx,
+                    );
+                    box_el = box_el.child(inner_div);
                 }
                 body = body.child(box_el);
                 continue;
@@ -646,16 +603,13 @@ impl SeikaApp {
             let Some((_, first)) = line.spans.first() else {
                 continue;
             };
-            let mut size = if first.heading > 0 {
+            let size = if first.heading > 0 {
                 (pal.metrics.get(Metric::Heading) - f32::from(first.heading - 1) * 2.).max(normal)
             } else if first.code {
                 pal.metrics.get(Metric::Code)
             } else {
                 normal
             };
-            if let Some(n) = first.size {
-                size = n.into();
-            }
             let mut ranges = vec![];
             let mut actions = vec![];
             let mut text = String::new();
@@ -665,76 +619,65 @@ impl SeikaApp {
             for (range, style) in &line.spans {
                 let start = text.len();
                 let mut h = style.highlight;
-                if style.spoiler && !self.rich.shown.contains(&(id, i, range.start)) {
-                    text.push_str(self.i18n.t(151));
-                    h = HighlightStyle {
-                        background_color: Some(pal.attachment_bg.into()),
-                        color: Some(pal.attachment_text.into()),
-                        ..Default::default()
-                    };
-                    actions.push((range.start, None));
-                    ranges.push(start..text.len());
+                if style.inline_code && !first.code {
+                    h.background_color = Some(pal.attachment_bg.into());
+                    h.color = Some(pal.attachment_text.into());
+                } else if first.code
+                    && let Some(c) = h.color
+                    && {
+                        let r = ((pal.attachment_hex >> 16) & 0xff) as f32 / 255.0;
+                        let g = ((pal.attachment_hex >> 8) & 0xff) as f32 / 255.0;
+                        let b = (pal.attachment_hex & 0xff) as f32 / 255.0;
+                        0.2126 * r + 0.7152 * g + 0.0722 * b > 0.58
+                    }
+                {
+                    let rgba = Rgba::from(c);
+                    let lum = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
+                    if lum > 0.45 {
+                        let scale = 0.36 / lum;
+                        h.color = Some(
+                            Rgba {
+                                r: (rgba.r * scale).clamp(0.0, 1.0),
+                                g: (rgba.g * scale).clamp(0.0, 1.0),
+                                b: (rgba.b * scale).clamp(0.0, 1.0),
+                                a: rgba.a,
+                            }
+                            .into(),
+                        );
+                    }
+                }
+                let raw = &line.text[range.clone()];
+                if let Some(url) = &style.link
+                    && !style.literal
+                {
+                    let icon = self
+                        .link_media(url.clone(), has_single, false)
+                        .and_then(|v| v.icon);
+                    // Non-breaking padding reserves a square for the favicon inside the text run.
+                    text.push('\u{a0}');
+                    if icon.is_some() {
+                        text.extend(std::iter::repeat_n('\u{a0}', 5));
+                    }
+                    text.push_str(&links::label(raw, url));
+                    text.push_str("\u{a0}↗\u{a0}");
+                    badges.push(links::Badge {
+                        range: start..text.len(),
+                        icon,
+                    });
+                    originals.push((start..text.len(), raw.to_owned()));
+                    h.color = Some(pal.attachment_text.into());
+                    h.background_color = None;
                 } else {
-                    if style.inline_code && !first.code {
-                        h.background_color = Some(pal.attachment_bg.into());
-                        h.color = Some(pal.attachment_text.into());
-                    } else if first.code
-                        && let Some(c) = h.color
-                        && {
-                            let r = ((pal.attachment_hex >> 16) & 0xff) as f32 / 255.0;
-                            let g = ((pal.attachment_hex >> 8) & 0xff) as f32 / 255.0;
-                            let b = (pal.attachment_hex & 0xff) as f32 / 255.0;
-                            0.2126 * r + 0.7152 * g + 0.0722 * b > 0.58
-                        }
-                    {
-                        let rgba = Rgba::from(c);
-                        let lum = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
-                        if lum > 0.45 {
-                            let scale = 0.36 / lum;
-                            h.color = Some(
-                                Rgba {
-                                    r: (rgba.r * scale).clamp(0.0, 1.0),
-                                    g: (rgba.g * scale).clamp(0.0, 1.0),
-                                    b: (rgba.b * scale).clamp(0.0, 1.0),
-                                    a: rgba.a,
-                                }
-                                .into(),
-                            );
-                        }
+                    text.push_str(raw);
+                }
+                if let Some(url) = &style.link {
+                    if style.literal {
+                        h.color = Some(
+                            link_color(h.background_color.map(Rgba::from).unwrap_or(bg)).into(),
+                        );
                     }
-                    let raw = &line.text[range.clone()];
-                    if let Some(url) = &style.link
-                        && !style.literal
-                    {
-                        let icon = self
-                            .link_media(url.clone(), single.is_some(), false)
-                            .and_then(|v| v.icon);
-                        // Non-breaking padding reserves a square for the favicon inside the text run.
-                        text.push('\u{a0}');
-                        if icon.is_some() {
-                            text.extend(std::iter::repeat_n('\u{a0}', 5));
-                        }
-                        text.push_str(&links::label(raw, url));
-                        text.push_str("\u{a0}↗\u{a0}");
-                        badges.push(links::Badge {
-                            range: start..text.len(),
-                            icon,
-                        });
-                        originals.push((start..text.len(), raw.to_owned()));
-                        h.color = Some(pal.attachment_text.into());
-                        h.background_color = None;
-                    } else {
-                        text.push_str(raw);
-                    }
-                    if let Some(url) = &style.link {
-                        if style.literal {
-                            h.color = Some(
-                                link_color(h.background_color.map(Rgba::from).unwrap_or(bg)).into(),
-                            );
-                        }
-                        actions.push((range.start, Some(url.clone())));
-                        ranges.push(start..text.len());
-                    }
+                    actions.push(url.clone());
+                    ranges.push(start..text.len());
                 }
                 highlights.push((start..text.len(), h));
             }
@@ -829,20 +772,93 @@ impl SeikaApp {
                             {
                                 return;
                             }
-                            let (start, action) = &actions[index];
-                            if let Some(link) = action {
-                                cx.open_url(link.as_str());
-                            } else {
-                                let _ = this.update(cx, |app, cx| {
-                                    app.rich.shown.insert((id, i, *start));
-                                    cx.notify();
-                                });
-                            }
+                            cx.open_url(actions[index].as_str());
                         },
                     ),
                 ));
             }
         }
+        (body, rows)
+    }
+
+    pub(crate) fn rich_message(
+        &self,
+        id: Uuid,
+        src: &str,
+        bg: Rgba,
+        fg: Rgba,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut cache = self.rich.cache.borrow_mut();
+        if cache.get(&id).is_none_or(|old| old.src != src) {
+            let heavy = src.len() > 4096 || src.contains("```");
+            if !heavy {
+                cache.insert(
+                    id,
+                    Cached {
+                        src: src.to_owned(),
+                        pending: None,
+                        rows: parse(src),
+                    },
+                );
+            } else {
+                let text = src.to_owned();
+                let (tx, rx) = oneshot::channel();
+                cache.insert(
+                    id,
+                    Cached {
+                        src: text.clone(),
+                        pending: Some(rx),
+                        rows: vec![],
+                    },
+                );
+                self.rt.spawn(async move {
+                    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                    let Ok(_permit) = WORKERS.acquire().await else {
+                        return;
+                    };
+                    if !tx.is_closed() {
+                        let _ = tokio::task::spawn_blocking(move || tx.send(parse(&text))).await;
+                    }
+                });
+            }
+        }
+        let cached = &cache[&id];
+        let normal = pal.metrics.get(Metric::Message);
+        if cached.pending.is_some() {
+            return div()
+                .text_color(fg)
+                .text_size(px(normal))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .max_w(px(532.))
+                .child("…");
+        }
+        let single = single_link(&cached.rows);
+        if let Some((url, raw)) = single
+            && raw == src.trim()
+        {
+            self.chat.rows.borrow_mut().remove(&id);
+            return div()
+                .text_color(fg)
+                .text_size(px(normal))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .max_w(px(532.))
+                .children(self.link_card(
+                    id,
+                    url.clone(),
+                    Some(links::label(raw, url)),
+                    pal.attachment_bg,
+                    pal.attachment_text,
+                    cx,
+                ));
+        }
+        let (mut body, rows) =
+            self.render_lines(id, &cached.rows, bg, fg, single.is_some(), pal, cx);
         if let Some((url, _)) = single {
             body = body.children(self.link_card(
                 id,
@@ -862,25 +878,46 @@ impl SeikaApp {
 mod tests {
     use super::*;
     #[test]
-    fn inert_html_and_markdown() {
+    fn html_is_escaped_and_markdown_works() {
         let lines = parse(
-            "**hello** <i>мир</i> [click](javascript:alert)\n\n<script>bad()</script>\n\n<iframe src='https://invalid'>bad</iframe>\n\n<img onerror='bad' src='file:///x'>",
+            "**hello** <i>мир</i> [click](javascript:alert) <script>bad()</script>",
         );
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].text, "hello мир click");
-        assert!(lines[0].spans.iter().all(|(_, s)| s.link.is_none()));
-        assert!(
-            lines[0]
-                .spans
-                .iter()
-                .any(|(_, s)| s.highlight.font_style.is_some())
+        assert_eq!(
+            lines[0].text,
+            "hello <i>мир</i> click <script>bad()</script>"
         );
+        assert!(lines[0].spans.iter().all(|(_, s)| s.link.is_none()));
         assert!(
             lines[0]
                 .spans
                 .iter()
                 .any(|(_, s)| s.highlight.font_weight.is_some())
         );
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .all(|(_, s)| s.highlight.font_style.is_none())
+        );
+    }
+    #[test]
+    fn bbcode_spoilers_only() {
+        let lines = parse(
+            "[spoiler]secret[/spoiler]\n[spoiler=\"Log\"]**err** line[/spoiler]",
+        );
+        assert_eq!(lines.len(), 2);
+        let (t0, b0) = lines[0].collapsible.as_ref().unwrap();
+        assert!(t0.is_none());
+        assert_eq!(b0[0].text, "secret");
+        let (t1, b1) = lines[1].collapsible.as_ref().unwrap();
+        assert_eq!(t1.as_deref(), Some("Log"));
+        assert_eq!(b1[0].text, "err line");
+        assert!(b1.iter().all(|l| l.collapsible.is_none()));
+
+        for legacy in ["||hidden||", "<details><summary>x</summary>y</details>", "<spoiler>x</spoiler>"] {
+            assert!(parse(legacy).iter().all(|l| l.collapsible.is_none()), "{legacy}");
+        }
     }
     #[test]
     fn automatic_links_preserve_text_and_ignore_code() {
@@ -904,10 +941,8 @@ mod tests {
         for src in [
             "https://one.org и https://two.org",
             "[текст](https://example.org)",
-            "<a href='https://example.org'>https://example.org</a>",
-            "www.a.org [ссылка](https://b.org)",
-            "||https://example.org||",
             "`https://example.org`",
+            "[spoiler]https://example.org[/spoiler]",
         ] {
             assert!(single_link(&parse(src)).is_none(), "{src}");
         }
@@ -928,7 +963,7 @@ mod tests {
     #[test]
     fn markdown_features() {
         let lines = parse(
-            "# Привет\n\n> ||hidden||\n\n- [x] ok\n\n[a](https://example.org)\n\n![photo](https://example.org/a.png)\n\n|a|b|\n|-|-|\n|1|2|\n\n```rust\nlet a=1;\n```",
+            "# Привет\n\n> quoted\n\n- [x] ok\n\n[a](https://example.org)\n\n![photo](https://example.org/a.png)\n\n|a|b|\n|-|-|\n|1|2|\n\n```rust\nlet a=1;\n```",
         );
         assert_eq!(lines[0].spans[0].1.heading, 1);
         assert!(lines.iter().any(|l| l.text.contains("☑")));
@@ -944,7 +979,7 @@ mod tests {
             lines
                 .iter()
                 .flat_map(|l| &l.spans)
-                .any(|(_, s)| s.spoiler && s.quote)
+                .any(|(_, s)| s.quote)
         );
         assert!(lines.last().unwrap().spans.len() > 1);
     }

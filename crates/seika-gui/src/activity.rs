@@ -306,7 +306,7 @@ mod tests {
     fn read_receipts_exclude_author_and_newcomers() {
         let now = Utc::now();
         let author = Uuid::now_v7();
-        let msg:ChatMessage=from_value(json!({"chat_id":Uuid::now_v7(),"id":Uuid::now_v7(),"sender_user_id":author,"content":"ok","created_at":now})).unwrap();
+        let msg:ChatMessage=from_value(json!({"chat_id":Uuid::now_v7(),"id":Uuid::now_v7(),"sender_user_id":author,"body":"ok","created_at":now})).unwrap();
         let person = |id| {
             from_value::<ChatMember>(json!({"user_id":id,"username":"peer","display_name":"Peer","online":false,"is_founder":false,"eligible_owner_successor":false})).unwrap()
         };

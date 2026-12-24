@@ -442,7 +442,7 @@ impl SeikaApp {
         if edit {
             self.chat.draft.text.clone_from(&self.message_draft);
             let original = Box::new(std::mem::take(&mut self.chat.draft));
-            self.message_draft = msg.content;
+            self.message_draft = msg.body;
             self.chat.draft = Draft {
                 edit: Some(id),
                 files: msg.attachments.into_iter().map(File::Remote).collect(),
@@ -601,15 +601,24 @@ impl SeikaApp {
         {
             chat.last_call_history = None;
             chat.last_message_at = Some(msg.created_at);
-            chat.last_message_preview = Some(if !msg.content.is_empty() {
-                msg.content.chars().take(80).collect()
-            } else if !msg.attachments.is_empty() {
-                "[File]".to_string()
-            } else if !msg.shares.is_empty() {
-                "[Card]".to_string()
-            } else {
-                String::new()
-            });
+            chat.last_message_preview = Some(
+                if let Some(title) = msg
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    title.chars().take(80).collect()
+                } else if !msg.body.is_empty() {
+                    msg.body.chars().take(80).collect()
+                } else if !msg.attachments.is_empty() {
+                    "[File]".to_string()
+                } else if !msg.shares.is_empty() {
+                    "[Card]".to_string()
+                } else {
+                    String::new()
+                },
+            );
             chat.last_message_from_bot = msg.sender_bot_id.is_some();
         }
     }
@@ -620,7 +629,7 @@ impl SeikaApp {
         }
         self.chat.clear_selection();
         for m in &mut self.messages {
-            if m.reply_to == Some(msg.id) {
+            if m.reply == Some(msg.id) {
                 m.quote = Some(Quote {
                     name: msg.sender_name.clone().unwrap_or_default(),
                     text: summary(&msg),
@@ -643,7 +652,7 @@ impl SeikaApp {
         if self.selected_chat_id == Some(chat) {
             self.messages.retain(|m| m.id != id);
             for msg in &mut self.messages {
-                if msg.reply_to == Some(id) {
+                if msg.reply == Some(id) {
                     msg.quote = None;
                 }
             }
@@ -884,13 +893,20 @@ impl SeikaApp {
 }
 
 pub(crate) fn summary(msg: &ChatMessage) -> String {
-    if msg.content.is_empty() {
+    if let Some(title) = msg
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        title.chars().take(240).collect()
+    } else if msg.body.is_empty() {
         msg.attachments
             .first()
             .map(|a| a.filename.clone())
             .unwrap_or_default()
     } else {
-        msg.content.chars().take(240).collect()
+        msg.body.chars().take(240).collect()
     }
 }
 fn cleanup(dir: &Path, files: &[File]) {

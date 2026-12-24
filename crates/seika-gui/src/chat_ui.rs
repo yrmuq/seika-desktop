@@ -121,10 +121,10 @@ impl SeikaApp {
                             291 => {
                                 let selected = app.chat.selected().or_else(|| {
                                     app.messages.iter().find(|m| m.id == id).map(|m| {
-                                        if m.content.is_empty() {
+                                        if m.body.is_empty() {
                                             chat::summary(m)
                                         } else {
-                                            m.content.clone()
+                                            m.body.clone()
                                         }
                                     })
                                 });

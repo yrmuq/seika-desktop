@@ -172,53 +172,8 @@ pub struct MessageAttachment {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BotButton {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub style: String,
-    #[serde(default)]
-    pub payload: serde_json::Value,
-    pub confirm: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub row: Option<u8>,
-    #[serde(default)]
-    pub disabled: bool,
-    #[serde(default)]
-    pub state: Option<String>,
-    #[serde(default)]
-    pub input_prompt: Option<String>,
-    #[serde(default)]
-    pub input_placeholder: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct BotCardField {
-    pub label: String,
-    pub value: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct BotCard {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default, alias = "category")]
-    pub subtitle: Option<String>,
-    #[serde(default)]
-    pub body: Option<String>,
-    #[serde(default)]
-    pub severity: Option<String>,
-    #[serde(default)]
-    pub color: Option<String>,
-    #[serde(default)]
-    pub image_url: Option<String>,
-    #[serde(default, alias = "file_id")]
-    pub image_file_id: Option<Uuid>,
-    #[serde(default)]
-    pub fields: Vec<BotCardField>,
-    #[serde(default)]
-    pub footer: Option<String>,
+    pub sign: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -269,7 +224,7 @@ pub struct Quote {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatMessage {
-    pub reply_to: Option<Uuid>,
+    pub reply: Option<Uuid>,
     pub quote: Option<Quote>,
     pub edited_at: Option<DateTime<Utc>>,
     pub call_history: Option<CallHistory>,
@@ -278,17 +233,18 @@ pub struct ChatMessage {
     pub sender_user_id: Option<Uuid>,
     pub sender_bot_id: Option<Uuid>,
     pub sender_name: Option<String>,
-    pub content: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: String,
     #[serde(default)]
     pub attachments: Vec<MessageAttachment>,
     #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub image_file: Option<Uuid>,
+    #[serde(default)]
     pub buttons: Vec<BotButton>,
-    #[serde(default)]
-    pub card: Option<BotCard>,
-    #[serde(default)]
-    pub metadata: serde_json::Value,
-    #[serde(default)]
-    pub expires_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub shares: Vec<ShareCard>,
     pub created_at: DateTime<Utc>,
@@ -333,9 +289,8 @@ pub struct BotInfo {
     #[serde(default)]
     pub token_prefix: String,
     #[serde(default)]
-    pub allow_critical_push: bool,
+    pub critical_push: bool,
     pub webhook_path: String,
-    pub outbound_webhook_url: Option<String>,
     pub api_token: Option<String>,
     #[serde(default = "default_true")]
     pub is_private: bool,

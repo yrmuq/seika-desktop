@@ -511,17 +511,16 @@ impl SeikaClient {
         self.messages_before(chat, None).await
     }
 
-    pub async fn send_message(&self, chat: Uuid, content: &str) -> ClientResult<ChatMessage> {
-        self.send_message_with_attachments(chat, content, &[]).await
+    pub async fn send_message(&self, chat: Uuid, body: &str) -> ClientResult<ChatMessage> {
+        self.send_message_with_attachments(chat, body, &[]).await
     }
     pub async fn send_message_with_attachments(
         &self,
         chat: Uuid,
-        content: &str,
+        body: &str,
         ids: &[Uuid],
     ) -> ClientResult<ChatMessage> {
-        self.write_message(chat, content, ids, &[], None, None)
-            .await
+        self.write_message(chat, body, ids, &[], None, None).await
     }
 
     pub async fn messages_before(
@@ -545,10 +544,10 @@ impl SeikaClient {
     pub async fn write_message(
         &self,
         chat_id: Uuid,
-        content: &str,
-        attachment_ids: &[Uuid],
+        body: &str,
+        attachments: &[Uuid],
         shares: &[(String, Uuid)],
-        reply_to: Option<Uuid>,
+        reply: Option<Uuid>,
         edit: Option<Uuid>,
     ) -> ClientResult<ChatMessage> {
         let path = format!("/api/v1/chats/{chat_id}/messages");
@@ -563,10 +562,10 @@ impl SeikaClient {
         let resp = self
             .auth_header(req)
             .json(&serde_json::json!({
-                "content": content,
-                "attachment_ids": attachment_ids,
+                "body": body,
+                "attachments": attachments,
                 "shares": share_json,
-                "reply_to": reply_to,
+                "reply": reply,
             }))
             .send()
             .await
@@ -721,7 +720,6 @@ impl SeikaClient {
         &self,
         username: &str,
         name: &str,
-        outbound_webhook_url: Option<&str>,
         is_private: bool,
     ) -> ClientResult<BotInfo> {
         let resp = self
@@ -729,7 +727,6 @@ impl SeikaClient {
             .json(&serde_json::json!({
                 "username": username,
                 "name": name,
-                "outbound_webhook_url": outbound_webhook_url,
                 "is_private": is_private,
             }))
             .send()
@@ -773,7 +770,6 @@ impl SeikaClient {
         bot_id: Uuid,
         username: Option<&str>,
         name: Option<&str>,
-        outbound_webhook_url: Option<&str>,
         is_private: Option<bool>,
     ) -> ClientResult<BotInfo> {
         let resp = self
@@ -781,7 +777,6 @@ impl SeikaClient {
             .json(&serde_json::json!({
                 "username": username,
                 "name": name,
-                "outbound_webhook_url": outbound_webhook_url,
                 "is_private": is_private,
             }))
             .send()
@@ -793,27 +788,17 @@ impl SeikaClient {
     pub async fn update_bot_critical_push(
         &self,
         bot_id: Uuid,
-        allow_critical_push: bool,
+        critical_push: bool,
     ) -> ClientResult<BotInfo> {
         let resp = self
             .auth_header(self.http.patch(self.url(&format!("/api/v1/bots/{bot_id}"))))
             .json(&serde_json::json!({
-                "allow_critical_push": allow_critical_push,
+                "critical_push": critical_push,
             }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
         self.decode_response(resp, "SEIKA-DESK-3001").await
-    }
-
-    pub async fn fetch_proxied_image(&self, url: &str) -> reqwest::Result<reqwest::Response> {
-        self.auth_header(
-            self.http
-                .get(self.url("/api/v1/bots/image-proxy"))
-                .query(&[("url", url)]),
-        )
-        .send()
-        .await
     }
 
     pub async fn delete_bot(&self, bot_id: Uuid) -> ClientResult<serde_json::Value> {
@@ -879,27 +864,6 @@ impl SeikaClient {
                 self.http
                     .post(self.url(&format!("/api/v1/bots/{bot_id}/reroll-token"))),
             )
-            .send()
-            .await
-            .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
-        self.decode_response(resp, "SEIKA-DESK-3001").await
-    }
-
-    pub async fn click_button(
-        &self,
-        message_id: Uuid,
-        action_id: &str,
-        input: Option<&str>,
-    ) -> ClientResult<serde_json::Value> {
-        let req = self.auth_header(self.http.post(self.url(&format!(
-            "/api/v1/messages/{message_id}/actions/{action_id}"
-        ))));
-        let req = if let Some(text) = input {
-            req.json(&serde_json::json!({ "input": text }))
-        } else {
-            req
-        };
-        let resp = req
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-3001", e.to_string()))?;
