@@ -5068,57 +5068,57 @@ impl SeikaApp {
                     )),
             )
             .child(
-            div()
-                .flex()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .id("btn-confirm-cancel")
-                        .flex_1()
-                        .min_h(px(38.0))
-                        .py(px(6.))
-                        .flex_shrink_0()
-                        .rounded(px(8.0))
-                        .bg(pal.surface_alt)
-                        .hover(|s| s.bg(pal.item_hover))
-                        .text_color(pal.text)
-                        .text_size(px(pal.metrics.get(Metric::Action)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pending_confirm = None;
-                            cx.notify();
-                        }))
-                        .child(self.i18n.t(101).to_string()),
-                )
-                .child(
-                    div()
-                        .id("btn-confirm-ok")
-                        .flex_1()
-                        .min_h(px(38.0))
-                        .py(px(6.))
-                        .flex_shrink_0()
-                        .rounded(px(8.0))
-                        .bg(if is_danger { pal.danger } else { pal.accent })
-                        .text_color(if is_danger {
-                            rgb(0xffffff)
-                        } else {
-                            pal.accent_text
-                        })
-                        .text_size(px(pal.metrics.get(Metric::Action)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.execute_pending_confirm();
-                            cx.notify();
-                        }))
-                        .child(confirm_label),
-                ),
-        );
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .id("btn-confirm-cancel")
+                            .flex_1()
+                            .min_h(px(38.0))
+                            .py(px(6.))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .bg(pal.surface_alt)
+                            .hover(|s| s.bg(pal.item_hover))
+                            .text_color(pal.text)
+                            .text_size(px(pal.metrics.get(Metric::Action)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pending_confirm = None;
+                                cx.notify();
+                            }))
+                            .child(self.i18n.t(101).to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("btn-confirm-ok")
+                            .flex_1()
+                            .min_h(px(38.0))
+                            .py(px(6.))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .bg(if is_danger { pal.danger } else { pal.accent })
+                            .text_color(if is_danger {
+                                rgb(0xffffff)
+                            } else {
+                                pal.accent_text
+                            })
+                            .text_size(px(pal.metrics.get(Metric::Action)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.execute_pending_confirm();
+                                cx.notify();
+                            }))
+                            .child(confirm_label),
+                    ),
+            );
 
         div()
             .id("confirm-dialog-backdrop")

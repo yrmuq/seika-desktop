@@ -879,9 +879,7 @@ mod tests {
     use super::*;
     #[test]
     fn html_is_escaped_and_markdown_works() {
-        let lines = parse(
-            "**hello** <i>мир</i> [click](javascript:alert) <script>bad()</script>",
-        );
+        let lines = parse("**hello** <i>мир</i> [click](javascript:alert) <script>bad()</script>");
         assert_eq!(lines.len(), 1);
         assert_eq!(
             lines[0].text,
@@ -903,9 +901,7 @@ mod tests {
     }
     #[test]
     fn bbcode_spoilers_only() {
-        let lines = parse(
-            "[spoiler]secret[/spoiler]\n[spoiler=\"Log\"]**err** line[/spoiler]",
-        );
+        let lines = parse("[spoiler]secret[/spoiler]\n[spoiler=\"Log\"]**err** line[/spoiler]");
         assert_eq!(lines.len(), 2);
         let (t0, b0) = lines[0].collapsible.as_ref().unwrap();
         assert!(t0.is_none());
@@ -915,8 +911,15 @@ mod tests {
         assert_eq!(b1[0].text, "err line");
         assert!(b1.iter().all(|l| l.collapsible.is_none()));
 
-        for legacy in ["||hidden||", "<details><summary>x</summary>y</details>", "<spoiler>x</spoiler>"] {
-            assert!(parse(legacy).iter().all(|l| l.collapsible.is_none()), "{legacy}");
+        for legacy in [
+            "||hidden||",
+            "<details><summary>x</summary>y</details>",
+            "<spoiler>x</spoiler>",
+        ] {
+            assert!(
+                parse(legacy).iter().all(|l| l.collapsible.is_none()),
+                "{legacy}"
+            );
         }
     }
     #[test]
@@ -975,12 +978,7 @@ mod tests {
                 .flat_map(|l| &l.spans)
                 .any(|(_, s)| s.link.is_some())
         );
-        assert!(
-            lines
-                .iter()
-                .flat_map(|l| &l.spans)
-                .any(|(_, s)| s.quote)
-        );
+        assert!(lines.iter().flat_map(|l| &l.spans).any(|(_, s)| s.quote));
         assert!(lines.last().unwrap().spans.len() > 1);
     }
 }

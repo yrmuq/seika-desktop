@@ -3715,11 +3715,10 @@ impl SeikaApp {
             self.bot_pulse = Some(Instant::now());
             return;
         }
-        match self.rt.block_on(client.create_bot(
-            &username,
-            &name,
-            self.fold.new_bot_private,
-        )) {
+        match self
+            .rt
+            .block_on(client.create_bot(&username, &name, self.fold.new_bot_private))
+        {
             Ok(mut bot) => {
                 if let Some(path) = self.new_bot_avatar_path.take()
                     && self
