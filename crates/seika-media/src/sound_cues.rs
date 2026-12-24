@@ -134,9 +134,9 @@ mod imp {
     }
 
     /// Keep device startup off the UI thread.
-    fn play_samples<F>(mut render: F)
+    fn play_samples<F>(render: F)
     where
-        F: FnMut(u64) -> Option<f32> + Send + 'static,
+        F: Fn(u64) -> Option<f32> + Copy + Send + 'static,
     {
         std::thread::spawn(move || {
             let done = Arc::new(AtomicBool::new(false));
