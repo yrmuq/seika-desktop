@@ -8,6 +8,10 @@ use tokio::sync::oneshot;
 
 pub const DEFAULT_SEED: u32 = 0x5288c1;
 const PROBE_INTERVAL: Duration = Duration::from_secs(4);
+const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "jxl", "webp", "avif", "heic", "heif", "bmp", "tiff", "tif", "tga",
+    "gif", "ico", "qoi", "svg", "svgz", "exr", "hdr", "pnm", "ppm", "pgm", "pbm", "jp2", "j2k",
+];
 
 #[derive(Debug, Clone, Copy)]
 pub struct MaterialColors {
@@ -71,7 +75,7 @@ impl MaterialState {
         self.upload_rx = Some(rx);
         rt.spawn_blocking(move || {
             let seed = rfd::FileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "avif"])
+                .add_filter("Images", SUPPORTED_EXTENSIONS)
                 .pick_file()
                 .and_then(|path| extract_seed_from_path(&path));
             let _ = tx.send(seed);
@@ -214,8 +218,160 @@ pub fn palette_from_seed(seed: u32, dark: bool) -> MaterialColors {
 }
 
 pub fn extract_seed_from_path(path: &Path) -> Option<u32> {
-    let img = image::open(path).ok()?;
+    let img = load_image_for_seed(path)?;
     Some(extract_seed_from_image(&img))
+}
+
+fn load_image_for_seed(path: &Path) -> Option<DynamicImage> {
+    if let Ok(img) = image::open(path) {
+        return Some(img);
+    }
+    decode_with_host_tool(path)
+}
+
+fn clean_ld_library_path(raw: &str, appdir: &str) -> String {
+    let prefix = appdir.trim_end_matches('/');
+    raw.split(':')
+        .filter(|entry| {
+            !entry.is_empty() && !entry.starts_with(prefix) && !entry.contains("/.mount_")
+        })
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+pub(crate) fn host_command(cmd: &str) -> Command {
+    let mut command = Command::new(cmd);
+    if let Some(appdir) = std::env::var_os("APPDIR").and_then(|v| v.into_string().ok()) {
+        if let Some(orig) = std::env::var_os("APPIMAGE_ORIGINAL_LD_LIBRARY_PATH") {
+            command.env("LD_LIBRARY_PATH", orig);
+        } else if let Some(ld) =
+            std::env::var_os("LD_LIBRARY_PATH").and_then(|v| v.into_string().ok())
+        {
+            let cleaned = clean_ld_library_path(&ld, &appdir);
+            if cleaned.is_empty() {
+                command.env_remove("LD_LIBRARY_PATH");
+            } else {
+                command.env("LD_LIBRARY_PATH", cleaned);
+            }
+        }
+        for key in ["GIO_MODULE_DIR", "QT_PLUGIN_PATH", "QML2_IMPORT_PATH"] {
+            if std::env::var_os(key)
+                .and_then(|v| v.into_string().ok())
+                .is_some_and(|v| v.starts_with(&appdir))
+            {
+                command.env_remove(key);
+            }
+        }
+    }
+    command
+}
+
+fn run_to_temp_png(cmd: &str, args: &[&std::ffi::OsStr], out_path: &Path) -> Option<DynamicImage> {
+    let _ = std::fs::remove_file(out_path);
+    let status = host_command(cmd).args(args).status().ok()?;
+    if !status.success() {
+        let _ = std::fs::remove_file(out_path);
+        return None;
+    }
+    let img = image::open(out_path).ok();
+    let _ = std::fs::remove_file(out_path);
+    img
+}
+
+fn run_to_stdout_image(cmd: &str, args: &[&std::ffi::OsStr]) -> Option<DynamicImage> {
+    let out = host_command(cmd).args(args).output().ok()?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
+    }
+    image::load_from_memory(&out.stdout).ok()
+}
+
+fn decode_with_host_tool(path: &Path) -> Option<DynamicImage> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let tmp = tempfile::Builder::new()
+        .prefix("seika-wall-")
+        .suffix(".png")
+        .tempfile()
+        .ok()?;
+    let tmp_path = tmp.into_temp_path();
+    let out_path = tmp_path.to_path_buf();
+    let in_os = path.as_os_str();
+    let out_os = out_path.as_os_str();
+
+    if ext == "jxl"
+        && let Some(img) = run_to_temp_png("djxl", &[in_os, out_os], &out_path)
+    {
+        return Some(img);
+    }
+    if matches!(ext.as_str(), "svg" | "svgz")
+        && let Some(img) = run_to_stdout_image(
+            "rsvg-convert",
+            &[
+                "-f".as_ref(),
+                "png".as_ref(),
+                "-w".as_ref(),
+                "256".as_ref(),
+                in_os,
+            ],
+        )
+    {
+        return Some(img);
+    }
+    if ext == "avif"
+        && let Some(img) = run_to_temp_png("avifdec", &[in_os, out_os], &out_path)
+    {
+        return Some(img);
+    }
+    if matches!(ext.as_str(), "avif" | "heic" | "heif")
+        && let Some(img) = run_to_temp_png("heif-convert", &[in_os, out_os], &out_path)
+    {
+        return Some(img);
+    }
+
+    let mut frame_arg = std::ffi::OsString::from(in_os);
+    frame_arg.push("[0]");
+    for tool in ["magick", "convert"] {
+        if let Some(img) = run_to_stdout_image(
+            tool,
+            &[
+                frame_arg.as_os_str(),
+                "-thumbnail".as_ref(),
+                "256x256".as_ref(),
+                "png:-".as_ref(),
+            ],
+        ) {
+            return Some(img);
+        }
+    }
+    if let Some(img) = run_to_stdout_image(
+        "ffmpeg",
+        &[
+            "-loglevel".as_ref(),
+            "error".as_ref(),
+            "-i".as_ref(),
+            in_os,
+            "-frames:v".as_ref(),
+            "1".as_ref(),
+            "-vf".as_ref(),
+            "scale=256:-1".as_ref(),
+            "-f".as_ref(),
+            "image2pipe".as_ref(),
+            "-vcodec".as_ref(),
+            "png".as_ref(),
+            "-".as_ref(),
+        ],
+    ) {
+        return Some(img);
+    }
+    run_to_temp_png(
+        "gdk-pixbuf-thumbnailer",
+        &["-s".as_ref(), "256".as_ref(), in_os, out_os],
+        &out_path,
+    )
 }
 
 pub fn extract_seed_from_image(img: &DynamicImage) -> u32 {
@@ -287,92 +443,124 @@ pub fn probe_desktop_wallpaper(
     cached_path: Option<&Path>,
     cached_mtime: Option<SystemTime>,
 ) -> WallpaperProbe {
-    let Some(path) = detect_wallpaper_path(dark) else {
-        return WallpaperProbe {
-            auto_detected: false,
-            path: None,
-            mtime: None,
-            seed: None,
-        };
-    };
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    if cached_path == Some(path.as_path()) && cached_mtime == mtime && mtime.is_some() {
-        return WallpaperProbe {
-            auto_detected: true,
-            path: Some(path),
-            mtime,
-            seed: None,
-        };
+    let candidates = detect_wallpaper_candidates(dark);
+    for path in candidates {
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        if cached_path == Some(path.as_path()) && cached_mtime == mtime && mtime.is_some() {
+            return WallpaperProbe {
+                auto_detected: true,
+                path: Some(path),
+                mtime,
+                seed: None,
+            };
+        }
+        if let Some(seed) = extract_seed_from_path(&path) {
+            return WallpaperProbe {
+                auto_detected: true,
+                path: Some(path),
+                mtime,
+                seed: Some(seed),
+            };
+        }
     }
-    match extract_seed_from_path(&path) {
-        Some(seed) => WallpaperProbe {
-            auto_detected: true,
-            path: Some(path),
-            mtime,
-            seed: Some(seed),
-        },
-        None => WallpaperProbe {
-            auto_detected: false,
-            path: None,
-            mtime: None,
-            seed: None,
-        },
+    WallpaperProbe {
+        auto_detected: false,
+        path: None,
+        mtime: None,
+        seed: None,
     }
 }
 
-pub fn detect_wallpaper_path(dark: bool) -> Option<PathBuf> {
-    if let Some(p) = detect_gsettings(dark) {
-        return Some(p);
-    }
-    if let Some(p) = detect_kde_plasma() {
-        return Some(p);
-    }
-    if let Some(p) = detect_xfce() {
-        return Some(p);
-    }
-    if let Some(p) = detect_wlroots_or_x11() {
-        return Some(p);
-    }
-    None
+fn is_kde_session() -> bool {
+    std::env::var_os("KDE_FULL_SESSION").is_some()
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .is_some_and(|v| v.to_ascii_lowercase().contains("kde"))
 }
 
-fn readable_image(path: PathBuf) -> Option<PathBuf> {
+pub fn detect_wallpaper_candidates(dark: bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if is_kde_session() {
+        out.extend(detect_kde_plasma_candidates(dark));
+        out.extend(detect_gsettings(dark));
+    } else {
+        out.extend(detect_gsettings(dark));
+        out.extend(detect_kde_plasma_candidates(dark));
+    }
+    out.extend(detect_xfce());
+    out.extend(detect_wlroots_or_x11());
+    let mut unique = Vec::new();
+    for p in out {
+        if !unique.contains(&p) {
+            unique.push(p);
+        }
+    }
+    unique
+}
+
+fn is_native_image(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "ico")
+}
+
+fn is_supported_image(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    SUPPORTED_EXTENSIONS.contains(&ext.as_str())
+}
+
+fn readable_images(path: PathBuf, dark: bool) -> Vec<PathBuf> {
     if path.is_dir() {
-        return pick_plasma_package_image(&path);
+        return pick_plasma_package_images(&path, dark);
     }
     if path.is_file() && std::fs::File::open(&path).is_ok() {
-        Some(path)
+        vec![path]
     } else {
-        None
+        Vec::new()
     }
 }
 
-fn pick_plasma_package_image(dir: &Path) -> Option<PathBuf> {
-    let images_dir = dir.join("contents/images");
-    let entries = std::fs::read_dir(&images_dir).ok()?;
-    let mut best: Option<(u64, PathBuf)> = None;
+fn collect_sorted_images(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(bool, u64, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !path.is_file() || !is_supported_image(&path) {
             continue;
         }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        if !matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "avif"
-        ) {
+        if std::fs::File::open(&path).is_err() {
             continue;
         }
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        if best.as_ref().is_none_or(|(b, _)| size > *b) {
-            best = Some((size, path));
-        }
+        items.push((is_native_image(&path), size, path));
     }
-    best.and_then(|(_, p)| std::fs::File::open(&p).ok().map(|_| p))
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    items.into_iter().map(|(_, _, p)| p).collect()
+}
+
+fn pick_plasma_package_images(dir: &Path, dark: bool) -> Vec<PathBuf> {
+    let subdirs: &[&str] = if dark {
+        &["contents/images_dark", "contents/images"]
+    } else {
+        &["contents/images", "contents/images_dark"]
+    };
+    let mut out = Vec::new();
+    for sub in subdirs {
+        out.extend(collect_sorted_images(&dir.join(sub)));
+    }
+    if out.is_empty() {
+        out.extend(collect_sorted_images(dir));
+    }
+    out
 }
 
 fn parse_file_uri(raw: &str) -> Option<PathBuf> {
@@ -380,7 +568,9 @@ fn parse_file_uri(raw: &str) -> Option<PathBuf> {
     if trimmed.is_empty() || trimmed == "none" {
         return None;
     }
-    if let Some(rest) = trimmed.strip_prefix("file://") {
+    if let Some(rest) = trimmed.strip_prefix("file://localhost/") {
+        Some(PathBuf::from(format!("/{}", percent_decode(rest))))
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
         let decoded = percent_decode(rest);
         Some(PathBuf::from(decoded))
     } else if trimmed.starts_with('/') {
@@ -390,6 +580,34 @@ fn parse_file_uri(raw: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn resolve_plasma_entry(raw: &str, dark: bool) -> Vec<PathBuf> {
+    if let Some(path) = parse_file_uri(raw) {
+        return readable_images(path, dark);
+    }
+    let name = raw.trim().trim_matches(|c| c == '\'' || c == '"');
+    if name.is_empty() || name.contains('/') {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join(".local/share/wallpapers"));
+    }
+    if let Some(dirs) = std::env::var_os("XDG_DATA_DIRS").and_then(|v| v.into_string().ok()) {
+        for dir in dirs.split(':').filter(|s| !s.is_empty()) {
+            roots.push(PathBuf::from(dir).join("wallpapers"));
+        }
+    }
+    roots.push(PathBuf::from("/usr/share/wallpapers"));
+    let mut out = Vec::new();
+    for root in roots {
+        let pkg = root.join(name);
+        if pkg.exists() {
+            out.extend(readable_images(pkg, dark));
+        }
+    }
+    out
 }
 
 fn percent_decode(input: &str) -> String {
@@ -421,14 +639,14 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn run_stdout(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd).args(args).output().ok()?;
+    let out = host_command(cmd).args(args).output().ok()?;
     if !out.status.success() {
         return None;
     }
     String::from_utf8(out.stdout).ok()
 }
 
-fn detect_gsettings(dark: bool) -> Option<PathBuf> {
+fn detect_gsettings(dark: bool) -> Vec<PathBuf> {
     let queries: &[(&str, &str)] = if dark {
         &[
             ("org.gnome.desktop.background", "picture-uri-dark"),
@@ -443,14 +661,15 @@ fn detect_gsettings(dark: bool) -> Option<PathBuf> {
             ("org.mate.background", "picture-filename"),
         ]
     };
+    let mut out = Vec::new();
     for &(schema, key) in queries {
         if let Some(raw) = run_stdout("gsettings", &["get", schema, key])
-            && let Some(p) = parse_file_uri(&raw).and_then(readable_image)
+            && let Some(p) = parse_file_uri(&raw)
         {
-            return Some(p);
+            out.extend(readable_images(p, dark));
         }
     }
-    None
+    out
 }
 
 fn config_home() -> Option<PathBuf> {
@@ -460,52 +679,86 @@ fn config_home() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
 }
 
-fn detect_kde_plasma() -> Option<PathBuf> {
-    let path = config_home()?.join("plasma-org.kde.plasma.desktop-appletsrc");
-    let text = std::fs::read_to_string(path).ok()?;
-    parse_plasma_wallpaper(&text).and_then(readable_image)
-}
-
-fn parse_plasma_wallpaper(text: &str) -> Option<PathBuf> {
-    let mut in_image_section = false;
+fn parse_plasma_entries(text: &str) -> Vec<String> {
+    let mut image_entries = Vec::new();
+    let mut slide_entries = Vec::new();
+    let mut section = 0u8;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            in_image_section = trimmed.contains("[Wallpaper][org.kde.image][General]");
+            section = if trimmed.contains("[Wallpaper][org.kde.image][General]") {
+                1
+            } else if trimmed.contains("[Wallpaper][org.kde.slideshow][General]") {
+                2
+            } else {
+                0
+            };
             continue;
         }
-        if in_image_section
+        if section == 1
             && let Some(val) = trimmed.strip_prefix("Image=")
-            && let Some(p) = parse_file_uri(val)
         {
-            return Some(p);
+            let v = val.trim();
+            if !v.is_empty() {
+                image_entries.push(v.to_string());
+            }
+        } else if section == 2 {
+            if let Some(val) = trimmed.strip_prefix("Image=") {
+                let v = val.trim();
+                if !v.is_empty() {
+                    slide_entries.push(v.to_string());
+                }
+            } else if let Some(val) = trimmed.strip_prefix("SlidePaths=") {
+                for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    slide_entries.push(item.to_string());
+                }
+            }
         }
     }
-    None
+    image_entries.extend(slide_entries);
+    image_entries
 }
 
-fn detect_xfce() -> Option<PathBuf> {
-    let out = run_stdout("xfconf-query", &["-c", "xfce4-desktop", "-l", "-v"])?;
-    for line in out.lines() {
+fn detect_kde_plasma_candidates(dark: bool) -> Vec<PathBuf> {
+    let Some(path) = config_home().map(|c| c.join("plasma-org.kde.plasma.desktop-appletsrc")) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in parse_plasma_entries(&text) {
+        out.extend(resolve_plasma_entry(&entry, dark));
+    }
+    out
+}
+
+fn detect_xfce() -> Vec<PathBuf> {
+    let Some(out_text) = run_stdout("xfconf-query", &["-c", "xfce4-desktop", "-l", "-v"]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in out_text.lines() {
         let mut parts = line.splitn(2, char::is_whitespace);
         let key = parts.next().unwrap_or_default();
         let val = parts.next().unwrap_or_default().trim();
         if key.ends_with("/last-image")
-            && let Some(p) = parse_file_uri(val).and_then(readable_image)
+            && let Some(p) = parse_file_uri(val)
         {
-            return Some(p);
+            out.extend(readable_images(p, false));
         }
     }
-    None
+    out
 }
 
-fn detect_wlroots_or_x11() -> Option<PathBuf> {
-    if let Some(out) = run_stdout("swww", &["query"]) {
-        for line in out.lines() {
+fn detect_wlroots_or_x11() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(out_text) = run_stdout("swww", &["query"]) {
+        for line in out_text.lines() {
             if let Some((_, rhs)) = line.split_once("image:")
-                && let Some(p) = parse_file_uri(rhs).and_then(readable_image)
+                && let Some(p) = parse_file_uri(rhs)
             {
-                return Some(p);
+                out.extend(readable_images(p, false));
             }
         }
     }
@@ -517,8 +770,8 @@ fn detect_wlroots_or_x11() -> Option<PathBuf> {
                     && let Some((_, val)) = rest.split_once('=')
                 {
                     let candidate = val.split(',').next_back().unwrap_or(val).trim();
-                    if let Some(p) = parse_file_uri(candidate).and_then(readable_image) {
-                        return Some(p);
+                    if let Some(p) = parse_file_uri(candidate) {
+                        out.extend(readable_images(p, false));
                     }
                 }
             }
@@ -526,9 +779,9 @@ fn detect_wlroots_or_x11() -> Option<PathBuf> {
         if let Ok(text) = std::fs::read_to_string(cfg.join("nitrogen/bg-saved.cfg")) {
             for line in text.lines() {
                 if let Some(val) = line.trim().strip_prefix("file=")
-                    && let Some(p) = parse_file_uri(val).and_then(readable_image)
+                    && let Some(p) = parse_file_uri(val)
                 {
-                    return Some(p);
+                    out.extend(readable_images(p, false));
                 }
             }
         }
@@ -537,14 +790,12 @@ fn detect_wlroots_or_x11() -> Option<PathBuf> {
         && let Ok(text) = std::fs::read_to_string(PathBuf::from(home).join(".fehbg"))
     {
         for token in text.split('\'') {
-            if token.starts_with('/')
-                && let Some(p) = readable_image(PathBuf::from(token))
-            {
-                return Some(p);
+            if token.starts_with('/') {
+                out.extend(readable_images(PathBuf::from(token), false));
             }
         }
     }
-    None
+    out
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -661,10 +912,18 @@ mod tests {
             parse_file_uri("'file:///home/user/My%20Wallpaper.png'"),
             Some(PathBuf::from("/home/user/My Wallpaper.png"))
         );
-        let cfg = "[Containments][1][Wallpaper][org.kde.image][General]\nImage=file:///usr/share/wall.jpg\n";
         assert_eq!(
-            parse_plasma_wallpaper(cfg),
-            Some(PathBuf::from("/usr/share/wall.jpg"))
+            parse_file_uri("file://localhost/usr/share/wall.jxl"),
+            Some(PathBuf::from("/usr/share/wall.jxl"))
+        );
+        let cfg = "[Containments][1][Wallpaper][org.kde.image][General]\nImage=\n[Containments][2][Wallpaper][org.kde.image][General]\nImage=file:///usr/share/wall.jxl\n[Containments][3][Wallpaper][org.kde.slideshow][General]\nSlidePaths=/usr/share/wallpapers/Next\n";
+        assert_eq!(
+            parse_plasma_entries(cfg),
+            vec!["file:///usr/share/wall.jxl", "/usr/share/wallpapers/Next"]
+        );
+        assert_eq!(
+            clean_ld_library_path("/tmp/.mount_Seika/usr/lib:/usr/lib64", "/tmp/.mount_Seika"),
+            "/usr/lib64"
         );
     }
 

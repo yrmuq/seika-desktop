@@ -3,6 +3,7 @@ mod kde_badge;
 mod links;
 mod material;
 mod metrics;
+mod notifications;
 mod pip;
 mod preview;
 mod rich;

@@ -89,6 +89,7 @@ pub(crate) enum SettingsTab {
     General,
     Sound,
     Camera,
+    Notifications,
     Dev,
     Themes,
     About,
@@ -125,11 +126,15 @@ pub(crate) enum SettingsDropdown {
     Language,
     Corner,
     Theme,
+    PreviewLines,
+    NotificationPreview,
+    MessageSound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SliderKind {
     CueVolume,
+    MessageSoundVolume,
     Camera(usize),
     NoiseSuppression,
     Clicks,
@@ -340,7 +345,7 @@ pub struct SeikaApp {
     pub(crate) color_picker_hue_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) dragging_color: Option<ColorDragMode>,
     pub(crate) chat_search: String,
-    pub(crate) collapse_unread_groups: bool,
+    pub(crate) main_window_active: bool,
     pub(crate) collapse_groups: bool,
     pub(crate) collapse_people: bool,
     pub(crate) collapse_bots: bool,
@@ -417,8 +422,11 @@ impl SeikaApp {
     pub fn new(rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        cx.observe_window_activation(window, |_, _, cx| cx.notify())
-            .detach();
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.main_window_active = window.is_window_active();
+            cx.notify();
+        })
+        .detach();
         cx.observe_window_appearance(window, |app, window, cx| {
             if app.config.theme == ThemePref::System {
                 app.refresh_theme_inputs(matches!(
@@ -601,7 +609,7 @@ impl SeikaApp {
             color_picker_hue_bounds: Rc::new(RefCell::new(None)),
             dragging_color: None,
             chat_search: String::new(),
-            collapse_unread_groups: false,
+            main_window_active: window.is_window_active(),
             collapse_groups: false,
             collapse_people: false,
             collapse_bots: false,
@@ -1219,6 +1227,11 @@ impl SeikaApp {
                     };
                     let is_mine = msg.sender_user_id.is_some() && msg.sender_user_id == my_id;
                     let is_open = self.selected_chat_id == Some(msg.chat_id);
+                    let is_muted = self
+                        .chats
+                        .iter()
+                        .find(|c| c.id == msg.chat_id)
+                        .is_some_and(ChatSummary::muted);
 
                     if let Some(chat) = self.chats.iter_mut().find(|c| c.id == msg.chat_id) {
                         chat.last_call_history = None;
@@ -1242,6 +1255,19 @@ impl SeikaApp {
                         if let Some(user) = msg.sender_user_id {
                             self.activity.typing.remove(&(msg.chat_id, user));
                         }
+                    }
+                    if self.config.message_sound_enabled && !is_mine && !is_muted {
+                        sound_cues::play_message_sound(
+                            self.config.message_sound,
+                            self.config.message_sound_volume,
+                        );
+                    }
+                    if self.config.notifications_enabled
+                        && !is_mine
+                        && !is_muted
+                        && !(self.main_window_active && is_open)
+                    {
+                        self.notify_incoming_message(&msg);
                     }
                     self.sync_taskbar_badge();
                 }
@@ -1423,6 +1449,58 @@ impl SeikaApp {
             self.material.invalidate_probe();
         }
         self.refresh_theme_inputs(system_dark);
+    }
+
+    pub(crate) fn set_preview_lines(&mut self, lines: u8) {
+        self.config.preview_lines = lines.clamp(1, 4);
+        let _ = self.config.save();
+    }
+
+    pub(crate) fn set_notification_preview(&mut self, mode: u8) {
+        self.config.notification_preview = mode.min(2);
+        let _ = self.config.save();
+    }
+
+    pub(crate) fn set_message_sound(&mut self, id: u8) {
+        let max_idx = (sound_cues::MESSAGE_SOUND_COUNT - 1) as u8;
+        self.config.message_sound = id.min(max_idx);
+        let _ = self.config.save();
+    }
+
+    fn notify_incoming_message(&self, msg: &ChatMessage) {
+        let sender = msg
+            .sender_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Seika");
+        let msg_title = msg
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (summary, body) = match self.config.notification_preview {
+            0 => {
+                let summary = match msg_title {
+                    Some(t) => format!("{sender}: {t}"),
+                    None => sender.to_string(),
+                };
+                let plain = crate::rich::plain_preview(&msg.body, self.i18n.t(151));
+                let body = if !plain.trim().is_empty() {
+                    plain
+                } else if let Some(t) = msg_title {
+                    t.to_string()
+                } else if !msg.attachments.is_empty() {
+                    self.i18n.t(366).to_string()
+                } else {
+                    self.i18n.t(376).to_string()
+                };
+                (summary, body)
+            }
+            1 => (sender.to_string(), self.i18n.t(376).to_string()),
+            _ => ("Seika".to_string(), self.i18n.t(376).to_string()),
+        };
+        crate::notifications::send(&summary, &body);
     }
 
     pub(crate) fn toggle_material_you(&mut self, on: bool) {
@@ -1719,6 +1797,9 @@ impl SeikaApp {
             SliderKind::CueVolume => {
                 self.config.cue_volume = (t * 100.).round() as u8;
                 sound_cues::set_volume(self.config.cue_volume);
+            }
+            SliderKind::MessageSoundVolume => {
+                self.config.message_sound_volume = (t * 100.).round() as u8;
             }
             SliderKind::Camera(i) => {
                 self.hardware.settings.levels[i] = if i == 5 {
@@ -2721,6 +2802,12 @@ impl SeikaApp {
         }
         if let Some(slider) = self.dragging_slider.take() {
             self.update_slider_from_pos(slider, ev.position);
+            if slider == SliderKind::MessageSoundVolume {
+                sound_cues::play_message_sound(
+                    self.config.message_sound,
+                    self.config.message_sound_volume,
+                );
+            }
             cx.notify();
             let _ = self.config.save();
         }
@@ -5057,6 +5144,7 @@ impl SeikaApp {
 
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.main_window_active = window.is_window_active();
         self.last_system_dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark

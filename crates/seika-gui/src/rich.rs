@@ -14,7 +14,7 @@ use gpui::{
     MouseButton, MouseDownEvent, ParentElement, Rgba, SharedString, StatefulInteractiveElement,
     StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, px, rgb,
 };
-use pulldown_cmark::{Event, Options, Parser, html};
+use pulldown_cmark::{Event, Options, Parser, TagEnd, html};
 use scraper::{ElementRef, Html, Node};
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
 use tokio::sync::oneshot;
@@ -440,6 +440,73 @@ fn parse(src: &str) -> Vec<Line> {
         }
     }
     rows
+}
+
+pub(crate) fn plain_preview(src: &str, spoiler_label: &str) -> String {
+    let mut out = String::new();
+    let options = Options::ENABLE_GFM
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_DEFINITION_LIST
+        | Options::ENABLE_SUPERSCRIPT
+        | Options::ENABLE_SUBSCRIPT;
+    for seg in split_spoilers(src) {
+        match seg {
+            Segment::Spoiler { title, .. } => {
+                let label = title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(spoiler_label);
+                out.push_str(label);
+            }
+            Segment::Markdown(chunk) => {
+                if chunk.trim().is_empty() {
+                    out.push_str(chunk);
+                    continue;
+                }
+                let leading_newlines = chunk.chars().take_while(|c| *c == '\n').count();
+                for _ in 0..leading_newlines {
+                    out.push('\n');
+                }
+                let core = chunk.trim_matches('\n');
+                let leading_indent: String =
+                    core.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+                let mut rendered = String::new();
+                if !leading_indent.is_empty() && !core.starts_with("```") {
+                    rendered.push_str(&leading_indent);
+                }
+                for event in Parser::new_ext(core, options) {
+                    match event {
+                        Event::Text(t) | Event::Code(t) => rendered.push_str(&t),
+                        Event::Html(t) | Event::InlineHtml(t) => rendered.push_str(&t),
+                        Event::SoftBreak | Event::HardBreak => rendered.push('\n'),
+                        Event::End(
+                            TagEnd::Paragraph
+                            | TagEnd::Heading(..)
+                            | TagEnd::BlockQuote(..)
+                            | TagEnd::Item
+                            | TagEnd::CodeBlock
+                            | TagEnd::TableRow,
+                        ) => {
+                            if !rendered.ends_with('\n') {
+                                rendered.push('\n');
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out.push_str(rendered.trim_end_matches('\n'));
+                let trailing_newlines =
+                    chunk.chars().rev().take_while(|c| *c == '\n').count();
+                for _ in 0..trailing_newlines {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn single_link(rows: &[Line]) -> Option<(&url::Url, &str)> {
@@ -978,5 +1045,21 @@ mod tests {
         );
         assert!(lines.iter().flat_map(|l| &l.spans).any(|(_, s)| s.quote));
         assert!(lines.last().unwrap().spans.len() > 1);
+    }
+    #[test]
+    fn plain_preview_strips_markdown_and_hides_spoilers() {
+        assert_eq!(
+            plain_preview("**Жирный** и *курсив*, `код`.", "Спойлер"),
+            "Жирный и курсив, код."
+        );
+        assert_eq!(
+            plain_preview("[ссылка](https://example.org)\nВторая строка", "Спойлер"),
+            "ссылка\nВторая строка"
+        );
+        assert_eq!(
+            plain_preview("[spoiler=\"Лог\"]секрет[/spoiler]", "Спойлер"),
+            "Лог"
+        );
+        assert_eq!(plain_preview("[spoiler]секрет[/spoiler]", "Спойлер"), "Спойлер");
     }
 }

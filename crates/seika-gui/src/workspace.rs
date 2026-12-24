@@ -466,109 +466,45 @@ impl SeikaApp {
                 list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
             }
         } else {
-            let mut unread_groups: Vec<&ChatSummary> = self
+            let sort_chats = |list: &mut Vec<&ChatSummary>| {
+                list.sort_by_key(|c| {
+                    (
+                        std::cmp::Reverse(c.has_unread()),
+                        std::cmp::Reverse(c.last_message_at),
+                    )
+                });
+            };
+
+            let mut groups: Vec<&ChatSummary> = self
                 .chats
                 .iter()
-                .filter(|c| c.kind == "group" && c.has_unread() && matches_query(c))
+                .filter(|c| c.kind == "group" && matches_query(c))
                 .collect();
-            unread_groups.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
+            sort_chats(&mut groups);
 
-            let mut unread_people: Vec<&ChatSummary> = self
+            let mut people: Vec<&ChatSummary> = self
                 .chats
                 .iter()
-                .filter(|c| {
-                    c.kind == "direct" && !c.is_bot_dm && c.has_unread() && matches_query(c)
-                })
+                .filter(|c| c.kind == "direct" && !c.is_bot_dm && matches_query(c))
                 .collect();
-            unread_people.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
+            sort_chats(&mut people);
 
-            let mut unread_bots: Vec<&ChatSummary> = self
+            let mut bots: Vec<&ChatSummary> = self
                 .chats
                 .iter()
-                .filter(|c| c.is_bot_dm && c.has_unread() && matches_query(c))
+                .filter(|c| c.is_bot_dm && matches_query(c))
                 .collect();
-            unread_bots.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
+            sort_chats(&mut bots);
 
-            let mut read_groups: Vec<&ChatSummary> = self
-                .chats
-                .iter()
-                .filter(|c| c.kind == "group" && !c.has_unread() && matches_query(c))
-                .collect();
-            read_groups.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
-
-            let mut read_people: Vec<&ChatSummary> = self
-                .chats
-                .iter()
-                .filter(|c| {
-                    c.kind == "direct" && !c.is_bot_dm && !c.has_unread() && matches_query(c)
-                })
-                .collect();
-            read_people.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
-
-            let mut read_bots: Vec<&ChatSummary> = self
-                .chats
-                .iter()
-                .filter(|c| c.is_bot_dm && !c.has_unread() && matches_query(c))
-                .collect();
-            read_bots.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
-
-            if !unread_groups.is_empty() {
-                let total_group_unread: i64 = unread_groups.iter().map(|c| c.unread_total()).sum();
-                let collapsed = self.collapse_unread_groups;
-                list_inner = list_inner.child(render_section_header(
-                    "sec-unread-groups",
-                    self.i18n.t(62),
-                    collapsed,
-                    Some((total_group_unread, pal.accent)),
-                    pal,
-                    cx.listener(|this, _, _, cx| {
-                        this.collapse_unread_groups = !this.collapse_unread_groups;
-                        cx.notify();
-                    }),
-                ));
-                if !collapsed {
-                    for chat in &unread_groups {
-                        list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
-                    }
-                }
-                list_inner =
-                    list_inner.child(div().mx(px(12.0)).my(px(4.0)).h(px(1.0)).bg(pal.divider));
-            }
-
-            if !unread_people.is_empty() || !unread_bots.is_empty() {
-                list_inner = list_inner.child(
-                    div()
-                        .px(px(14.0))
-                        .pt(px(6.0))
-                        .pb(px(4.0))
-                        .text_size(px(pal.metrics.get(Metric::Section)))
-                        .text_color(pal.muted)
-                        .child(self.i18n.t(63).to_string()),
-                );
-
-                for chat in &unread_people {
-                    list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
-                }
-
-                if !unread_bots.is_empty() {
-                    list_inner =
-                        list_inner.child(div().mx(px(14.0)).my(px(5.0)).h(px(1.0)).bg(pal.divider));
-                    for chat in &unread_bots {
-                        list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
-                    }
-                }
-
-                list_inner =
-                    list_inner.child(div().mx(px(12.0)).my(px(6.0)).h(px(1.0)).bg(pal.divider));
-            }
-
-            if !read_groups.is_empty() {
+            if !groups.is_empty() {
+                let total_unread: i64 = groups.iter().map(|c| c.unread_total()).sum();
+                let badge = (total_unread > 0).then_some((total_unread, pal.accent));
                 let collapsed = self.collapse_groups;
                 list_inner = list_inner.child(render_section_header(
                     "sec-groups",
                     self.i18n.t(64),
                     collapsed,
-                    None,
+                    badge,
                     pal,
                     cx.listener(|this, _, _, cx| {
                         this.collapse_groups = !this.collapse_groups;
@@ -576,19 +512,21 @@ impl SeikaApp {
                     }),
                 ));
                 if !collapsed {
-                    for chat in &read_groups {
+                    for chat in &groups {
                         list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
                     }
                 }
             }
 
-            if !read_people.is_empty() {
+            if !people.is_empty() {
+                let total_unread: i64 = people.iter().map(|c| c.unread_total()).sum();
+                let badge = (total_unread > 0).then_some((total_unread, pal.accent));
                 let collapsed = self.collapse_people;
                 list_inner = list_inner.child(render_section_header(
                     "sec-people",
                     self.i18n.t(65),
                     collapsed,
-                    None,
+                    badge,
                     pal,
                     cx.listener(|this, _, _, cx| {
                         this.collapse_people = !this.collapse_people;
@@ -596,19 +534,21 @@ impl SeikaApp {
                     }),
                 ));
                 if !collapsed {
-                    for chat in &read_people {
+                    for chat in &people {
                         list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
                     }
                 }
             }
 
-            if !read_bots.is_empty() {
+            if !bots.is_empty() {
+                let total_unread: i64 = bots.iter().map(|c| c.unread_total()).sum();
+                let badge = (total_unread > 0).then_some((total_unread, pal.accent));
                 let collapsed = self.collapse_bots;
                 list_inner = list_inner.child(render_section_header(
                     "sec-bots",
                     self.i18n.t(17),
                     collapsed,
-                    None,
+                    badge,
                     pal,
                     cx.listener(|this, _, _, cx| {
                         this.collapse_bots = !this.collapse_bots;
@@ -616,7 +556,7 @@ impl SeikaApp {
                     }),
                 ));
                 if !collapsed {
-                    for chat in &read_bots {
+                    for chat in &bots {
                         list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
                     }
                 }
@@ -716,7 +656,8 @@ impl SeikaApp {
                 format!("{} · {time}", self.i18n.t(if group { 249 } else { 244 }))
             }
         } else {
-            chat.last_message_preview
+            let raw = chat
+                .last_message_preview
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(if chat.kind == "group" {
@@ -727,8 +668,8 @@ impl SeikaApp {
                     }
                 } else {
                     ""
-                })
-                .to_string()
+                });
+            crate::rich::plain_preview(raw, self.i18n.t(151))
         };
         let time_str = chat.last_message_at.map(format_hhmm).unwrap_or_default();
         let unread = chat.unread_count;
@@ -777,24 +718,36 @@ impl SeikaApp {
             );
         }
 
+        let preview_lines = usize::from(self.config.preview_lines.clamp(1, 4));
+        let mut preview_box = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .text_size(px(pal.metrics.get(Metric::Preview)))
+            .text_color(sub_color);
+        if preview.is_empty() {
+            preview_box = preview_box.child(div().truncate().child(SharedString::from(" ")));
+        } else {
+            for line in preview.split('\n').take(preview_lines) {
+                preview_box = preview_box.child(
+                    div()
+                        .truncate()
+                        .child(if line.is_empty() {
+                            SharedString::from(" ")
+                        } else {
+                            SharedString::from(line.to_owned())
+                        }),
+                );
+            }
+        }
         let mut bottom_row = div()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(6.0))
             .min_w_0()
-            .child(
-                div()
-                    .text_size(px(pal.metrics.get(Metric::Preview)))
-                    .text_color(sub_color)
-                    .truncate()
-                    .flex_1()
-                    .child(if preview.is_empty() {
-                        SharedString::from(" ")
-                    } else {
-                        SharedString::from(preview)
-                    }),
-            );
+            .child(preview_box);
 
         if unread > 0 {
             let badge_color = if selected {
@@ -2705,7 +2658,7 @@ impl SeikaApp {
                     div()
                         .w_full()
                         .px(px(20.0))
-                        .py(px(4.0))
+                        .py(px(8.0))
                         .flex()
                         .justify_center()
                         .flex_shrink_0()
@@ -2765,6 +2718,16 @@ impl SeikaApp {
             }
             let message_id = msg.id;
 
+            let valid_buttons: Vec<_> = msg
+                .buttons
+                .iter()
+                .filter_map(|b| {
+                    let target_url = crate::preview::web_url(&b.url)?;
+                    Some((b.sign.clone(), target_url.to_string()))
+                })
+                .collect();
+            let has_buttons = !valid_buttons.is_empty();
+
             let mut bubble = div()
                 .when(
                     self.chat.highlight.is_some_and(|(id, _)| id == message_id),
@@ -2782,10 +2745,12 @@ impl SeikaApp {
                         cx.notify();
                     }),
                 )
-                .max_w(px(560.0))
+                .when(has_buttons, |d| {
+                    d.w_full().rounded_t(px(14.0)).rounded_b(px(4.0))
+                })
+                .when(!has_buttons, |d| d.max_w(px(560.0)).rounded(px(14.0)))
                 .px(px(14.0))
                 .py(px(9.0))
-                .rounded(px(14.0))
                 .bg(if is_mine {
                     pal.bubble_out
                 } else {
@@ -2795,7 +2760,7 @@ impl SeikaApp {
                 .flex_col()
                 .gap(px(4.0));
 
-            if !is_mine && (is_group || is_bot) {
+            if !is_mine && is_group {
                 let mut author_row = div().flex().items_center().gap(px(6.0)).child(
                     div()
                         .text_size(px(pal.metrics.get(Metric::Author)))
@@ -2861,6 +2826,7 @@ impl SeikaApp {
             {
                 bubble = bubble.child(
                     div()
+                        .mb(px(6.0))
                         .text_size(px(pal.metrics.get(Metric::Message)))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(bubble_text_color)
@@ -2998,35 +2964,6 @@ impl SeikaApp {
                 bubble = bubble.child(self.render_share_card(msg.id, card, pal, cx));
             }
 
-            if !msg.buttons.is_empty() {
-                let mut btn_row = div().flex().flex_wrap().gap(px(6.0)).pt(px(4.0));
-                for (btn_idx, b) in msg.buttons.iter().enumerate() {
-                    let Some(target_url) = crate::preview::web_url(&b.url) else {
-                        continue;
-                    };
-                    let target_str = target_url.to_string();
-                    let label = format!("{} ↗", b.sign);
-                    let btn = div()
-                        .id(SharedString::from(format!("bot-btn-{}-{btn_idx}", msg.id)))
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(pal.attachment_bg)
-                        .text_color(pal.attachment_text)
-                        .text_size(px(pal.metrics.get(Metric::BotButton)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.open_url(&target_str);
-                        }))
-                        .child(label);
-                    btn_row = btn_row.child(btn);
-                }
-                bubble = bubble.child(btn_row);
-            }
-
             let mut bottom = div()
                 .flex()
                 .w_full()
@@ -3082,8 +3019,85 @@ impl SeikaApp {
             }
             bubble = bubble.child(bottom.child(time_str));
 
+            let content_box = if has_buttons {
+                let mut col = div()
+                    .max_w(px(560.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(bubble);
+                let mut make_btn = |idx: usize, sign: String, target_str: String| {
+                    div()
+                        .id(SharedString::from(format!("bot-btn-{}-{idx}", msg.id)))
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .bg(pal.attachment_bg)
+                        .hover(|s| s.bg(pal.item_hover))
+                        .text_color(pal.attachment_text)
+                        .text_size(px(pal.metrics.get(Metric::BotButton)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.open_url(&target_str);
+                        }))
+                        .child(div().truncate().child(format!("{sign} ↗")))
+                };
+                if valid_buttons.len() == 1 {
+                    let (sign, url) = valid_buttons[0].clone();
+                    col = col.child(
+                        make_btn(0, sign, url)
+                            .w_full()
+                            .rounded_t(px(4.0))
+                            .rounded_b(px(14.0)),
+                    );
+                } else if valid_buttons.len() == 2 {
+                    let (s0, u0) = valid_buttons[0].clone();
+                    let (s1, u1) = valid_buttons[1].clone();
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .gap(px(2.0))
+                            .child(
+                                make_btn(0, s0, u0)
+                                    .rounded_tl(px(4.0))
+                                    .rounded_bl(px(14.0))
+                                    .rounded_tr(px(0.0))
+                                    .rounded_br(px(0.0)),
+                            )
+                            .child(
+                                make_btn(1, s1, u1)
+                                    .rounded_tr(px(4.0))
+                                    .rounded_br(px(14.0))
+                                    .rounded_tl(px(0.0))
+                                    .rounded_bl(px(0.0)),
+                            ),
+                    );
+                } else {
+                    let mut grid = div().w_full().flex().flex_col().gap(px(4.0)).pt(px(2.0));
+                    for (pair_idx, pair) in valid_buttons.chunks(2).enumerate() {
+                        let mut btn_row = div().w_full().flex().gap(px(4.0));
+                        for (offset, (sign, url)) in pair.iter().enumerate() {
+                            btn_row = btn_row.child(
+                                make_btn(pair_idx * 2 + offset, sign.clone(), url.clone())
+                                    .rounded(px(10.0)),
+                            );
+                        }
+                        grid = grid.child(btn_row);
+                    }
+                    col = col.child(grid);
+                }
+                col
+            } else {
+                bubble
+            };
+
             let row = if is_mine {
-                div().w_full().flex().justify_end().child(bubble)
+                div().w_full().flex().justify_end().child(content_box)
             } else {
                 let mut left = div().w_full().flex().items_end().gap(px(8.0));
                 if is_group || is_bot {
@@ -3095,12 +3109,12 @@ impl SeikaApp {
                         pal,
                     ));
                 }
-                left.child(bubble)
+                left.child(content_box)
             };
 
             feed = feed.child(
                 row.px(px(20.0))
-                    .py(px(4.0))
+                    .py(px(8.0))
                     .flex_shrink_0()
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                         this.handle_messages_wheel(ev, cx);
@@ -3446,6 +3460,11 @@ impl SeikaApp {
                 (SettingsTab::Themes, "settings-tab-themes", self.i18n.t(99)),
                 (SettingsTab::Sound, "tab-sound", self.i18n.t(129)),
                 (SettingsTab::Camera, "tab-camera", self.i18n.t(261)),
+                (
+                    SettingsTab::Notifications,
+                    "settings-tab-notifications",
+                    self.i18n.t(371),
+                ),
                 (SettingsTab::About, "settings-tab-about", self.i18n.t(93)),
             ];
             if self.config.dev_visible {
@@ -5663,6 +5682,9 @@ impl SeikaApp {
     fn render_modal_settings(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         match self.settings_tab {
             SettingsTab::Camera => self.render_camera(pal, cx),
+            SettingsTab::Notifications => self
+                .render_settings_notifications(pal, cx)
+                .into_any_element(),
             SettingsTab::Sound => self.render_sound(pal, cx).into_any_element(),
             SettingsTab::Dev => self.render_dev(pal, cx).into_any_element(),
             SettingsTab::General => self.render_settings_general(pal, cx).into_any_element(),
@@ -5880,6 +5902,10 @@ impl SeikaApp {
                         this.config.auto_pip = !on;
                     } else if id == "material-you" {
                         this.toggle_material_you(!on);
+                    } else if id == "notifications-enabled" {
+                        this.config.notifications_enabled = !on;
+                    } else if id == "message-sound-enabled" {
+                        this.config.message_sound_enabled = !on;
                     } else {
                         this.config.external_images = !on;
                         this.previews.clear(&mut this.retired_images);
@@ -6115,8 +6141,140 @@ impl SeikaApp {
                 pal,
             ));
         }
+        let sound_count = seika_media::sound_cues::MESSAGE_SOUND_COUNT as u8;
+        let cur_sound = self.config.message_sound.min(sound_count - 1);
+        let sound_open = self.open_settings_dropdown == Some(SettingsDropdown::MessageSound);
+        let mut sound_control = div().relative().w_full().child(
+            div()
+                .id("settings-msg-sound-btn")
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(if sound_open { pal.accent } else { pal.border })
+                .text_size(px(pal.metrics.get(Metric::Dropdown)))
+                .text_color(pal.text)
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let target = Some(SettingsDropdown::MessageSound);
+                    this.open_settings_dropdown = if this.open_settings_dropdown == target {
+                        None
+                    } else {
+                        target
+                    };
+                    cx.notify();
+                }))
+                .child(self.i18n.t(380 + u32::from(cur_sound)).to_string())
+                .child(
+                    div()
+                        .text_size(px(pal.metrics.get(Metric::Arrow)))
+                        .text_color(pal.muted)
+                        .child(if sound_open { "▴" } else { "▾" }),
+                ),
+        );
+        if sound_open {
+            let mut menu = div()
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(pal.divider)
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for idx in 0u8..sound_count {
+                let active = cur_sound == idx;
+                let text_color = if active { pal.accent_text } else { pal.text };
+                let vol = self.config.message_sound_volume;
+                menu = menu.child(
+                    div()
+                        .id(SharedString::from(format!("set-msg-sound-{idx}")))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            pal.item_active
+                        } else {
+                            pal.surface_alt
+                        })
+                        .hover(|s| s.bg(pal.item_hover))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_message_sound(idx);
+                            this.open_settings_dropdown = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(pal.metrics.get(Metric::Dropdown)))
+                                .text_color(text_color)
+                                .child(self.i18n.t(380 + u32::from(idx)).to_string()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("preview-msg-sound-{idx}")))
+                                .w(px(26.0))
+                                .h(px(24.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(pal.surface))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    seika_media::sound_cues::play_message_sound(idx, vol);
+                                    cx.stop_propagation();
+                                }))
+                                .child(render_speaker_icon(false, text_color)),
+                        ),
+                );
+            }
+            sound_control = sound_control.child(dropdown(menu, 226.));
+        }
+        let msg_vol = self.config.message_sound_volume;
         let delay = self.config.test_delay;
-        body.child(div().h(px(1.)).bg(pal.border)).child(
+        body.child(div().h(px(1.)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(377).to_string(),
+                self.preference_toggle(
+                    "message-sound-enabled",
+                    self.config.message_sound_enabled,
+                    pal,
+                    cx,
+                ),
+                pal,
+            ))
+            .child(render_settings_row(
+                self.i18n.t(378).to_string(),
+                sound_control,
+                pal,
+            ))
+            .child(render_settings_row(
+                self.i18n.t(379).to_string(),
+                self.render_slider_control(
+                    "slider-msg-sound",
+                    SliderKind::MessageSoundVolume,
+                    format!("{msg_vol}%"),
+                    f32::from(msg_vol) / 100.,
+                    pal,
+                    cx,
+                ),
+                pal,
+            ))
+            .child(div().h(px(1.)).bg(pal.border))
+            .child(
             div()
                 .flex()
                 .gap(px(16.))
@@ -6162,6 +6320,111 @@ impl SeikaApp {
                     cx,
                 ))),
         )
+    }
+
+    fn render_settings_notifications(
+        &self,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mode = self.config.notification_preview.min(2);
+        let label_for = |m: u8| match m {
+            0 => self.i18n.t(373),
+            1 => self.i18n.t(374),
+            _ => self.i18n.t(375),
+        };
+        let open = self.open_settings_dropdown == Some(SettingsDropdown::NotificationPreview);
+        let mut preview_control = div().relative().child(
+            div()
+                .id("settings-notif-preview-btn")
+                .w(px(226.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(if open { pal.accent } else { pal.border })
+                .text_size(px(pal.metrics.get(Metric::Dropdown)))
+                .text_color(pal.text)
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let notif = Some(SettingsDropdown::NotificationPreview);
+                    this.open_settings_dropdown = if this.open_settings_dropdown == notif {
+                        None
+                    } else {
+                        notif
+                    };
+                    cx.notify();
+                }))
+                .child(label_for(mode).to_string())
+                .child(
+                    div()
+                        .text_size(px(pal.metrics.get(Metric::Arrow)))
+                        .text_color(pal.muted)
+                        .child(if open { "▴" } else { "▾" }),
+                ),
+        );
+        if open {
+            let mut menu = div()
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(pal.divider)
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for opt in 0u8..=2 {
+                let active = mode == opt;
+                menu = menu.child(
+                    div()
+                        .id(SharedString::from(format!("set-notif-preview-{opt}")))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            pal.item_active
+                        } else {
+                            pal.surface_alt
+                        })
+                        .hover(|s| s.bg(pal.item_hover))
+                        .text_size(px(pal.metrics.get(Metric::Dropdown)))
+                        .text_color(if active { pal.accent_text } else { pal.text })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_notification_preview(opt);
+                            this.open_settings_dropdown = None;
+                            cx.notify();
+                        }))
+                        .child(label_for(opt).to_string()),
+                );
+            }
+            preview_control = preview_control.child(dropdown(menu, 226.));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.0))
+            .child(render_settings_row(
+                self.i18n.t(343).to_string(),
+                self.preference_toggle(
+                    "notifications-enabled",
+                    self.config.notifications_enabled,
+                    pal,
+                    cx,
+                ),
+                pal,
+            ))
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(372).to_string(),
+                preview_control,
+                pal,
+            ))
     }
 
     fn render_settings_themes(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6254,6 +6517,79 @@ impl SeikaApp {
             theme_control = theme_control.child(dropdown(menu, 226.));
         }
 
+        let lines_open = self.open_settings_dropdown == Some(SettingsDropdown::PreviewLines);
+        let cur_lines = self.config.preview_lines.clamp(1, 4);
+        let mut lines_control = div().relative().child(
+            div()
+                .id("settings-preview-lines-btn")
+                .w(px(226.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(if lines_open { pal.accent } else { pal.border })
+                .text_size(px(pal.metrics.get(Metric::Dropdown)))
+                .text_color(pal.text)
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_settings_dropdown =
+                        if this.open_settings_dropdown == Some(SettingsDropdown::PreviewLines) {
+                            None
+                        } else {
+                            Some(SettingsDropdown::PreviewLines)
+                        };
+                    cx.notify();
+                }))
+                .child(format!("{cur_lines}"))
+                .child(
+                    div()
+                        .text_size(px(pal.metrics.get(Metric::Arrow)))
+                        .text_color(pal.muted)
+                        .child(if lines_open { "▴" } else { "▾" }),
+                ),
+        );
+        if lines_open {
+            let mut menu = div()
+                .rounded(px(8.0))
+                .bg(pal.surface_alt)
+                .border_1()
+                .border_color(pal.divider)
+                .p(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for count in 1u8..=4 {
+                let active = cur_lines == count;
+                menu = menu.child(
+                    div()
+                        .id(SharedString::from(format!("set-preview-lines-{count}")))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            pal.item_active
+                        } else {
+                            pal.surface_alt
+                        })
+                        .hover(|s| s.bg(pal.item_hover))
+                        .text_size(px(pal.metrics.get(Metric::Dropdown)))
+                        .text_color(if active { pal.accent_text } else { pal.text })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_preview_lines(count);
+                            this.open_settings_dropdown = None;
+                            cx.notify();
+                        }))
+                        .child(format!("{count}")),
+                );
+            }
+            lines_control = lines_control.child(dropdown(menu, 226.));
+        }
+
         let mut rows = div()
             .flex()
             .flex_col()
@@ -6261,6 +6597,12 @@ impl SeikaApp {
             .child(render_settings_row(
                 self.i18n.t(47).to_string(),
                 theme_control,
+                pal,
+            ))
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
+                self.i18n.t(370).to_string(),
+                lines_control,
                 pal,
             ))
             .child(div().h(px(1.0)).bg(pal.border))

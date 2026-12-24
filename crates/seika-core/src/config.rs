@@ -65,6 +65,12 @@ pub struct AppConfig {
     pub test_delay: u16,
     #[serde(default = "default_cue_volume")]
     pub cue_volume: u8,
+    #[serde(default = "default_true")]
+    pub message_sound_enabled: bool,
+    #[serde(default)]
+    pub message_sound: u8,
+    #[serde(default = "default_cue_volume")]
+    pub message_sound_volume: u8,
     #[serde(default)]
     pub input_device: String,
     #[serde(default)]
@@ -105,6 +111,12 @@ pub struct AppConfig {
     pub material_you: bool,
     #[serde(default)]
     pub material_seed: Option<String>,
+    #[serde(default = "default_preview_lines")]
+    pub preview_lines: u8,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
+    #[serde(default)]
+    pub notification_preview: u8,
     #[serde(default)]
     pub saved_username: String,
     #[serde(default)]
@@ -158,6 +170,10 @@ fn default_call_stage_height() -> f32 {
     340.0
 }
 
+fn default_preview_lines() -> u8 {
+    1
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -175,6 +191,9 @@ impl Default for AppConfig {
             click_percent: None,
             test_delay: default_delay(),
             cue_volume: 50,
+            message_sound_enabled: true,
+            message_sound: 0,
+            message_sound_volume: 50,
             input_device: String::new(),
             output_device: String::new(),
             camera_id: String::new(),
@@ -195,6 +214,9 @@ impl Default for AppConfig {
             attachment_color: None,
             material_you: false,
             material_seed: None,
+            preview_lines: default_preview_lines(),
+            notifications_enabled: true,
+            notification_preview: 0,
             saved_username: String::new(),
             refresh_token: None,
             accounts: vec![],
@@ -297,7 +319,10 @@ mod tests {
         let mut cfg:AppConfig=serde_json::from_value(serde_json::json!({"server_url":"","noise_suppression_level":1,"click_suppression":true})).unwrap();
         assert_eq!(cfg.suppression_percentages(), (25, 100));
         assert!(cfg.external_images && !cfg.auto_pip && !cfg.dev_visible);
+        assert!(cfg.notifications_enabled && cfg.notification_preview == 0);
         assert_eq!(cfg.cue_volume, 50);
+        assert!(cfg.message_sound_enabled && cfg.message_sound == 0);
+        assert_eq!(cfg.message_sound_volume, 50);
         cfg.input_device = "pw:test-in".into();
         cfg.output_device = "pw:test-out".into();
         cfg.camera_id = "usb-1234-abcd-serial".into();

@@ -134,10 +134,10 @@ mod imp {
     }
 
     /// Keep device startup off the UI thread.
-    pub fn play(cue: super::Cue) {
-        if super::gain() == 0. {
-            return;
-        }
+    fn play_samples<F>(mut render: F)
+    where
+        F: FnMut(u64) -> Option<f32> + Send + 'static,
+    {
         std::thread::spawn(move || {
             let done = Arc::new(AtomicBool::new(false));
             if pipewire::is_available() {
@@ -146,7 +146,7 @@ mod imp {
                 if let Ok(pw) = PwPlayoutStream::start(move |out: &mut [f32], max_frames: u32| {
                     let frames = max_frames as usize;
                     for i in 0..frames {
-                        let s = match super::sample(cue, idx) {
+                        let s = match render(idx) {
                             Some(v) => {
                                 idx += 1;
                                 v
@@ -164,7 +164,7 @@ mod imp {
                     }
                     max_frames
                 }) {
-                    for _ in 0..20 {
+                    for _ in 0..24 {
                         if done.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(60));
                             break;
@@ -191,7 +191,7 @@ mod imp {
                 cfg,
                 move |data: &mut [f32], _| {
                     for pair in data.as_chunks_mut::<2>().0 {
-                        let s = match super::sample(cue, idx) {
+                        let s = match render(idx) {
                             Some(v) => {
                                 idx += 1;
                                 v
@@ -211,9 +211,31 @@ mod imp {
                 return;
             };
             if stream.play().is_ok() {
-                std::thread::sleep(Duration::from_millis(450));
+                for _ in 0..24 {
+                    if done.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(60));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
             }
         });
+    }
+
+    pub fn play(cue: super::Cue) {
+        if super::gain() == 0. {
+            return;
+        }
+        play_samples(move |idx| super::sample(cue, idx));
+    }
+
+    pub fn play_message_sound(id: u8, volume: u8) {
+        let clamped_vol = volume.min(100);
+        if clamped_vol == 0 {
+            return;
+        }
+        let sound = id.min((super::MESSAGE_SOUND_COUNT - 1) as u8);
+        play_samples(move |idx| super::message_sound_sample(sound, idx, clamped_vol));
     }
 }
 
@@ -228,9 +250,13 @@ mod imp {
     }
 
     pub fn play(_: super::Cue) {}
+
+    pub fn play_message_sound(_: u8, _: u8) {}
 }
 
-pub use imp::{RingtoneHandle, play};
+pub use imp::{RingtoneHandle, play, play_message_sound};
+
+pub const MESSAGE_SOUND_COUNT: usize = 10;
 
 use std::sync::atomic::{AtomicU8, Ordering};
 static VOLUME: AtomicU8 = AtomicU8::new(50);
@@ -289,6 +315,85 @@ fn sample(cue: Cue, index: u64) -> Option<f32> {
     Some(value * 0.28 * gain())
 }
 
+#[cfg(feature = "livekit-rtc")]
+fn tone(dt: f32, dur: f32, freq: f32, harm2: f32, harm3: f32, decay: f32) -> f32 {
+    if dt < 0. || dt >= dur {
+        return 0.;
+    }
+    let env = (dt / 0.005).min(1.) * (-decay * dt / dur).exp() * ((dur - dt) / 0.01).min(1.);
+    let phase = std::f32::consts::TAU * freq * dt;
+    (phase.sin() + harm2 * (phase * 2.).sin() + harm3 * (phase * 3.).sin()) * env
+}
+
+#[cfg(feature = "livekit-rtc")]
+fn sweep(dt: f32, dur: f32, f0: f32, f1: f32, decay: f32) -> f32 {
+    if dt < 0. || dt >= dur {
+        return 0.;
+    }
+    let env = (dt / 0.004).min(1.) * (-decay * dt / dur).exp() * ((dur - dt) / 0.008).min(1.);
+    let phase = std::f32::consts::TAU * (f0 * dt + 0.5 * (f1 - f0) * dt * dt / dur);
+    phase.sin() * env
+}
+
+#[cfg(feature = "livekit-rtc")]
+fn message_sound_sample(id: u8, index: u64, volume: u8) -> Option<f32> {
+    let t = index as f32 / 48_000.;
+    let vol = f32::from(volume.min(100)) / 100.;
+    let (raw, length) = match id {
+        // 0: Drop — soft rising droplet
+        0 => (sweep(t, 0.16, 587.33, 880., 5.0) * 0.34, 0.16),
+        // 1: Chime — shimmering bell ping
+        1 => (
+            (tone(t, 0.36, 1046.5, 0.28, 0.10, 5.5) + tone(t, 0.30, 3139.5, 0., 0., 8.0) * 0.12)
+                * 0.28,
+            0.36,
+        ),
+        // 2: Pop — crisp bubble pop
+        2 => (sweep(t, 0.11, 320., 760., 6.0) * 0.36, 0.11),
+        // 3: Note — warm marimba tone
+        3 => (tone(t, 0.22, 523.25, 0.30, 0.08, 6.0) * 0.32, 0.22),
+        // 4: Duo — ascending two-note ping
+        4 => (
+            (tone(t, 0.16, 659.25, 0.14, 0., 4.5) + tone(t - 0.09, 0.22, 987.77, 0.14, 0., 5.0))
+                * 0.28,
+            0.31,
+        ),
+        // 5: Glass — delicate high tap
+        5 => (tone(t, 0.24, 1318.51, 0.18, 0.05, 7.0) * 0.28, 0.24),
+        // 6: Pulse — double soft blip
+        6 => (
+            (tone(t, 0.08, 698.46, 0.08, 0., 4.0) + tone(t - 0.12, 0.09, 698.46, 0.08, 0., 4.5))
+                * 0.30,
+            0.21,
+        ),
+        // 7: Breeze — gentle descending pair
+        7 => (
+            (tone(t, 0.19, 880., 0.10, 0., 4.2) + tone(t - 0.11, 0.23, 659.25, 0.10, 0., 4.8))
+                * 0.28,
+            0.34,
+        ),
+        // 8: Chord — fast triad arpeggio
+        8 => (
+            (tone(t, 0.28, 523.25, 0.12, 0., 5.0)
+                + tone(t - 0.05, 0.27, 659.25, 0.12, 0., 5.2)
+                + tone(t - 0.10, 0.26, 783.99, 0.12, 0., 5.4))
+                * 0.22,
+            0.36,
+        ),
+        // 9: Echo — warm ping with quiet repeat
+        _ => (
+            (tone(t, 0.20, 783.99, 0.16, 0., 5.8)
+                + tone(t - 0.15, 0.26, 783.99, 0.10, 0., 6.0) * 0.45)
+                * 0.30,
+            0.41,
+        ),
+    };
+    if t >= length {
+        return None;
+    }
+    Some((raw * vol).clamp(-0.9, 0.9))
+}
+
 #[cfg(all(test, feature = "livekit-rtc"))]
 #[test]
 fn cues_are_distinct_short_and_bounded() {
@@ -301,5 +406,26 @@ fn cues_are_distinct_short_and_bounded() {
         assert!(signal.len() < 19200 && signal.iter().any(|s| s.abs() > 0.02));
         assert!(signal.iter().all(|s| s.abs() < 1.));
         assert!(signals.insert(signal.iter().map(|s| s.to_bits()).collect::<Vec<_>>()));
+    }
+}
+
+#[cfg(all(test, feature = "livekit-rtc"))]
+#[test]
+fn message_sounds_are_distinct_short_and_bounded() {
+    let mut signals = std::collections::HashSet::new();
+    for id in 0..MESSAGE_SOUND_COUNT as u8 {
+        let signal: Vec<_> = (0..24_000)
+            .map_while(|i| message_sound_sample(id, i, 100))
+            .collect();
+        assert!(
+            !signal.is_empty() && signal.len() < 24_000,
+            "sound {id} length"
+        );
+        assert!(signal.iter().any(|s| s.abs() > 0.02), "sound {id} silent");
+        assert!(signal.iter().all(|s| s.abs() < 1.), "sound {id} clipped");
+        assert!(
+            signals.insert(signal.iter().map(|s| s.to_bits()).collect::<Vec<_>>()),
+            "sound {id} duplicate"
+        );
     }
 }
