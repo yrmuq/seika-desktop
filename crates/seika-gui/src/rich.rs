@@ -289,7 +289,7 @@ enum Segment<'a> {
 
 fn match_spoiler_open(src: &str, start: usize) -> Option<(Option<String>, usize)> {
     let rest = src.get(start..)?;
-    if rest.len() < "[spoiler]".len() || !rest[..8].eq_ignore_ascii_case("[spoiler") {
+    if rest.len() < "[spoiler]".len() || !rest.as_bytes()[..8].eq_ignore_ascii_case(b"[spoiler") {
         return None;
     }
     let after = &rest[8..];
