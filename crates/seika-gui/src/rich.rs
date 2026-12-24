@@ -491,11 +491,7 @@ pub(crate) fn plain_preview(src: &str, spoiler_label: &str) -> String {
                             | TagEnd::Item
                             | TagEnd::CodeBlock
                             | TagEnd::TableRow,
-                        ) => {
-                            if !rendered.ends_with('\n') {
-                                rendered.push('\n');
-                            }
-                        }
+                        ) if !rendered.ends_with('\n') => rendered.push('\n'),
                         _ => {}
                     }
                 }

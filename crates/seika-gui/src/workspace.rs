@@ -3022,7 +3022,7 @@ impl SeikaApp {
                     .flex_col()
                     .gap(px(2.0))
                     .child(bubble);
-                let mut make_btn = |idx: usize, sign: String, target_str: String| {
+                let make_btn = |idx: usize, sign: String, target_str: String| {
                     div()
                         .id(SharedString::from(format!("bot-btn-{}-{idx}", msg.id)))
                         .flex_1()
