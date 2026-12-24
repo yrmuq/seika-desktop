@@ -179,6 +179,30 @@ pub struct BotButton {
     #[serde(default)]
     pub payload: serde_json::Value,
     pub confirm: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub row: Option<u8>,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BotCardField {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BotCard {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<BotCardField>,
+    #[serde(default)]
+    pub footer: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -244,6 +268,8 @@ pub struct ChatMessage {
     #[serde(default)]
     pub buttons: Vec<BotButton>,
     #[serde(default)]
+    pub card: Option<BotCard>,
+    #[serde(default)]
     pub shares: Vec<ShareCard>,
     pub created_at: DateTime<Utc>,
 }
@@ -286,6 +312,8 @@ pub struct BotInfo {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub token_prefix: String,
+    #[serde(default)]
+    pub allow_critical_push: bool,
     pub webhook_path: String,
     pub outbound_webhook_url: Option<String>,
     pub api_token: Option<String>,

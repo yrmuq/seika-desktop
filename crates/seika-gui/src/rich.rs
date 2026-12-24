@@ -11,8 +11,8 @@ use ego_tree::NodeRef;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement, InteractiveText,
-    MouseButton, MouseDownEvent, ParentElement, Rgba, SharedString, StrikethroughStyle, Styled,
-    StyledText, UnderlineStyle, div, px, rgb,
+    MouseButton, MouseDownEvent, ParentElement, Rgba, SharedString, StatefulInteractiveElement,
+    StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, px, rgb,
 };
 use pulldown_cmark::{Event, Options, Parser, html};
 use scraper::{ElementRef, Html, Node};
@@ -46,6 +46,7 @@ struct Line {
     text: String,
     spans: Vec<(Range<usize>, Style)>,
     image: Option<(url::Url, String)>,
+    collapsible: Option<(String, String)>,
     rule: bool,
     table: bool,
 }
@@ -262,7 +263,39 @@ impl Document {
                 style.highlight.background_color = Some(rgb(0xffdf75).into());
                 style.highlight.color = Some(rgb(0x171717).into());
             }
-            "spoiler" | "details" => style.spoiler = true,
+            "spoiler" => style.spoiler = true,
+            "details" => {
+                if let Some(sum) = el
+                    .children()
+                    .filter_map(ElementRef::wrap)
+                    .find(|c| c.value().name().eq_ignore_ascii_case("summary"))
+                {
+                    let summary_text = sum.text().collect::<String>().trim().to_owned();
+                    let mut body_parts = Vec::new();
+                    for child in el.children() {
+                        if ElementRef::wrap(child)
+                            .is_some_and(|c| c.value().name().eq_ignore_ascii_case("summary"))
+                        {
+                            continue;
+                        }
+                        if let Some(t) = child.value().as_text() {
+                            body_parts.push(t.to_string());
+                        } else if let Some(c) = ElementRef::wrap(child) {
+                            body_parts.push(c.text().collect::<String>());
+                        }
+                    }
+                    let body_text = body_parts.concat().trim().to_owned();
+                    if !summary_text.is_empty() && !body_text.is_empty() {
+                        self.finish();
+                        self.rows.push(Line {
+                            collapsible: Some((summary_text, body_text)),
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                }
+                style.spoiler = true;
+            }
             "span" if el.attr("class") == Some("spoiler") => style.spoiler = true,
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 style.heading = tag.as_bytes()[1] - b'0';
@@ -562,6 +595,46 @@ impl SeikaApp {
             }
             if line.rule {
                 body = body.child(div().h(px(1.)).w_full().bg(pal.border));
+                continue;
+            }
+            if let Some((summary, details_body)) = &line.collapsible {
+                let open = self.rich.shown.contains(&(id, i, 0));
+                let mut box_el = div()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(pal.attachment_bg)
+                    .text_color(pal.attachment_text)
+                    .border_1()
+                    .border_color(pal.border)
+                    .px(px(10.))
+                    .py(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("details-{id}-{i}")))
+                            .cursor_pointer()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(normal))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                if !app.rich.shown.remove(&(id, i, 0)) {
+                                    app.rich.shown.insert((id, i, 0));
+                                }
+                                cx.notify();
+                            }))
+                            .child(format!("{} {summary}", if open { "▾" } else { "▸" })),
+                    );
+                if open {
+                    box_el = box_el.child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(pal.metrics.get(Metric::Code)))
+                            .text_color(pal.attachment_text)
+                            .child(details_body.clone()),
+                    );
+                }
+                body = body.child(box_el);
                 continue;
             }
             let Some((_, first)) = line.spans.first() else {

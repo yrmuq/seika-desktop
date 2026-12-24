@@ -2866,6 +2866,76 @@ impl SeikaApp {
                 ));
             }
 
+            if let Some(card) = &msg.card {
+                let bar = match card.severity.as_deref() {
+                    Some("critical") => pal.danger,
+                    Some("warning") => rgb(0xd97706),
+                    Some("success") => pal.success,
+                    _ => pal.accent,
+                };
+                let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
+                if let Some(title) = card
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body = body.child(
+                        div()
+                            .text_size(px(pal.metrics.get(Metric::Message)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(pal.attachment_text)
+                            .child(title.to_string()),
+                    );
+                }
+                for field in &card.fields {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .text_size(px(pal.metrics.get(Metric::Preview)))
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(pal.attachment_muted)
+                                    .child(format!("{}:", field.label)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(pal.attachment_text)
+                                    .child(field.value.clone()),
+                            ),
+                    );
+                }
+                if let Some(footer) = card
+                    .footer
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    body = body.child(
+                        div()
+                            .pt(px(2.0))
+                            .text_size(px(pal.metrics.get(Metric::Time)))
+                            .text_color(pal.attachment_muted)
+                            .child(footer.to_string()),
+                    );
+                }
+                bubble = bubble.child(
+                    div()
+                        .mt(px(2.0))
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(pal.attachment_bg)
+                        .border_l(px(3.0))
+                        .border_color(bar)
+                        .flex()
+                        .child(body),
+                );
+            }
+
             for (index, att) in msg.attachments.iter().enumerate() {
                 if (att.content_type.starts_with("image/")
                     || crate::app::chat::is_photo(&att.filename))
@@ -2961,21 +3031,43 @@ impl SeikaApp {
             }
 
             if !msg.buttons.is_empty() {
-                let mut btn_row = div().flex().flex_wrap().gap(px(6.0)).pt(px(4.0));
+                let mut grouped: std::collections::BTreeMap<
+                    u8,
+                    Vec<&seika_core::models::BotButton>,
+                > = std::collections::BTreeMap::new();
                 for b in &msg.buttons {
-                    let msg_id = msg.id;
-                    let act_id = b.id.clone();
-                    let bg = match b.style.as_str() {
-                        "primary" => pal.accent,
-                        "danger" => pal.danger,
-                        _ => pal.attachment_bg,
-                    };
-                    let fg = match b.style.as_str() {
-                        "primary" | "danger" => pal.accent_text,
-                        _ => pal.attachment_text,
-                    };
-                    btn_row = btn_row.child(
-                        div()
+                    grouped.entry(b.row.unwrap_or(0)).or_default().push(b);
+                }
+                let mut col = div().flex().flex_col().gap(px(6.0)).pt(px(4.0));
+                for row_buttons in grouped.into_values() {
+                    let mut btn_row = div().flex().flex_wrap().gap(px(6.0));
+                    for b in row_buttons {
+                        let url = b
+                            .url
+                            .as_deref()
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            .map(ToString::to_string);
+                        let busy = self
+                            .pending_bot_actions
+                            .contains_key(&(msg.id, b.id.clone()));
+                        let disabled = b.disabled || busy;
+                        let bg = match b.style.as_str() {
+                            "primary" => pal.accent,
+                            "danger" => pal.danger,
+                            _ => pal.attachment_bg,
+                        };
+                        let fg = match b.style.as_str() {
+                            "primary" | "danger" => pal.accent_text,
+                            _ => pal.attachment_text,
+                        };
+                        let label = if busy {
+                            "…".to_string()
+                        } else if url.is_some() {
+                            format!("{} ↗", b.label)
+                        } else {
+                            b.label.clone()
+                        };
+                        let mut btn = div()
                             .id(SharedString::from(format!("bot-btn-{}-{}", msg.id, b.id)))
                             .px(px(12.0))
                             .py(px(6.0))
@@ -2986,15 +3078,39 @@ impl SeikaApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.click_bot_button(msg_id, &act_id);
-                                cx.notify();
-                            }))
-                            .child(b.label.clone()),
-                    );
+                            .child(label);
+                        if disabled {
+                            btn = btn.opacity(0.55);
+                        } else if let Some(target_url) = url {
+                            btn = btn
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.open_url(&target_url);
+                                }));
+                        } else {
+                            let msg_id = msg.id;
+                            let act_id = b.id.clone();
+                            let confirm = b.confirm.clone();
+                            btn = btn.cursor_pointer().on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(prompt) = &confirm {
+                                        this.pending_confirm = Some(ConfirmAction::BotAction {
+                                            msg_id,
+                                            action_id: act_id.clone(),
+                                            prompt: prompt.clone(),
+                                        });
+                                    } else {
+                                        this.click_bot_button(msg_id, &act_id);
+                                    }
+                                    cx.notify();
+                                },
+                            ));
+                        }
+                        btn_row = btn_row.child(btn);
+                    }
+                    col = col.child(btn_row);
                 }
-                bubble = bubble.child(btn_row);
+                bubble = bubble.child(col);
             }
 
             let mut bottom = div()
@@ -3615,7 +3731,7 @@ impl SeikaApp {
         if settings && let Some(target) = self.color_picker_target {
             backdrop = backdrop.child(self.render_color_picker_overlay(target, pal, cx));
         }
-        if !settings && let Some(action) = self.pending_confirm {
+        if !settings && let Some(action) = &self.pending_confirm {
             backdrop = backdrop.child(self.render_confirm_overlay(action, pal, cx));
         }
 
@@ -4988,7 +5104,7 @@ impl SeikaApp {
 
     fn render_confirm_overlay(
         &self,
-        action: ConfirmAction,
+        action: &ConfirmAction,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -5008,6 +5124,9 @@ impl SeikaApp {
                 self.i18n.t(102).to_string(),
                 false,
             ),
+            ConfirmAction::BotAction { prompt, .. } => {
+                (prompt.clone(), self.i18n.t(102).to_string(), false)
+            }
         };
 
         let card = div()

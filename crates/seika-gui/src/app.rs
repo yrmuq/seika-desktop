@@ -80,11 +80,16 @@ pub(crate) enum InlineEditField {
     BotWebhook,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfirmAction {
     SignOut,
     DeleteBot,
     RerollBotToken,
+    BotAction {
+        msg_id: Uuid,
+        action_id: String,
+        prompt: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +396,10 @@ pub struct SeikaApp {
     pub(crate) inline_info_open: bool,
     pub(crate) avatar_hovered: bool,
     pub(crate) pending_confirm: Option<ConfirmAction>,
+    pub(crate) pending_bot_actions: HashMap<
+        (Uuid, String),
+        oneshot::Receiver<seika_core::errors::ClientResult<serde_json::Value>>,
+    >,
     pub(crate) last_created_bot_token: Option<String>,
     pub(crate) show_owner_leave_prompt: bool,
 
@@ -652,6 +661,7 @@ impl SeikaApp {
             inline_info_open: false,
             avatar_hovered: false,
             pending_confirm: None,
+            pending_bot_actions: HashMap::new(),
             last_created_bot_token: None,
             show_owner_leave_prompt: false,
             active_call: None,
@@ -805,6 +815,42 @@ impl SeikaApp {
             changed = true;
             false
         });
+        let mut bot_done = Vec::new();
+        self.pending_bot_actions
+            .retain(|_, rx| match rx.try_recv() {
+                Err(TryRecvError::Empty) => true,
+                Ok(res) => {
+                    bot_done.push(res);
+                    changed = true;
+                    false
+                }
+                Err(TryRecvError::Closed) => {
+                    changed = true;
+                    false
+                }
+            });
+        for res in bot_done {
+            match res {
+                Ok(val) => {
+                    if let Some(notice) = val.get("ephemeral_notice").and_then(|v| v.as_str()) {
+                        self.status_banner = Some(notice.to_string());
+                    }
+                    if !val
+                        .get("accepted")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        self.refresh_selected_chat();
+                    }
+                }
+                Err(e) => {
+                    self.error_banner = Some(
+                        self.i18n
+                            .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                    );
+                }
+            }
+        }
 
         // -2. Poll non-blocking auth / TOTP task
         if let Some(rx) = self.pending_auth_rx.as_mut() {
@@ -1211,6 +1257,14 @@ impl SeikaApp {
                         let trimmed = msg.content.trim();
                         if !trimmed.is_empty() {
                             trimmed.chars().take(80).collect::<String>()
+                        } else if let Some(title) = msg
+                            .card
+                            .as_ref()
+                            .and_then(|c| c.title.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            title.chars().take(80).collect::<String>()
                         } else if !msg.attachments.is_empty() {
                             "[File]".to_string()
                         } else {
@@ -3321,6 +3375,9 @@ impl SeikaApp {
             ConfirmAction::SignOut => self.sign_out(),
             ConfirmAction::DeleteBot => self.delete_profile_bot(),
             ConfirmAction::RerollBotToken => self.reroll_profile_bot_token(),
+            ConfirmAction::BotAction {
+                msg_id, action_id, ..
+            } => self.click_bot_button(msg_id, &action_id),
         }
     }
 
@@ -3812,23 +3869,19 @@ impl SeikaApp {
     }
 
     pub(crate) fn click_bot_button(&mut self, msg_id: Uuid, action_id: &str) {
+        let key = (msg_id, action_id.to_string());
+        if self.pending_bot_actions.contains_key(&key) {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
-        match self.rt.block_on(client.click_button(msg_id, action_id)) {
-            Ok(val) => {
-                if let Some(notice) = val.get("ephemeral_notice").and_then(|v| v.as_str()) {
-                    self.status_banner = Some(notice.to_string());
-                }
-                self.refresh_selected_chat();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+        let (tx, rx) = oneshot::channel();
+        self.pending_bot_actions.insert(key, rx);
+        let action = action_id.to_string();
+        self.rt.spawn(async move {
+            let _ = tx.send(client.click_button(msg_id, &action).await);
+        });
     }
 
     fn load_group_faces(&mut self) {
