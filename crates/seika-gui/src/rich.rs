@@ -763,7 +763,7 @@ impl SeikaApp {
                     .box_scrolls
                     .borrow_mut()
                     .entry((id, i))
-                    .or_insert_with(ScrollHandle::new)
+                    .or_default()
                     .clone();
                 let mut actions = div().flex().items_center().gap(px(2.)).flex_shrink_0();
                 if *hidden {
