@@ -11,10 +11,11 @@ use std::{
 use ego_tree::NodeRef;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    ClipboardItem, Context, Div, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
-    InteractiveText, IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Rgba,
-    SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText,
-    UnderlineStyle, canvas, div, point, px, rgb,
+    BorderStyle, Bounds, ClipboardItem, Context, Div, Edges, FontStyle, FontWeight, HighlightStyle,
+    Hsla, InteractiveElement, InteractiveText, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, PathBuilder, Rgba, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledText, UnderlineStyle, canvas,
+    div, point, px, quad, rgb, size,
 };
 use pulldown_cmark::{Event, Options, Parser, TagEnd, html};
 use scraper::{ElementRef, Html, Node};
@@ -317,17 +318,19 @@ fn find_box_close(src: &str, from: usize) -> Option<(usize, usize, bool)> {
     None
 }
 
+fn flatten_box_text(src: &str) -> String {
+    src.trim_matches(['\r', '\n'])
+        .replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+}
+
 fn mask_text(src: &str) -> String {
-    src.split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                String::new()
-            } else {
-                "•".repeat(line.chars().count().clamp(8, 16))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let flat = flatten_box_text(src);
+    if flat.is_empty() {
+        String::new()
+    } else {
+        "•".repeat(flat.chars().count().clamp(8, 16))
+    }
 }
 
 fn match_spoiler_open(src: &str, start: usize) -> Option<(Option<String>, usize)> {
@@ -502,7 +505,7 @@ fn parse_with_spoilers(src: &str, allow_spoilers: bool) -> Vec<Line> {
             }
             Segment::CopyBox { body, hidden } => {
                 rows.push(Line {
-                    copy_box: Some((body.to_owned(), hidden)),
+                    copy_box: Some((flatten_box_text(body), hidden)),
                     ..Default::default()
                 });
             }
@@ -534,7 +537,7 @@ pub(crate) fn plain_preview(src: &str, spoiler_label: &str, hidden_label: &str) 
                 out.push_str(hidden_label);
             }
             Segment::CopyBox { body, .. } => {
-                out.push_str(body);
+                out.push_str(&flatten_box_text(body));
             }
             Segment::Markdown(chunk) => {
                 if chunk.trim().is_empty() {
@@ -631,11 +634,15 @@ pub(crate) struct Rich {
     shown: HashSet<(Uuid, usize)>,
     revealed: HashSet<(Uuid, usize)>,
     copied: HashMap<(Uuid, usize), Instant>,
+    box_scrolls: RefCell<HashMap<(Uuid, usize), ScrollHandle>>,
 }
 impl Rich {
     pub fn trim(&mut self, max: usize) {
         if self.cache.get_mut().len() > max {
             self.cache.get_mut().clear();
+        }
+        if self.box_scrolls.get_mut().len() > max.saturating_mul(4) {
+            self.box_scrolls.get_mut().clear();
         }
     }
 
@@ -749,11 +756,130 @@ impl SeikaApp {
                 } else {
                     mask_text(value)
                 };
+                let code_size = pal.metrics.get(Metric::Code);
+                let box_h = 24.0_f32.max(code_size * 1.35);
+                let scroll_handle = self
+                    .rich
+                    .box_scrolls
+                    .borrow_mut()
+                    .entry((id, i))
+                    .or_insert_with(ScrollHandle::new)
+                    .clone();
                 let mut actions = div().flex().items_center().gap(px(2.)).flex_shrink_0();
                 if *hidden {
                     actions = actions.child(self.render_eye_button(id, i, is_revealed, pal, cx));
                 }
                 actions = actions.child(self.render_copy_button(id, i, value.clone(), pal, cx));
+                let content = if is_revealed {
+                    let selection = self.chat.selection.range(id, i, display.len());
+                    let mut highlights = Vec::new();
+                    if !selection.is_empty()
+                        && display.is_char_boundary(selection.start)
+                        && display.is_char_boundary(selection.end)
+                    {
+                        highlights.push((
+                            selection,
+                            HighlightStyle {
+                                background_color: Some(pal.accent.into()),
+                                color: Some(pal.accent_text.into()),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    let styled = StyledText::new(display.clone()).with_highlights(highlights);
+                    let layout = styled.layout().clone();
+                    rows.push(crate::app::chat::TextRow {
+                        line: i,
+                        text: display,
+                        links: vec![],
+                        layout: layout.clone(),
+                    });
+                    let handle_wheel = scroll_handle.clone();
+                    let handle_fade = scroll_handle.clone();
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(box_h))
+                        .overflow_hidden()
+                        .on_scroll(cx.listener(move |_, ev: &ScrollEvent, _, cx| {
+                            let max_x: f32 = handle_wheel.max_offset().x.into();
+                            if max_x <= 0.5 {
+                                return;
+                            }
+                            let cur_x: f32 = handle_wheel.offset().x.into();
+                            let delta = ev.delta.pixel_delta(px(28.));
+                            let dx: f32 = delta.x.into();
+                            let dy: f32 = delta.y.into();
+                            let raw = if dx.abs() > dy.abs() { dx } else { dy };
+                            let step = if matches!(ev.delta, ScrollDelta::Lines(_)) {
+                                raw * 1.5
+                            } else {
+                                raw
+                            };
+                            let next_x = (cur_x + step).clamp(-max_x, 0.0);
+                            handle_wheel.set_offset(point(px(next_x), px(0.)));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("rich-box-scroll-{id}-{i}")))
+                                .track_scroll(&scroll_handle)
+                                .w_full()
+                                .h_full()
+                                .overflow_x_scroll()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .font_family("monospace")
+                                        .text_size(px(code_size))
+                                        .cursor_text()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
+                                                let index = layout
+                                                    .index_for_position(ev.position)
+                                                    .unwrap_or_else(|ix| ix);
+                                                app.active_field = crate::app::ActiveField::None;
+                                                app.chat.selection = crate::app::chat::Selection {
+                                                    id,
+                                                    start: (i, index),
+                                                    end: (i, index),
+                                                    dragging: true,
+                                                };
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(styled),
+                                ),
+                        )
+                        .child(render_box_edge_fade(handle_fade, pal.attachment_bg))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(box_h))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .font_family("monospace")
+                                .text_size(px(code_size))
+                                .child(display),
+                        )
+                        .into_any_element()
+                };
                 body = body.child(
                     div()
                         .w_full()
@@ -766,18 +892,10 @@ impl SeikaApp {
                         .pr(px(6.))
                         .py(px(6.))
                         .flex()
-                        .items_start()
+                        .items_center()
                         .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .py(px(2.))
-                                .font_family("monospace")
-                                .text_size(px(pal.metrics.get(Metric::Code)))
-                                .child(display),
-                        )
+                        .gap(px(4.))
+                        .child(content)
                         .child(actions),
                 );
                 continue;
@@ -1061,7 +1179,16 @@ impl SeikaApp {
             .hover(|s| s.bg(pal.item_hover))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |app, _, _, cx| {
-                if !app.rich.revealed.remove(&(id, idx)) {
+                if app.rich.revealed.remove(&(id, idx)) {
+                    if let Some(handle) = app.rich.box_scrolls.borrow().get(&(id, idx)) {
+                        handle.set_offset(point(px(0.), px(0.)));
+                    }
+                    if app.chat.selection.id == id
+                        && (app.chat.selection.start.0 == idx || app.chat.selection.end.0 == idx)
+                    {
+                        app.chat.clear_selection();
+                    }
+                } else {
                     app.rich.revealed.insert((id, idx));
                 }
                 cx.notify();
@@ -1161,6 +1288,77 @@ impl SeikaApp {
         self.chat.rows.borrow_mut().insert(id, rows);
         body
     }
+}
+
+fn render_box_edge_fade(handle: ScrollHandle, bg: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let max_x: f32 = handle.max_offset().x.into();
+            if max_x <= 0.5 {
+                return;
+            }
+            let cur_x: f32 = handle.offset().x.into();
+            let x: f32 = bounds.origin.x.into();
+            let y: f32 = bounds.origin.y.into();
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            let steps = 16usize;
+            let right_rem = (max_x + cur_x).max(0.0);
+            if right_rem > 0.5 {
+                let fade_w = 24.0_f32.min(w);
+                let strip_w = fade_w / steps as f32;
+                let start_x = x + w - fade_w;
+                for s in 0..steps {
+                    let t = (s + 1) as f32 / steps as f32;
+                    let color = Rgba {
+                        r: bg.r,
+                        g: bg.g,
+                        b: bg.b,
+                        a: bg.a * t * t,
+                    };
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(px(start_x + s as f32 * strip_w), px(y)),
+                            size(px(strip_w + 0.5), px(h)),
+                        ),
+                        px(0.),
+                        color,
+                        Edges::all(px(0.)),
+                        Hsla::transparent_black(),
+                        BorderStyle::Solid,
+                    ));
+                }
+            }
+            let left_rem = (-cur_x).max(0.0);
+            if left_rem > 0.5 {
+                let fade_w = 14.0_f32.min(w);
+                let strip_w = fade_w / steps as f32;
+                for s in 0..steps {
+                    let t = (steps - s) as f32 / steps as f32;
+                    let color = Rgba {
+                        r: bg.r,
+                        g: bg.g,
+                        b: bg.b,
+                        a: bg.a * t * t,
+                    };
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(px(x + s as f32 * strip_w), px(y)),
+                            size(px(strip_w + 0.5), px(h)),
+                        ),
+                        px(0.),
+                        color,
+                        Edges::all(px(0.)),
+                        Hsla::transparent_black(),
+                        BorderStyle::Solid,
+                    ));
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 fn render_rich_copy_icon(color: Rgba) -> impl IntoElement {
@@ -1385,12 +1583,12 @@ mod tests {
     }
 
     #[test]
-    fn box_and_hide_preserve_raw_multiline_text() {
+    fn box_and_hide_flatten_to_single_line_raw_text() {
         let lines =
             parse("[box]\n**raw** line\n  indent\n[/box]\n[box]sec`ret[/hide]\n`[box]lit[/box]`");
         assert_eq!(
             lines[0].copy_box.as_ref(),
-            Some(&("**raw** line\n  indent".to_owned(), false))
+            Some(&("**raw** line   indent".to_owned(), false))
         );
         assert_eq!(
             lines[1].copy_box.as_ref(),
@@ -1398,6 +1596,10 @@ mod tests {
         );
         assert!(lines[2].copy_box.is_none());
         assert!(lines[2].text.contains("[box]lit[/box]"));
-        assert!(mask_text("a\n\nb").starts_with("••••••••\n\n••••••••"));
+        assert_eq!(
+            plain_preview("[box]\na\n  b\n[/box]", "Спойлер", "Скрыто"),
+            "a   b"
+        );
+        assert_eq!(mask_text("a\n\nb"), "••••••••");
     }
 }
