@@ -297,8 +297,8 @@ pub struct SeikaApp {
     pub(crate) call_popover: Option<CallPopover>,
     pub(crate) modal_screen_dropdown: Option<CallPopover>,
     pub(crate) app_icon_image: Option<Arc<RenderImage>>,
-    pub(crate) my_avatar_image: Option<Arc<RenderImage>>,
-    pub(crate) bot_avatars: HashMap<Uuid, Arc<RenderImage>>,
+    pub(crate) my_avatar_image: Option<AvatarImage>,
+    pub(crate) bot_avatars: HashMap<Uuid, AvatarImage>,
 
     // Auth & connection state
     auth_step: AuthStep,
@@ -379,7 +379,7 @@ pub struct SeikaApp {
     pub(crate) new_bot_username: String,
     pub(crate) new_bot_name: String,
     pub(crate) new_bot_avatar_path: Option<PathBuf>,
-    pub(crate) new_bot_avatar_preview: Option<Arc<RenderImage>>,
+    pub(crate) new_bot_avatar_preview: Option<AvatarImage>,
     pub(crate) last_created_bot_webhook: Option<String>,
     pub(crate) profile_bot: Option<BotInfo>,
     pub(crate) bot_edit_name: String,
@@ -3130,10 +3130,10 @@ impl SeikaApp {
         }
         let uid = session.user.id;
         if let Ok(bytes) = self.rt.block_on(client.fetch_user_avatar(uid))
-            && let Some(img) = build_any_render_image(&bytes)
+            && let Some(img) = build_avatar_image(&bytes)
             && let Some(old) = self.my_avatar_image.replace(img)
         {
-            self.retired_images.push(old);
+            old.retire(&mut self.retired_images);
         }
     }
 
@@ -3383,10 +3383,10 @@ impl SeikaApp {
                     sess.user.avatar_url = Some(url.to_string());
                 }
                 if let Ok(bytes) = std::fs::read(&path)
-                    && let Some(img) = build_any_render_image(&bytes)
+                    && let Some(img) = build_avatar_image(&bytes)
                 {
                     if let Some(old) = self.my_avatar_image.replace(img) {
-                        self.retired_images.push(old);
+                        old.retire(&mut self.retired_images);
                     }
                 } else {
                     self.load_my_avatar();
@@ -3594,7 +3594,7 @@ impl SeikaApp {
         self.bot_profile_token_notice = None;
         self.new_bot_avatar_path = None;
         if let Some(old) = self.new_bot_avatar_preview.take() {
-            self.retired_images.push(old);
+            old.retire(&mut self.retired_images);
         }
     }
 
@@ -3608,7 +3608,7 @@ impl SeikaApp {
         self.new_bot_username.clear();
         self.new_bot_avatar_path = None;
         if let Some(old) = self.new_bot_avatar_preview.take() {
-            self.retired_images.push(old);
+            old.retire(&mut self.retired_images);
         }
         self.active_modal = Some(ActiveModal::Bots);
         self.select_field_end(ActiveField::BotName);
@@ -3622,10 +3622,10 @@ impl SeikaApp {
             return;
         };
         if let Ok(bytes) = std::fs::read(&path)
-            && let Some(img) = build_any_render_image(&bytes)
+            && let Some(img) = build_avatar_image(&bytes)
             && let Some(old) = self.new_bot_avatar_preview.replace(img)
         {
-            self.retired_images.push(old);
+            old.retire(&mut self.retired_images);
         }
         self.new_bot_avatar_path = Some(path);
     }
@@ -3655,7 +3655,7 @@ impl SeikaApp {
         }
         for bid in to_fetch {
             if let Ok(bytes) = self.rt.block_on(client.fetch_bot_avatar(bid))
-                && let Some(img) = build_any_render_image(&bytes)
+                && let Some(img) = build_avatar_image(&bytes)
             {
                 self.bot_avatars.insert(bid, img);
             }
@@ -3686,7 +3686,7 @@ impl SeikaApp {
         if bot.avatar_url.is_some()
             && !self.bot_avatars.contains_key(&bot.id)
             && let Ok(bytes) = self.rt.block_on(client.fetch_bot_avatar(bot.id))
-            && let Some(img) = build_any_render_image(&bytes)
+            && let Some(img) = build_avatar_image(&bytes)
         {
             self.bot_avatars.insert(bot.id, img);
         }
@@ -3714,10 +3714,10 @@ impl SeikaApp {
                     pb.avatar_url = Some(url.to_string());
                 }
                 if let Ok(bytes) = std::fs::read(&path)
-                    && let Some(img) = build_any_render_image(&bytes)
+                    && let Some(img) = build_avatar_image(&bytes)
                     && let Some(old) = self.bot_avatars.insert(bot.id, img)
                 {
-                    self.retired_images.push(old);
+                    old.retire(&mut self.retired_images);
                 }
                 self.refresh_workspace();
             }
@@ -3764,7 +3764,7 @@ impl SeikaApp {
         match self.rt.block_on(client.delete_bot(bot.id)) {
             Ok(_) => {
                 if let Some(old) = self.bot_avatars.remove(&bot.id) {
-                    self.retired_images.push(old);
+                    old.retire(&mut self.retired_images);
                 }
                 if let Some(sel_id) = self.selected_chat_id
                     && self.chats.iter().any(|c| {
@@ -3818,10 +3818,10 @@ impl SeikaApp {
                     if let Some(preview) = self.new_bot_avatar_preview.take()
                         && let Some(old) = self.bot_avatars.insert(bot.id, preview)
                     {
-                        self.retired_images.push(old);
+                        old.retire(&mut self.retired_images);
                     }
                 } else if let Some(old) = self.new_bot_avatar_preview.take() {
-                    self.retired_images.push(old);
+                    old.retire(&mut self.retired_images);
                 }
 
                 self.last_created_bot_token = bot.api_token.take();
@@ -4239,14 +4239,15 @@ impl SeikaApp {
             self.retired_images.push(old);
         }
         if let Some(old) = self.my_avatar_image.take() {
-            self.retired_images.push(old);
+            old.retire(&mut self.retired_images);
         }
         for (_, old) in self.bot_avatars.drain() {
-            self.retired_images.push(old);
+            old.retire(&mut self.retired_images);
         }
         self.ws_rx = None;
-        self.retired_images
-            .extend(self.activity.avatars.drain().map(|(_, v)| v));
+        for (_, old) in self.activity.avatars.drain() {
+            old.retire(&mut self.retired_images);
+        }
         self.activity = Default::default();
         self.save_chat();
         self.chat = Default::default();
@@ -5312,9 +5313,44 @@ fn build_png_render_image(png_bytes: &[u8]) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(frame_img)])))
 }
 
-fn build_any_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let rgba = img.to_rgba8();
+#[derive(Clone)]
+pub(crate) struct AvatarImage {
+    pub(crate) small: Arc<RenderImage>,
+    pub(crate) large: Arc<RenderImage>,
+}
+
+impl AvatarImage {
+    pub(crate) fn for_size(&self, logical_px: f32) -> Arc<RenderImage> {
+        if logical_px > 52.0 {
+            self.large.clone()
+        } else {
+            self.small.clone()
+        }
+    }
+
+    pub(crate) fn retire(self, retired: &mut Vec<Arc<RenderImage>>) {
+        retired.push(self.small);
+        retired.push(self.large);
+    }
+}
+
+fn render_square_avatar(img: &image::DynamicImage, max_side: u32) -> Option<Arc<RenderImage>> {
+    let (src_w, src_h) = (img.width(), img.height());
+    let side = src_w.min(src_h);
+    if side == 0 {
+        return None;
+    }
+    let cropped = if src_w != src_h {
+        img.crop_imm((src_w - side) / 2, (src_h - side) / 2, side, side)
+    } else {
+        img.clone()
+    };
+    let resized = if side > max_side {
+        cropped.resize_exact(max_side, max_side, image::imageops::FilterType::Lanczos3)
+    } else {
+        cropped
+    };
+    let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut bgra = rgba.into_raw();
     for px in bgra.as_chunks_mut::<4>().0 {
@@ -5322,6 +5358,13 @@ fn build_any_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     }
     let frame_img = RgbaImage::from_raw(w, h, bgra)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(frame_img)])))
+}
+
+pub(crate) fn build_avatar_image(bytes: &[u8]) -> Option<AvatarImage> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let small = render_square_avatar(&img, 84)?;
+    let large = render_square_avatar(&img, 168)?;
+    Some(AvatarImage { small, large })
 }
 
 fn build_sv_picker_image(hue: f32) -> Option<Arc<RenderImage>> {
@@ -5396,4 +5439,30 @@ fn next_word_boundary(s: &str, cur: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn build_avatar_image_crops_and_downscales_cleanly() {
+        let src = RgbaImage::from_pixel(400, 240, image::Rgba([20, 80, 220, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(src)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let avatar = build_avatar_image(&png).expect("avatar image");
+        assert_eq!(
+            avatar.small.size(0),
+            gpui::size(gpui::DevicePixels(84), gpui::DevicePixels(84))
+        );
+        assert_eq!(
+            avatar.large.size(0),
+            gpui::size(gpui::DevicePixels(168), gpui::DevicePixels(168))
+        );
+        assert!(Arc::ptr_eq(&avatar.for_size(42.0), &avatar.small));
+        assert!(Arc::ptr_eq(&avatar.for_size(80.0), &avatar.large));
+    }
 }

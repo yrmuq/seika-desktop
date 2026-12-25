@@ -97,7 +97,7 @@ impl SeikaApp {
         self.fold.new_bot_private = true;
         self.new_bot_avatar_path = None;
         if let Some(old) = self.new_bot_avatar_preview.take() {
-            self.retired_images.push(old);
+            old.retire(&mut self.retired_images);
         }
         self.fold.right_create = Some(CreatePane::Bot);
         self.select_field_end(ActiveField::BotName);

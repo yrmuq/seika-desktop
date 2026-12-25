@@ -22,8 +22,8 @@ use seika_media::ScreenQualityPreset;
 use seika_media::rtc::{ScreenAudioTarget, ScreenShareMode};
 
 use crate::app::{
-    ActiveField, ActiveModal, CallPopover, ColorTarget, ConfirmAction, InlineEditField,
-    RenderedVideoTile, SeikaApp, SettingsDropdown, SettingsTab, SliderKind,
+    ActiveField, ActiveModal, AvatarImage, CallPopover, ColorTarget, ConfirmAction,
+    InlineEditField, RenderedVideoTile, SeikaApp, SettingsDropdown, SettingsTab, SliderKind,
 };
 use crate::theme::{Palette, avatar_color_for, hsv_to_rgb_u32};
 
@@ -286,9 +286,10 @@ impl SeikaApp {
                         cx.notify();
                     }))
                     .child(if let Some(avatar) = &self.my_avatar_image {
-                        img(avatar.clone())
-                            .w(px(pal.metrics.get(Metric::SelfAvatar)))
-                            .h(px(pal.metrics.get(Metric::SelfAvatar)))
+                        let side = pal.metrics.get(Metric::SelfAvatar);
+                        img(avatar.for_size(side))
+                            .w(px(side))
+                            .h(px(side))
                             .flex_shrink_0()
                             .rounded_full()
                             .object_fit(ObjectFit::Cover)
@@ -832,9 +833,10 @@ impl SeikaApp {
                             && let Some(bot) = chat.bots.first()
                             && let Some(avatar) = self.bot_avatars.get(&bot.bot_id)
                         {
-                            img(avatar.clone())
-                                .w(px(pal.metrics.get(Metric::ChatAvatar)))
-                                .h(px(pal.metrics.get(Metric::ChatAvatar)))
+                            let side = pal.metrics.get(Metric::ChatAvatar);
+                            img(avatar.for_size(side))
+                                .w(px(side))
+                                .h(px(side))
                                 .rounded_full()
                                 .object_fit(ObjectFit::Cover)
                                 .flex_shrink_0()
@@ -1332,9 +1334,10 @@ impl SeikaApp {
         let header_avatar = if let Some(bot) = bot_dm_bot
             && let Some(avatar) = self.bot_avatars.get(&bot.bot_id)
         {
-            img(avatar.clone())
-                .w(px(pal.metrics.get(Metric::HeaderAvatar)))
-                .h(px(pal.metrics.get(Metric::HeaderAvatar)))
+            let side = pal.metrics.get(Metric::HeaderAvatar);
+            img(avatar.for_size(side))
+                .w(px(side))
+                .h(px(side))
                 .rounded_full()
                 .object_fit(ObjectFit::Cover)
                 .flex_shrink_0()
@@ -1691,12 +1694,12 @@ impl SeikaApp {
                 let participant = pal.metrics.get(Metric::Participant);
                 let width = pal.metrics.get(Metric::CardWidth).max(avatar + 24.);
                 let card = |name: &str,
-                            image: Option<&std::sync::Arc<gpui::RenderImage>>,
+                            image: Option<&AvatarImage>,
                             speaking: bool,
                             mic: bool,
                             output: bool| {
                     let face = match image {
-                        Some(pic) => img(pic.clone())
+                        Some(pic) => img(pic.for_size(avatar))
                             .size(px(avatar))
                             .flex_shrink_0()
                             .rounded_full()
@@ -2538,7 +2541,7 @@ impl SeikaApp {
         pal: Palette,
     ) -> gpui::AnyElement {
         if let Some(avatar) = self.activity.avatars.get(&m.user_id) {
-            img(avatar.clone())
+            img(avatar.for_size(side))
                 .size(px(side))
                 .rounded_full()
                 .object_fit(ObjectFit::Cover)
@@ -4258,9 +4261,10 @@ impl SeikaApp {
                     .items_center()
                     .gap(px(14.0))
                     .child(if let Some(preview) = &self.new_bot_avatar_preview {
-                        img(preview.clone())
-                            .w(px(pal.metrics.get(Metric::CreateAvatar)))
-                            .h(px(pal.metrics.get(Metric::CreateAvatar)))
+                        let side = pal.metrics.get(Metric::CreateAvatar);
+                        img(preview.for_size(side))
+                            .w(px(side))
+                            .h(px(side))
                             .rounded_full()
                             .object_fit(ObjectFit::Cover)
                             .into_any_element()
@@ -4408,9 +4412,10 @@ impl SeikaApp {
             .map(|s| s.user.id == bot.owner_id)
             .unwrap_or(false);
         let bot_avatar_inner = if let Some(avatar) = self.bot_avatars.get(&bot.id) {
-            img(avatar.clone())
-                .w(px(pal.metrics.get(Metric::BotAvatar)))
-                .h(px(pal.metrics.get(Metric::BotAvatar)))
+            let side = pal.metrics.get(Metric::BotAvatar);
+            img(avatar.for_size(side))
+                .w(px(side))
+                .h(px(side))
                 .rounded_full()
                 .object_fit(ObjectFit::Cover)
                 .into_any_element()
@@ -4749,9 +4754,10 @@ impl SeikaApp {
             .unwrap_or_else(|| ("Seika".to_string(), String::new()));
 
         let avatar_inner = if let Some(avatar) = &self.my_avatar_image {
-            img(avatar.clone())
-                .w(px(pal.metrics.get(Metric::ProfileAvatar)))
-                .h(px(pal.metrics.get(Metric::ProfileAvatar)))
+            let side = pal.metrics.get(Metric::ProfileAvatar);
+            img(avatar.for_size(side))
+                .w(px(side))
+                .h(px(side))
                 .rounded_full()
                 .object_fit(ObjectFit::Cover)
                 .into_any_element()

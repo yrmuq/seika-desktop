@@ -12,8 +12,8 @@ pub(crate) struct Activity {
     animation: usize,
     last_second: i64,
     pub hover: Option<Uuid>,
-    pub avatars: HashMap<Uuid, Arc<RenderImage>>,
-    fetching: HashMap<Uuid, oneshot::Receiver<Option<Arc<RenderImage>>>>,
+    pub avatars: HashMap<Uuid, AvatarImage>,
+    fetching: HashMap<Uuid, oneshot::Receiver<Option<AvatarImage>>>,
     attempted: HashSet<Uuid>,
 }
 impl SeikaApp {
@@ -236,13 +236,7 @@ impl SeikaApp {
                     return;
                 }
                 let image = match c.fetch_user_avatar(id).await {
-                    Ok(bytes) => image::load_from_memory(&bytes).ok().map(|img| {
-                        let mut pixels = img.thumbnail(160, 160).to_rgba8();
-                        for p in pixels.pixels_mut() {
-                            p.0.swap(0, 2);
-                        }
-                        Arc::new(RenderImage::new(smallvec![Frame::new(pixels)]))
-                    }),
+                    Ok(bytes) => build_avatar_image(&bytes),
                     _ => None,
                 };
                 let _ = tx.send(image);
