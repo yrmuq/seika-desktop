@@ -1,5 +1,6 @@
 mod app;
 mod cache;
+mod emoji;
 mod kde_badge;
 mod links;
 mod material;

@@ -56,6 +56,10 @@ impl SeikaApp {
                         this.fold.composer_plus_menu = false;
                         dirty = true;
                     }
+                    if this.fold.emoji_picker {
+                        this.fold.emoji_picker = false;
+                        dirty = true;
+                    }
                     if dirty {
                         cx.notify();
                     }
@@ -671,8 +675,9 @@ impl SeikaApp {
                     ""
                 });
             crate::rich::plain_preview(raw, self.i18n.t(151), self.i18n.t(375))
+                .trim_start_matches([' ', '\t'])
+                .to_owned()
         };
-        let time_str = chat.last_message_at.map(format_hhmm).unwrap_or_default();
         let unread = chat.unread_count;
         let has_missed_call = self.missed_calls.contains(&chat_id);
         let has_call = chat.active_call_id.is_some();
@@ -680,7 +685,7 @@ impl SeikaApp {
         let title_color = if selected { pal.accent_text } else { pal.text };
         let sub_color = if selected { pal.accent_text } else { pal.muted };
 
-        let mut top_row = div()
+        let top_row = div()
             .flex()
             .items_center()
             .justify_between()
@@ -705,20 +710,6 @@ impl SeikaApp {
                     }),
             );
 
-        if has_missed_call {
-            top_row = top_row.child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(pal.danger));
-        }
-        if has_call {
-            top_row = top_row.child(render_handset(rgb(0x33c46c), 17.0));
-        } else if !time_str.is_empty() {
-            top_row = top_row.child(
-                div()
-                    .text_size(px(pal.metrics.get(Metric::ChatTime)))
-                    .text_color(sub_color)
-                    .child(time_str),
-            );
-        }
-
         let preview_lines = usize::from(self.config.preview_lines.clamp(1, 4));
         let mut preview_box = div()
             .flex()
@@ -738,7 +729,7 @@ impl SeikaApp {
                 }));
             }
         }
-        let mut bottom_row = div()
+        let bottom_row = div()
             .flex()
             .items_center()
             .justify_between()
@@ -746,6 +737,19 @@ impl SeikaApp {
             .min_w_0()
             .child(preview_box);
 
+        let mut trailing = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .flex_shrink_0();
+        let has_trailing = has_missed_call || has_call || unread > 0 || chat.manual_unread;
+        if has_missed_call {
+            trailing = trailing.child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(pal.danger));
+        }
+        if has_call {
+            trailing = trailing.child(render_handset(rgb(0x33c46c), 17.0));
+        }
         if unread > 0 {
             let badge_color = if selected {
                 pal.surface
@@ -759,16 +763,17 @@ impl SeikaApp {
             } else {
                 pal.accent_text
             };
-            bottom_row = bottom_row.child(
+            trailing = trailing.child(
                 div()
-                    .min_w(px(20.0))
-                    .min_h(px(20.0))
+                    .min_w(px(26.0))
+                    .min_h(px(26.0))
                     .flex_shrink_0()
-                    .py(px(1.))
-                    .px(px(6.0))
-                    .rounded(px(10.0))
+                    .py(px(2.))
+                    .px(px(8.0))
+                    .rounded(px(13.0))
                     .bg(badge_color)
                     .text_color(badge_text)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(px(pal.metrics.get(Metric::Badge)))
                     .flex()
                     .items_center()
@@ -776,7 +781,7 @@ impl SeikaApp {
                     .child(format!("{unread}")),
             );
         } else if chat.manual_unread {
-            bottom_row = bottom_row.child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(
+            trailing = trailing.child(div().size(px(12.)).flex_shrink_0().rounded_full().bg(
                 if selected {
                     pal.accent_text
                 } else {
@@ -880,6 +885,7 @@ impl SeikaApp {
                     .child(top_row)
                     .child(bottom_row),
             )
+            .when(has_trailing, |el| el.child(trailing))
     }
 
     fn render_main_pane(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3311,6 +3317,9 @@ impl SeikaApp {
             .when(self.fold.composer_plus_menu, |el| {
                 el.child(self.render_composer_plus_menu(pal, cx))
             })
+            .when(self.fold.emoji_picker, |el| {
+                el.child(self.render_emoji_picker(pal, cx))
+            })
             .child(
                 div()
                     .id("btn-composer-attach")
@@ -3342,6 +3351,37 @@ impl SeikaApp {
                 pal,
                 cx,
             )))
+            .child(
+                div()
+                    .id("btn-composer-emoji")
+                    .w(px(34.0))
+                    .h(px(34.0))
+                    .rounded(px(17.0))
+                    .flex_shrink_0()
+                    .bg(if self.fold.emoji_picker {
+                        pal.item_hover
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .hover(|s| s.bg(pal.item_hover))
+                    .text_size(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.fold.composer_plus_menu = false;
+                        this.fold.emoji_picker = !this.fold.emoji_picker;
+                        if !this.fold.emoji_picker && this.active_field == ActiveField::EmojiSearch
+                        {
+                            this.select_field_end(ActiveField::MessageDraft);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child("😀"),
+            )
             .child(
                 div()
                     .id("btn-composer-send")

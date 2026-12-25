@@ -1709,6 +1709,182 @@ impl SeikaApp {
         div().absolute().bottom(px(58.0)).left(px(14.0)).child(menu)
     }
 
+    pub(super) fn render_emoji_picker(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let query = self.fold.emoji_search.trim();
+        let active_cat = self
+            .fold
+            .emoji_category
+            .min(crate::emoji::CATEGORIES.len().saturating_sub(1));
+        let entries = crate::emoji::filter_entries(active_cat, query);
+
+        let mut tabs = div().flex().items_center().gap(px(4.0)).w_full();
+        for (idx, cat) in crate::emoji::CATEGORIES.iter().enumerate() {
+            let selected = query.is_empty() && idx == active_cat;
+            tabs = tabs.child(
+                div()
+                    .id(SharedString::from(format!("emoji-cat-{idx}")))
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded(px(8.0))
+                    .bg(if selected {
+                        pal.item_active
+                    } else {
+                        gpui::rgba(0x00000000)
+                    })
+                    .hover(move |s| if selected { s } else { s.bg(pal.item_hover) })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(17.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.fold.emoji_category = idx;
+                        this.fold.emoji_search.clear();
+                        this.fold
+                            .emoji_scroll
+                            .set_offset(gpui::point(px(0.), px(0.)));
+                        cx.notify();
+                    }))
+                    .child(cat.icon),
+            );
+        }
+
+        let mut grid = div()
+            .id("emoji-picker-grid")
+            .w_full()
+            .h(px(232.0))
+            .overflow_y_scroll()
+            .track_scroll(&self.fold.emoji_scroll)
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let max_y: f32 = this.fold.emoji_scroll.max_offset().y.into();
+                if max_y > 0.5 {
+                    let cur_y: f32 = this.fold.emoji_scroll.offset().y.into();
+                    let dy: f32 = ev.delta.pixel_delta(px(28.)).y.into();
+                    let next_y = (cur_y + dy).clamp(-max_y, 0.0);
+                    this.fold
+                        .emoji_scroll
+                        .set_offset(gpui::point(px(0.), px(next_y)));
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+
+        if entries.is_empty() {
+            grid = grid.child(
+                div()
+                    .w_full()
+                    .h(px(220.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(pal.metrics.get(Metric::Preview)))
+                    .text_color(pal.muted)
+                    .child(self.i18n.t(391).to_string()),
+            );
+        } else {
+            let mut inner = div().w_full().flex().flex_wrap().gap(px(2.0));
+            for (idx, entry) in entries.iter().enumerate() {
+                let glyph = entry.glyph;
+                inner = inner.child(
+                    div()
+                        .id(SharedString::from(format!("emoji-item-{idx}")))
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .rounded(px(8.0))
+                        .hover(|s| s.bg(pal.item_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(20.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.insert_emoji(glyph);
+                            cx.notify();
+                        }))
+                        .child(glyph),
+                );
+            }
+            grid = grid.child(inner);
+        }
+
+        let cat_label = crate::emoji::CATEGORIES
+            .get(active_cat)
+            .map(|c| self.i18n.t(c.label_id).to_string())
+            .unwrap_or_default();
+
+        let panel = div()
+            .id("composer-emoji-picker")
+            .occlude()
+            .w(px(344.0))
+            .p(px(10.0))
+            .rounded(px(14.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(pal.metrics.get(Metric::Menu)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .child(self.i18n.t(390).to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("btn-emoji-close")
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(7.0))
+                            .hover(|s| s.bg(pal.item_hover))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(pal.muted)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.fold.emoji_picker = false;
+                                if this.active_field == ActiveField::EmojiSearch {
+                                    this.select_field_end(ActiveField::MessageDraft);
+                                }
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .child(self.render_pill_search(
+                "input-emoji-search",
+                self.i18n.t(400),
+                &self.fold.emoji_search,
+                ActiveField::EmojiSearch,
+                pal,
+                cx,
+            ))
+            .when(query.is_empty(), |el| {
+                el.child(tabs).child(
+                    div()
+                        .text_size(px(pal.metrics.get(Metric::Section)))
+                        .text_color(pal.muted)
+                        .child(cat_label),
+                )
+            })
+            .child(div().w_full().overflow_hidden().child(grid));
+
+        div()
+            .absolute()
+            .bottom(px(58.0))
+            .right(px(14.0))
+            .child(panel)
+    }
+
     pub(super) fn render_share_picker_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
         let Some(kind) = self.fold.share_picker else {
             return div();

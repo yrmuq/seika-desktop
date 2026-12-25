@@ -43,6 +43,8 @@
 - Order chats inside their own category (`Groups`, `People`, `Bots`) without separate unread sections: unread chats stay first ordered by newest `last_message_at`, read chats return below unread chronologically, and each category header displays its total unread count even when collapsed.
 - Center-crop and Lanczos3-downscale all desktop avatars into 84px/168px mip pairs (`AvatarImage`) because GPUI `RenderImage` textures have no mipmaps and raw high-resolution avatars alias severely when drawn in small circles.
 - Persist downloaded avatars (with TTL revalidation), chat image attachments, and external previews (only after external-image consent) in `XDG_CACHE_HOME/io.github.yrmuq.Seika` (`cache.rs`) with bounded bucket pruning so restarts and AppImage updates do not re-download media.
+- Omit clock timestamps from sidebar chat rows, enlarge and vertically center the unread badge/dot (`Badge` default 14), and trim leading spaces/tabs before the first character of sidebar message previews without altering newlines.
+- Provide a categorized searchable composer emoji picker backed by the Renovate-tracked `emojis` crate (`emoji.rs`), excluding skin-tone variants and feline emojis matching `utaru-mobile`.
 
 ## Compatibility Workarounds
 

@@ -14,6 +14,7 @@ livekit-rtc = ["seika-media/livekit-rtc"]
 
 [dependencies]
 chrono.workspace = true
+emojis.workspace = true
 unicode-segmentation = "1"
 gpui = { version = "0.3", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { version = "0.3", features = ["wayland", "x11"] }

@@ -53,6 +53,7 @@ pub(crate) enum ActiveField {
     MessageSearch,
     DirectorySearch,
     GroupMemberSearch,
+    EmojiSearch,
     MessageDraft,
     GroupName,
     VoteNameDraft,
@@ -2303,6 +2304,11 @@ impl SeikaApp {
                     self.fold.chat_context_menu = None;
                 } else if self.fold.composer_plus_menu {
                     self.fold.composer_plus_menu = false;
+                } else if self.fold.emoji_picker {
+                    self.fold.emoji_picker = false;
+                    if self.active_field == ActiveField::EmojiSearch {
+                        self.select_field_end(ActiveField::MessageDraft);
+                    }
                 } else if self.fold.share_picker.is_some() {
                     self.fold.share_picker = None;
                 } else if self.fold.select_confirm_delete {
@@ -2378,6 +2384,7 @@ impl SeikaApp {
             ActiveField::MessageSearch => Some(&self.fold.message_search),
             ActiveField::DirectorySearch => Some(&self.fold.directory_search),
             ActiveField::GroupMemberSearch => Some(&self.fold.group_member_search),
+            ActiveField::EmojiSearch => Some(&self.fold.emoji_search),
             ActiveField::MessageDraft => Some(&self.message_draft),
             ActiveField::GroupName => Some(&self.new_group_name),
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
@@ -2833,6 +2840,7 @@ impl SeikaApp {
             ActiveField::MessageSearch => Some(&self.fold.message_search),
             ActiveField::DirectorySearch => Some(&self.fold.directory_search),
             ActiveField::GroupMemberSearch => Some(&self.fold.group_member_search),
+            ActiveField::EmojiSearch => Some(&self.fold.emoji_search),
             ActiveField::MessageDraft => Some(&self.message_draft),
             ActiveField::GroupName => Some(&self.new_group_name),
             ActiveField::VoteNameDraft => Some(&self.vote_name_draft),
@@ -2866,6 +2874,7 @@ impl SeikaApp {
             ActiveField::MessageSearch => Some(&mut self.fold.message_search),
             ActiveField::DirectorySearch => Some(&mut self.fold.directory_search),
             ActiveField::GroupMemberSearch => Some(&mut self.fold.group_member_search),
+            ActiveField::EmojiSearch => Some(&mut self.fold.emoji_search),
             ActiveField::MessageDraft => Some(&mut self.message_draft),
             ActiveField::GroupName => Some(&mut self.new_group_name),
             ActiveField::VoteNameDraft => Some(&mut self.vote_name_draft),
@@ -3044,6 +3053,8 @@ impl SeikaApp {
     pub(crate) fn select_chat(&mut self, chat_id: Uuid) {
         self.fold.right_create = None;
         self.fold.composer_plus_menu = false;
+        self.fold.emoji_picker = false;
+        self.fold.emoji_search.clear();
         self.fold.share_picker = None;
         self.fold.chat_context_menu = None;
         self.close_message_search();
@@ -3119,6 +3130,18 @@ impl SeikaApp {
         self.rt.spawn(async move {
             let _ = tx.send(client.download_file(id, size, &path).await);
         });
+    }
+
+    pub(crate) fn insert_emoji(&mut self, glyph: &str) {
+        if self.busy() {
+            return;
+        }
+        self.message_draft.push_str(glyph);
+        if self.active_field == ActiveField::MessageDraft {
+            let end = self.message_draft.chars().count();
+            self.caret = end;
+            self.selection_anchor = None;
+        }
     }
 
     pub(crate) fn load_my_avatar(&mut self) {
