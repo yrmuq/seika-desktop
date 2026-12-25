@@ -161,15 +161,41 @@ async fn read(mut response: reqwest::Response, limit: usize, head: bool) -> Opti
 }
 
 async fn picture(url: Url, icon: bool) -> Option<Preview> {
-    decode_response(external(url).await?, icon).await
+    let limit = if icon { 512 * 1024 } else { 8 * 1024 * 1024 };
+    let key = url.as_str().to_owned();
+    let cached_key = key.clone();
+    if let Ok(Some(bytes)) =
+        tokio::task::spawn_blocking(move || crate::cache::read("external", &cached_key, limit))
+            .await
+    {
+        return tokio::task::spawn_blocking(move || decode_image(bytes, false, icon))
+            .await
+            .ok()?;
+    }
+    decode_response_cached(external(url).await?, icon, Some(key)).await
 }
 async fn decode_response(response: reqwest::Response, icon: bool) -> Option<Preview> {
+    let key = response.url().as_str().to_owned();
+    decode_response_cached(response, icon, Some(key)).await
+}
+async fn decode_response_cached(
+    response: reqwest::Response,
+    icon: bool,
+    cache_key: Option<String>,
+) -> Option<Preview> {
     let bytes = read(
         response,
         if icon { 512 * 1024 } else { 8 * 1024 * 1024 },
         false,
     )
     .await?;
+    if let Some(key) = cache_key
+        && !bytes.is_empty()
+    {
+        let copy = bytes.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || crate::cache::write("external", &key, &copy)).await;
+    }
     tokio::task::spawn_blocking(move || decode_image(bytes, false, icon))
         .await
         .ok()?

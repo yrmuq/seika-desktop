@@ -88,6 +88,20 @@ pub(crate) async fn external(mut url: Url) -> Option<reqwest::Response> {
 
 async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
     const MAX: usize = 16 * 1024 * 1024;
+    let cache_slot = match &source {
+        Source::File(id) => Some(("files", id.to_string())),
+        Source::External(url) => Some(("external", url.as_str().to_owned())),
+        Source::Local(_) => None,
+    };
+    if let Some((bucket, key)) = &cache_slot {
+        let bucket = *bucket;
+        let key = key.clone();
+        if let Ok(Some(cached)) =
+            tokio::task::spawn_blocking(move || crate::cache::read(bucket, &key, MAX)).await
+        {
+            return Some(cached);
+        }
+    }
     let mut response = match source {
         Source::Local(path) => {
             if tokio::fs::metadata(&path).await.ok()?.len() > MAX as u64 {
@@ -110,6 +124,12 @@ async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
             return None;
         }
         bytes.extend_from_slice(&chunk);
+    }
+    if let Some((bucket, key)) = cache_slot
+        && !bytes.is_empty()
+    {
+        let copy = bytes.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::cache::write(bucket, &key, &copy)).await;
     }
     Some(bytes)
 }

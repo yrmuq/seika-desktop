@@ -42,6 +42,7 @@
 - Render copyable single-line plain-text `[box]...[/box]` fields (copy button on the right, value shown in previews) and masked `[box]...[/hide]` fields (dots, eye toggle, and copy button copying the flattened raw value even when masked, shown as `Hidden` in previews and notifications): normalize newlines to spaces everywhere, center text vertically, fade overflowing edges softly before the buttons, allow horizontal wheel scrolling and partial read-only selection only when plain or revealed (closing the eye resets scroll and clears selection), and parse no Markdown inside; add a top-right copy icon on code blocks with brief checkmark feedback.
 - Order chats inside their own category (`Groups`, `People`, `Bots`) without separate unread sections: unread chats stay first ordered by newest `last_message_at`, read chats return below unread chronologically, and each category header displays its total unread count even when collapsed.
 - Center-crop and Lanczos3-downscale all desktop avatars into 84px/168px mip pairs (`AvatarImage`) because GPUI `RenderImage` textures have no mipmaps and raw high-resolution avatars alias severely when drawn in small circles.
+- Persist downloaded avatars (with TTL revalidation), chat image attachments, and external previews (only after external-image consent) in `XDG_CACHE_HOME/io.github.yrmuq.Seika` (`cache.rs`) with bounded bucket pruning so restarts and AppImage updates do not re-download media.
 
 ## Compatibility Workarounds
 

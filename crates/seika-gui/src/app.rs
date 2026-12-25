@@ -3129,7 +3129,21 @@ impl SeikaApp {
             return;
         }
         let uid = session.user.id;
-        if let Ok(bytes) = self.rt.block_on(client.fetch_user_avatar(uid))
+        let cache_key = format!("user-{uid}");
+        let bytes = crate::cache::read_fresh(
+            "avatars",
+            &cache_key,
+            crate::cache::AVATAR_MAX_BYTES,
+            crate::cache::AVATAR_TTL,
+        )
+        .or_else(|| match self.rt.block_on(client.fetch_user_avatar(uid)) {
+            Ok(fresh) => {
+                crate::cache::write("avatars", &cache_key, &fresh);
+                Some(fresh)
+            }
+            Err(_) => crate::cache::read("avatars", &cache_key, crate::cache::AVATAR_MAX_BYTES),
+        });
+        if let Some(bytes) = bytes
             && let Some(img) = build_avatar_image(&bytes)
             && let Some(old) = self.my_avatar_image.replace(img)
         {
@@ -3382,11 +3396,16 @@ impl SeikaApp {
                 {
                     sess.user.avatar_url = Some(url.to_string());
                 }
-                if let Ok(bytes) = std::fs::read(&path)
-                    && let Some(img) = build_avatar_image(&bytes)
-                {
-                    if let Some(old) = self.my_avatar_image.replace(img) {
-                        old.retire(&mut self.retired_images);
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Some(sess) = self.session.as_ref() {
+                        crate::cache::write("avatars", &format!("user-{}", sess.user.id), &bytes);
+                    }
+                    if let Some(img) = build_avatar_image(&bytes) {
+                        if let Some(old) = self.my_avatar_image.replace(img) {
+                            old.retire(&mut self.retired_images);
+                        }
+                    } else {
+                        self.load_my_avatar();
                     }
                 } else {
                     self.load_my_avatar();
@@ -3654,7 +3673,21 @@ impl SeikaApp {
             }
         }
         for bid in to_fetch {
-            if let Ok(bytes) = self.rt.block_on(client.fetch_bot_avatar(bid))
+            let cache_key = format!("bot-{bid}");
+            let bytes = crate::cache::read_fresh(
+                "avatars",
+                &cache_key,
+                crate::cache::AVATAR_MAX_BYTES,
+                crate::cache::AVATAR_TTL,
+            )
+            .or_else(|| match self.rt.block_on(client.fetch_bot_avatar(bid)) {
+                Ok(fresh) => {
+                    crate::cache::write("avatars", &cache_key, &fresh);
+                    Some(fresh)
+                }
+                Err(_) => crate::cache::read("avatars", &cache_key, crate::cache::AVATAR_MAX_BYTES),
+            });
+            if let Some(bytes) = bytes
                 && let Some(img) = build_avatar_image(&bytes)
             {
                 self.bot_avatars.insert(bid, img);
@@ -3683,12 +3716,26 @@ impl SeikaApp {
         let Some(bot) = info else {
             return;
         };
-        if bot.avatar_url.is_some()
-            && !self.bot_avatars.contains_key(&bot.id)
-            && let Ok(bytes) = self.rt.block_on(client.fetch_bot_avatar(bot.id))
-            && let Some(img) = build_avatar_image(&bytes)
-        {
-            self.bot_avatars.insert(bot.id, img);
+        if bot.avatar_url.is_some() && !self.bot_avatars.contains_key(&bot.id) {
+            let cache_key = format!("bot-{}", bot.id);
+            let bytes = crate::cache::read_fresh(
+                "avatars",
+                &cache_key,
+                crate::cache::AVATAR_MAX_BYTES,
+                crate::cache::AVATAR_TTL,
+            )
+            .or_else(|| match self.rt.block_on(client.fetch_bot_avatar(bot.id)) {
+                Ok(fresh) => {
+                    crate::cache::write("avatars", &cache_key, &fresh);
+                    Some(fresh)
+                }
+                Err(_) => crate::cache::read("avatars", &cache_key, crate::cache::AVATAR_MAX_BYTES),
+            });
+            if let Some(bytes) = bytes
+                && let Some(img) = build_avatar_image(&bytes)
+            {
+                self.bot_avatars.insert(bot.id, img);
+            }
         }
         self.bot_edit_name = bot.name.clone();
         self.bot_edit_username = bot.username.clone();
@@ -3713,11 +3760,13 @@ impl SeikaApp {
                 {
                     pb.avatar_url = Some(url.to_string());
                 }
-                if let Ok(bytes) = std::fs::read(&path)
-                    && let Some(img) = build_avatar_image(&bytes)
-                    && let Some(old) = self.bot_avatars.insert(bot.id, img)
-                {
-                    old.retire(&mut self.retired_images);
+                if let Ok(bytes) = std::fs::read(&path) {
+                    crate::cache::write("avatars", &format!("bot-{}", bot.id), &bytes);
+                    if let Some(img) = build_avatar_image(&bytes)
+                        && let Some(old) = self.bot_avatars.insert(bot.id, img)
+                    {
+                        old.retire(&mut self.retired_images);
+                    }
                 }
                 self.refresh_workspace();
             }
@@ -3763,6 +3812,7 @@ impl SeikaApp {
         };
         match self.rt.block_on(client.delete_bot(bot.id)) {
             Ok(_) => {
+                crate::cache::remove("avatars", &format!("bot-{}", bot.id));
                 if let Some(old) = self.bot_avatars.remove(&bot.id) {
                     old.retire(&mut self.retired_images);
                 }
@@ -3815,6 +3865,9 @@ impl SeikaApp {
                         .is_ok()
                 {
                     bot.avatar_url = Some(format!("/api/v1/bots/{}/avatar", bot.id));
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        crate::cache::write("avatars", &format!("bot-{}", bot.id), &bytes);
+                    }
                     if let Some(preview) = self.new_bot_avatar_preview.take()
                         && let Some(old) = self.bot_avatars.insert(bot.id, preview)
                     {

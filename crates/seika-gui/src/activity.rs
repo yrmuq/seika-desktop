@@ -235,10 +235,47 @@ impl SeikaApp {
                 if tx.is_closed() {
                     return;
                 }
-                let image = match c.fetch_user_avatar(id).await {
-                    Ok(bytes) => build_avatar_image(&bytes),
-                    _ => None,
+                let cache_key = format!("user-{id}");
+                let ck_read = cache_key.clone();
+                let cached = tokio::task::spawn_blocking(move || {
+                    crate::cache::read_fresh(
+                        "avatars",
+                        &ck_read,
+                        crate::cache::AVATAR_MAX_BYTES,
+                        crate::cache::AVATAR_TTL,
+                    )
+                })
+                .await
+                .ok()
+                .flatten();
+                let bytes = match cached {
+                    Some(b) => Some(b),
+                    None => match c.fetch_user_avatar(id).await {
+                        Ok(fresh) => {
+                            let ck_write = cache_key.clone();
+                            let copy = fresh.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                crate::cache::write("avatars", &ck_write, &copy);
+                            })
+                            .await;
+                            Some(fresh)
+                        }
+                        Err(_) => {
+                            let ck_stale = cache_key.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::cache::read(
+                                    "avatars",
+                                    &ck_stale,
+                                    crate::cache::AVATAR_MAX_BYTES,
+                                )
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                        }
+                    },
                 };
+                let image = bytes.and_then(|b| build_avatar_image(&b));
                 let _ = tx.send(image);
             });
         }
