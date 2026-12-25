@@ -3138,9 +3138,9 @@ impl SeikaApp {
         }
         self.message_draft.push_str(glyph);
         if self.active_field == ActiveField::MessageDraft {
-            let end = self.message_draft.chars().count();
-            self.caret = end;
-            self.selection_anchor = None;
+            let len = self.message_draft.chars().count();
+            self.input_selections
+                .insert(ActiveField::MessageDraft, FieldSelection::caret(len));
         }
     }
 
