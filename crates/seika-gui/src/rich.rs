@@ -777,11 +777,12 @@ impl SeikaApp {
                         && display.is_char_boundary(selection.start)
                         && display.is_char_boundary(selection.end)
                     {
+                        let (fill, ink) = pal.selection(pal.attachment_bg);
                         highlights.push((
                             selection,
                             HighlightStyle {
-                                background_color: Some(pal.accent.into()),
-                                color: Some(pal.accent_text.into()),
+                                background_color: Some(fill.into()),
+                                color: Some(ink.into()),
                                 ..Default::default()
                             },
                         ));
@@ -987,6 +988,7 @@ impl SeikaApp {
                 && text.is_char_boundary(selection.end)
             {
                 let mut styled = Vec::new();
+                let (fill, ink) = pal.selection(bg);
                 for (range, h) in highlights {
                     let a = selection.start.clamp(range.start, range.end);
                     let b = selection.end.clamp(range.start, range.end);
@@ -997,8 +999,8 @@ impl SeikaApp {
                         styled.push((
                             a..b,
                             HighlightStyle {
-                                background_color: Some(pal.accent.into()),
-                                color: Some(pal.accent_text.into()),
+                                background_color: Some(fill.into()),
+                                color: Some(ink.into()),
                                 ..h
                             },
                         ));
