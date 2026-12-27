@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -2323,6 +2324,20 @@ impl SeikaApp {
             cx.notify();
             return;
         }
+        if ctrl
+            && matches!(key, "k" | "л")
+            && self.session.is_some()
+            && self.active_modal.is_none()
+            && !self.prefs.focused
+            && !self.fold.directory_open
+            && self.fold.selected_chats.is_empty()
+            && !self.call_fullscreen
+        {
+            self.open_chat_search();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if ctrl && (key == "a" || key == "ф") {
             let field = self.active_field;
             if field != ActiveField::None {
@@ -2823,6 +2838,9 @@ impl SeikaApp {
             );
         }
         let same_field = self.active_field == field;
+        if field == ActiveField::ChatSearch && !self.search_open {
+            self.open_chat_search();
+        }
         self.active_field = field;
         window.focus(&self.focus_handle, cx);
 
@@ -4750,11 +4768,11 @@ impl SeikaApp {
         let mut box_el = div()
             .id(id)
             .w_full()
-            .min_h(px(42.0))
-            .px(px(14.0))
-            .py(px(9.0))
-            .rounded(px(10.0))
-            .bg(pal.surface_alt)
+            .min_h(px(if borderless { 32. } else { 46. }))
+            .px(px(if borderless { 0. } else { 14. }))
+            .py(px(if borderless { 0. } else { 9. }))
+            .rounded(px(14.0))
+            .when(!borderless, |d| d.bg(pal.surface_alt))
             .cursor_text()
             .overflow_hidden()
             .flex()
@@ -4941,15 +4959,17 @@ impl SeikaApp {
 
     fn render_auth_view(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut card = div()
-            .w(px(500.0))
-            .p(px(28.0))
-            .rounded(px(14.0))
+            .w(px(480.0))
+            .max_w(gpui::relative(0.94))
+            .p(px(32.0))
+            .rounded(px(26.0))
+            .shadow_md()
             .bg(pal.surface)
             .border_1()
             .border_color(pal.border)
             .flex()
             .flex_col()
-            .gap(px(14.0));
+            .gap(px(16.0));
 
         if let Some(ch) = &self.challenge {
             card = card.child(
@@ -4962,7 +4982,7 @@ impl SeikaApp {
                             .id("btn-back-totp")
                             .w(px(36.0))
                             .h(px(36.0))
-                            .rounded(px(8.0))
+                            .rounded(px(15.0))
                             .bg(pal.surface_alt)
                             .border_1()
                             .border_color(pal.border)
@@ -4989,6 +5009,7 @@ impl SeikaApp {
                     )
                     .child(
                         div()
+                            .font_weight(gpui::FontWeight::BOLD)
                             .text_size(px(pal.metrics.get(Metric::AuthTitle)))
                             .text_color(pal.text)
                             .child(self.i18n.t(9).to_string()),
@@ -4999,7 +5020,7 @@ impl SeikaApp {
                 card = card.child(
                     div()
                         .p(px(10.0))
-                        .rounded(px(8.0))
+                        .rounded(px(15.0))
                         .border_1()
                         .border_color(pal.danger)
                         .text_color(pal.danger)
@@ -5030,7 +5051,7 @@ impl SeikaApp {
                     div()
                         .id("copy-totp-secret")
                         .p(px(10.0))
-                        .rounded(px(8.0))
+                        .rounded(px(15.0))
                         .bg(pal.surface_alt)
                         .cursor_pointer()
                         .flex()
@@ -5070,9 +5091,10 @@ impl SeikaApp {
                         .min_h(px(46.0))
                         .py(px(6.))
                         .flex_shrink_0()
-                        .rounded(px(8.0))
+                        .rounded(px(15.0))
                         .bg(pal.accent)
                         .text_color(pal.accent_text)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_size(px(pal.metrics.get(Metric::AuthAction)))
                         .flex()
                         .items_center()
@@ -5094,13 +5116,14 @@ impl SeikaApp {
             if let Some(icon_img) = &self.app_icon_image {
                 header = header.child(
                     img(icon_img.clone())
-                        .w(px(64.0))
-                        .h(px(64.0))
+                        .w(px(72.0))
+                        .h(px(72.0))
                         .object_fit(ObjectFit::Contain),
                 );
             }
             header = header.child(
                 div()
+                    .font_weight(gpui::FontWeight::BOLD)
                     .text_size(px(pal.metrics.get(Metric::Brand)))
                     .text_color(pal.text)
                     .child(seika_core::APP_NAME.to_string()),
@@ -5116,9 +5139,10 @@ impl SeikaApp {
                         .min_h(px(48.0))
                         .py(px(6.))
                         .flex_shrink_0()
-                        .rounded(px(8.0))
+                        .rounded(px(15.0))
                         .bg(pal.accent)
                         .text_color(pal.accent_text)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_size(px(pal.metrics.get(Metric::AuthAction)))
                         .flex()
                         .items_center()
@@ -5146,11 +5170,10 @@ impl SeikaApp {
                         .min_h(px(48.0))
                         .py(px(6.))
                         .flex_shrink_0()
-                        .rounded(px(8.0))
-                        .bg(pal.surface_alt)
-                        .border_1()
-                        .border_color(pal.border)
-                        .text_color(pal.text)
+                        .rounded(px(15.0))
+                        .bg(pal.soft)
+                        .text_color(pal.tint)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_size(px(pal.metrics.get(Metric::AuthAction)))
                         .flex()
                         .items_center()
@@ -5188,7 +5211,7 @@ impl SeikaApp {
                             .id("btn-back-auth")
                             .w(px(36.0))
                             .h(px(36.0))
-                            .rounded(px(8.0))
+                            .rounded(px(15.0))
                             .bg(pal.surface_alt)
                             .border_1()
                             .border_color(pal.border)
@@ -5210,6 +5233,7 @@ impl SeikaApp {
                     )
                     .child(
                         div()
+                            .font_weight(gpui::FontWeight::BOLD)
                             .text_size(px(pal.metrics.get(Metric::AuthTitle)))
                             .text_color(pal.text)
                             .child(step_title),
@@ -5220,7 +5244,7 @@ impl SeikaApp {
                 card = card.child(
                     div()
                         .p(px(10.0))
-                        .rounded(px(8.0))
+                        .rounded(px(15.0))
                         .border_1()
                         .border_color(pal.danger)
                         .text_color(pal.danger)
@@ -5278,9 +5302,10 @@ impl SeikaApp {
                     .min_h(px(46.0))
                     .py(px(6.))
                     .flex_shrink_0()
-                    .rounded(px(8.0))
+                    .rounded(px(15.0))
                     .bg(pal.accent)
                     .text_color(pal.accent_text)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(px(pal.metrics.get(Metric::AuthAction)))
                     .flex()
                     .items_center()
@@ -5568,6 +5593,7 @@ impl SeikaApp {
             .size_full()
             .bg(pal.bg)
             .text_color(pal.text)
+            .font_family("Manrope")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(move |this, event, _, cx| {
                 if !this.prefs.embedded {

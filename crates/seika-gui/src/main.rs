@@ -153,6 +153,14 @@ fn main() {
     let _tokio_guard = rt.enter();
 
     gpui_platform::application().run(move |cx: &mut App| {
+        if let Err(error) =
+            cx.text_system()
+                .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/Manrope.ttf"
+                ))])
+        {
+            tracing::warn!(%error, "Could not load Manrope");
+        }
         let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
         let rt_clone = rt.clone();
         let icon_clone = window_icon.clone();

@@ -163,7 +163,7 @@ fn default_call_volume() -> u16 {
 }
 
 fn default_sidebar_width() -> f32 {
-    312.0
+    362.0
 }
 
 fn default_call_stage_height() -> f32 {

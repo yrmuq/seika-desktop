@@ -476,11 +476,15 @@ impl SeikaApp {
             .rounded_full()
             .bg(pal.surface_alt)
             .border_1()
-            .border_color(if active { pal.accent } else { pal.border })
+            .border_color(if active { pal.accent } else { pal.surface_alt })
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(render_search_icon(pal.muted))
+            .child(render_search_icon(if active {
+                pal.tint
+            } else {
+                pal.muted
+            }))
             .child(div().flex_1().min_w_0().child(self.render_borderless_input(
                 id,
                 placeholder,
@@ -520,7 +524,8 @@ impl SeikaApp {
                     .justify_center()
                     .cursor_pointer()
                     .text_size(px(pal.metrics.get(Metric::Tab)))
-                    .text_color(if active { pal.accent_text } else { pal.text })
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if active { pal.accent_text } else { pal.muted })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cb(this, i, cx);
                         cx.notify();

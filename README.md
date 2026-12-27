@@ -42,6 +42,7 @@ Seika Desktop is a native Linux client built in Rust with GPUI (`gpui` + `gpui_p
 | Monitor with a speaker beside Stop or Hide | Adjust only that participant's screen audio from 0% to 200% for this call. Update both clients when sharing sound from Android. |
 | Hold Send | Record a voice note, release to attach it, or press Escape to cancel. |
 | Voice waveform | Click or drag to seek. Toggle pause with the play button or select 1×, 1.5× or 2× playback. |
+| `Ctrl+K` | Focus the search field above the chat list. |
 | `Ctrl+V` / `Ctrl+C` | Paste into or copy from the focused text field. |
 | `Escape` | Clear active input focus or close prompts. |
 | `--check-media` | Print detected display backend, GPU vendor, hardware encoders, and screen-share presets as JSON. |
@@ -83,6 +84,7 @@ Licensed under [GNU GPLv3](LICENSE).
 
 | Component | Upstream | License | Integration Details |
 |---|---|---|---|
+| Manrope | [googlefonts/manrope](https://github.com/googlefonts/manrope) | OFL-1.1 | Bundled typeface for the desktop interface. |
 | GPUI | [zed-industries/gpui](https://github.com/zed-industries/gpui) | Apache-2.0 | Native GPU-accelerated Linux Wayland/X11 UI framework (`gpui` + `gpui_platform`). |
 | LiveKit Rust SDK | [livekit/rust-sdks](https://github.com/livekit/rust-sdks) | Apache-2.0 | Real-time WebRTC voice, video, screen capture, and E2EE room transport. |
 | WSOLA | [jhheider/pdcst](https://github.com/jhheider/pdcst) | MIT | Time stretching for voice notes. |

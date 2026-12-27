@@ -4,6 +4,10 @@ import json
 import sys
 from pathlib import Path
 
+font_license = Path(__file__).resolve().parents[1] / "assets/fonts/OFL.txt"
+print("## Manrope (OFL-1.1)\n")
+print(font_license.read_text(encoding="utf-8"))
+
 metadata = json.load(sys.stdin)
 packages = {package["id"]: package for package in metadata["packages"]}
 nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}

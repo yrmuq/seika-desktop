@@ -158,6 +158,10 @@ impl SeikaApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
+            .mx(gpui::relative(0.06))
+            .mb(px(16.))
+            .rounded(px(24.))
+            .shadow_sm()
             .bg(pal.surface);
         if self.chat.away {
             let mut arrow = div()
@@ -347,9 +351,10 @@ impl SeikaApp {
                     .justify_center()
                     .overflow_hidden();
                 if cfg!(feature = "livekit-rtc") && crate::app::voice::is_voice(name) {
-                    card = card.w(px(220.)).child(self.voice_player(
+                    card = card.w(px(236.)).child(self.voice_player(
                         draft.files[i].clone(),
                         pal.text,
+                        pal,
                         cx,
                     ));
                 } else if let Some(key) = source.clone()
@@ -461,7 +466,7 @@ impl SeikaApp {
         Some(
             div()
                 .relative()
-                .rounded(px(10.))
+                .rounded(px(14.))
                 .overflow_hidden()
                 .w(px(width.max(126.)))
                 .max_w_full()

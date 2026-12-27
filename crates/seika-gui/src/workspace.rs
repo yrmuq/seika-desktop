@@ -252,6 +252,56 @@ impl SeikaApp {
             .unwrap_or(false)
     }
 
+    fn chat_avatar(
+        &self,
+        chat: &ChatSummary,
+        title: &str,
+        side: f32,
+        online: bool,
+        pal: Palette,
+    ) -> gpui::AnyElement {
+        let me = self.session.as_ref().map(|session| session.user.id);
+        let image = if chat.is_bot_dm {
+            chat.bots
+                .first()
+                .and_then(|bot| self.bot_avatars.get(&bot.bot_id))
+        } else if chat.kind == "direct" {
+            chat.members
+                .iter()
+                .find(|m| Some(m.user_id) != me && m.avatar_url.is_some())
+                .and_then(|peer| self.activity.avatars.get(&peer.user_id))
+        } else {
+            None
+        };
+        div()
+            .relative()
+            .flex_shrink_0()
+            .size(px(side))
+            .child(if let Some(avatar) = image {
+                img(avatar.for_size(side))
+                    .size(px(side))
+                    .rounded_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                render_avatar_circle(title, side, false, chat.is_bot_dm, pal).into_any_element()
+            })
+            .when(online, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .right_0()
+                        .size(px((side * 0.26).clamp(9., 15.)))
+                        .rounded_full()
+                        .bg(pal.success)
+                        .border_2()
+                        .border_color(pal.sidebar),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_sidebar(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         if self.fold.directory_open {
             return self.render_directory_sidebar(pal, cx);
@@ -263,26 +313,25 @@ impl SeikaApp {
             .unwrap_or_else(|| seika_core::APP_NAME.to_string());
 
         let top_bar = div()
-            .min_h(px(58.))
+            .min_h(px(76.))
             .py(px(8.))
             .flex_shrink_0()
-            .px(px(12.0))
+            .px(px(16.0))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .border_b_1()
-            .border_color(pal.border)
             .child(
                 div()
                     .id("sidebar-profile-btn")
+                    .aria_label(me_name.clone())
                     .flex()
                     .items_center()
                     .gap(px(10.0))
                     .min_w_0()
                     .flex_1()
                     .cursor_pointer()
-                    .rounded(px(8.0))
+                    .rounded_full()
                     .p(px(4.0))
                     .hover(|s| s.bg(pal.item_hover))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -310,10 +359,11 @@ impl SeikaApp {
                     })
                     .child(
                         div()
+                            .font_weight(gpui::FontWeight::BOLD)
                             .text_size(px(pal.metrics.get(Metric::Me)))
                             .text_color(pal.text)
                             .truncate()
-                            .child(me_name),
+                            .child(self.i18n.t(406).to_owned()),
                     ),
             )
             .child(
@@ -324,11 +374,12 @@ impl SeikaApp {
                     .child(
                         div()
                             .id("btn-top-plus")
-                            .size(px((pal.metrics.get(Metric::Plus) + 6.).max(30.)))
-                            .rounded(px(8.0))
-                            .bg(gpui::rgba(0))
+                            .aria_label(self.i18n.t(13).to_owned())
+                            .size(px((pal.metrics.get(Metric::Plus) + 16.).max(38.)))
+                            .rounded_full()
+                            .bg(pal.soft)
                             .hover(|s| s.bg(pal.item_hover))
-                            .text_color(pal.text)
+                            .text_color(pal.tint)
                             .text_size(px(pal.metrics.get(Metric::Plus)))
                             .flex()
                             .items_center()
@@ -344,9 +395,9 @@ impl SeikaApp {
                     .child(
                         div()
                             .id("btn-top-settings")
-                            .w(px(30.0))
-                            .h(px(30.0))
-                            .rounded(px(8.0))
+                            .aria_label(self.i18n.t(18).to_owned())
+                            .size(px(40.0))
+                            .rounded_full()
                             .hover(|s| s.bg(pal.item_hover))
                             .flex()
                             .items_center()
@@ -366,33 +417,69 @@ impl SeikaApp {
             self.render_selection_header(pal, cx)
         };
 
-        let search_open_amt = self.fold.search_h.value.clamp(0.0, 1.0);
-        let search_bar = if search_open_amt > 0.005 {
-            let full_h = pal.metrics.get(Metric::TabsHeight) + 12.0;
-            Some(
-                div()
-                    .id("sidebar-search-bar")
-                    .h(px(full_h * search_open_amt))
-                    .overflow_hidden()
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(6.0 * search_open_amt))
-                    .opacity(search_open_amt)
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
-                        this.handle_sidebar_wheel(ev, window, cx);
-                    }))
-                    .child(self.render_pill_search(
-                        "input-chat-search",
-                        self.i18n.t(61),
-                        &self.chat_search,
-                        ActiveField::ChatSearch,
-                        pal,
-                        cx,
-                    )),
+        let pad = if self.sidebar_width < 300. { 10. } else { 16. };
+        let search_bar = div()
+            .id("sidebar-search-bar")
+            .flex_shrink_0()
+            .px(px(pad))
+            .pb(px(6.))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
+                this.handle_sidebar_wheel(ev, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.open_chat_search();
+                    window.focus(&this.focus_handle, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
-        } else {
-            None
-        };
+            .child(
+                self.render_pill_search(
+                    "input-chat-search",
+                    self.i18n.t(61),
+                    &self.chat_search,
+                    ActiveField::ChatSearch,
+                    pal,
+                    cx,
+                )
+                .when(!self.search_open && self.sidebar_width >= 300., |bar| {
+                    bar.child(
+                        div()
+                            .flex_shrink_0()
+                            .bg(pal.surface)
+                            .rounded(px(6.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .text_color(pal.muted)
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Ctrl K"),
+                    )
+                })
+                .when(self.search_open, |bar| {
+                    bar.child(
+                        div()
+                            .id("close-chat-search")
+                            .size(px(28.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .hover(|b| b.bg(pal.surface))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_chat_search();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .child(render_cross_canvas(pal.muted)),
+                    )
+                }),
+            );
 
         let categories = crate::app::motion::chat_categories(&self.chats);
         let active_cat_idx = categories
@@ -411,7 +498,7 @@ impl SeikaApp {
                         _ => self.i18n.t(340).to_string(),
                     })
                     .collect();
-                Some(div().px(px(10.0)).py(px(6.0)).flex_shrink_0().child(
+                Some(div().px(px(pad)).py(px(6.0)).flex_shrink_0().child(
                     self.render_segmented_pill(
                         "cat-pill",
                         &labels,
@@ -429,17 +516,15 @@ impl SeikaApp {
                 None
             };
 
-        let query = self.chat_search.trim().to_ascii_lowercase();
+        let query = self.chat_search.trim().to_lowercase();
         let matches_query = |c: &ChatSummary| -> bool {
             if query.is_empty() {
                 return true;
             }
-            self.chat_display_title(c)
-                .to_ascii_lowercase()
-                .contains(&query)
+            self.chat_display_title(c).to_lowercase().contains(&query)
                 || c.last_message_preview
                     .as_deref()
-                    .is_some_and(|p| p.to_ascii_lowercase().contains(&query))
+                    .is_some_and(|p| p.to_lowercase().contains(&query))
         };
 
         let mut list_inner = div()
@@ -466,7 +551,6 @@ impl SeikaApp {
                     std::cmp::Reverse(c.last_message_at),
                 )
             });
-            list_inner = list_inner.child(div().h(px(26.0)).flex_shrink_0());
             for chat in filtered {
                 list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
             }
@@ -601,11 +685,9 @@ impl SeikaApp {
             .bg(pal.sidebar)
             .flex()
             .flex_col()
-            .child(top_bar);
+            .child(top_bar)
+            .child(search_bar);
 
-        if let Some(bar) = search_bar {
-            sidebar = sidebar.child(bar);
-        }
         if let Some(bar) = cat_bar {
             sidebar = sidebar.child(bar);
         }
@@ -627,7 +709,6 @@ impl SeikaApp {
         let selected = self.selected_chat_id == Some(chat_id);
         let title = self.chat_display_title(chat);
         let online = self.chat_is_peer_online(chat);
-        let is_bot = chat.is_bot_dm;
         let preview = if let Some(history) = &chat.last_call_history {
             if history.active {
                 self.i18n.t(283).to_owned()
@@ -682,8 +763,18 @@ impl SeikaApp {
         let has_missed_call = self.missed_calls.contains(&chat_id);
         let has_call = chat.active_call_id.is_some();
 
-        let title_color = if selected { pal.accent_text } else { pal.text };
-        let sub_color = if selected { pal.accent_text } else { pal.muted };
+        let missed = chat.last_call_history.as_ref().is_some_and(|history| {
+            !history.active
+                && !history.answered
+                && history.initiator != self.session.as_ref().map(|s| s.user.id)
+        });
+        let sub_color = if missed {
+            pal.danger
+        } else if selected || has_call {
+            pal.tint
+        } else {
+            pal.muted
+        };
 
         let top_row = div()
             .flex()
@@ -701,7 +792,8 @@ impl SeikaApp {
                     .child(
                         div()
                             .text_size(px(pal.metrics.get(Metric::ChatName)))
-                            .text_color(title_color)
+                            .text_color(pal.text)
+                            .font_weight(gpui::FontWeight::BOLD)
                             .truncate()
                             .child(title.clone()),
                     )
@@ -743,27 +835,33 @@ impl SeikaApp {
             .justify_center()
             .gap(px(6.0))
             .flex_shrink_0();
+        let stamp = chat.last_message_at.filter(|_| self.sidebar_width >= 284.);
+        if let Some(time) = stamp {
+            let time = time.with_timezone(&Local);
+            let format = if time.date_naive() == Local::now().date_naive() {
+                "%H:%M"
+            } else {
+                "%d.%m"
+            };
+            trailing = trailing.flex_col().items_end().gap(px(4.)).child(
+                div()
+                    .text_size(px(pal.metrics.get(Metric::ChatTime)))
+                    .text_color(pal.muted)
+                    .child(time.format(format).to_string()),
+            );
+        }
         let has_trailing = has_missed_call || has_call || unread > 0 || chat.manual_unread;
+        let mut badges = div().flex().items_center().gap(px(5.));
         if has_missed_call {
-            trailing = trailing.child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(pal.danger));
+            badges = badges.child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(pal.danger));
         }
         if has_call {
-            trailing = trailing.child(render_handset(rgb(0x33c46c), 17.0));
+            badges = badges.child(render_handset(pal.success, 17.0));
         }
         if unread > 0 {
-            let badge_color = if selected {
-                pal.surface
-            } else if is_bot {
-                pal.bot_badge
-            } else {
-                pal.accent
-            };
-            let badge_text = if selected {
-                pal.accent
-            } else {
-                pal.accent_text
-            };
-            trailing = trailing.child(
+            let badge_color = pal.accent;
+            let badge_text = pal.accent_text;
+            badges = badges.child(
                 div()
                     .min_w(px(20.))
                     .min_h(px(20.))
@@ -781,37 +879,39 @@ impl SeikaApp {
                     .child(format!("{unread}")),
             );
         } else if chat.manual_unread {
-            trailing = trailing.child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(
-                if selected {
-                    pal.accent_text
-                } else {
-                    pal.accent
-                },
-            ));
+            badges = badges.child(
+                div()
+                    .size(px(9.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(pal.accent),
+            );
         }
 
+        if has_trailing {
+            trailing = trailing.child(badges);
+        } else if stamp.is_some() {
+            trailing = trailing.child(div().h(px(pal.metrics.get(Metric::Preview) + 4.)));
+        }
         let checked = self.fold.selected_chats.contains(&chat_id);
         let highlighted = selected || checked;
         div()
             .id(SharedString::from(format!("chat-row-{chat_id}")))
             .min_h(px(pal.metrics.get(Metric::ChatRowHeight)))
             .flex_shrink_0()
-            .mx(px(6.0))
+            .mx(px(9.0))
             .px(px(10.0))
-            .py(px(
-                ((pal.metrics.get(Metric::ChatRowHeight) - 42.) * 0.5).clamp(2., 8.)
-            ))
-            .rounded(px(10.0))
-            .bg(if highlighted {
-                pal.item_active
-            } else {
-                pal.sidebar
-            })
+            .py(px(((pal.metrics.get(Metric::ChatRowHeight)
+                - pal.metrics.get(Metric::ChatAvatar))
+                * 0.5)
+                .clamp(2., 8.)))
+            .rounded(px(17.0))
+            .bg(if highlighted { pal.soft } else { pal.sidebar })
             .hover(move |s| if highlighted { s } else { s.bg(pal.item_hover) })
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -833,30 +933,13 @@ impl SeikaApp {
                 div()
                     .relative()
                     .flex_shrink_0()
-                    .child(
-                        if is_bot
-                            && let Some(bot) = chat.bots.first()
-                            && let Some(avatar) = self.bot_avatars.get(&bot.bot_id)
-                        {
-                            let side = pal.metrics.get(Metric::ChatAvatar);
-                            img(avatar.for_size(side))
-                                .w(px(side))
-                                .h(px(side))
-                                .rounded_full()
-                                .object_fit(ObjectFit::Cover)
-                                .flex_shrink_0()
-                                .into_any_element()
-                        } else {
-                            render_avatar_circle(
-                                &title,
-                                pal.metrics.get(Metric::ChatAvatar),
-                                online && !checked,
-                                is_bot,
-                                pal,
-                            )
-                            .into_any_element()
-                        },
-                    )
+                    .child(self.chat_avatar(
+                        chat,
+                        &title,
+                        pal.metrics.get(Metric::ChatAvatar),
+                        online && !checked,
+                        pal,
+                    ))
                     .when(checked, |el| {
                         el.child(
                             div()
@@ -885,16 +968,18 @@ impl SeikaApp {
                     .child(top_row)
                     .child(bottom_row),
             )
-            .when(has_trailing, |el| el.child(trailing))
+            .when(has_trailing || stamp.is_some(), |el| el.child(trailing))
     }
 
     fn render_main_pane(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut container = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
             .bg(pal.chat_bg)
+            .child(chat_background(pal.accent))
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
                 style
                     .border_2()
@@ -1114,12 +1199,25 @@ impl SeikaApp {
                     .justify_center()
                     .gap(px(18.))
                     .text_color(pal.text)
-                    .child(self.chat_display_title(chat))
+                    .child(self.chat_avatar(
+                        chat,
+                        &self.chat_display_title(chat),
+                        pal.metrics.get(Metric::CallAvatar),
+                        false,
+                        pal,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(pal.metrics.get(Metric::Title)))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(self.chat_display_title(chat)),
+                    )
                     .child(self.i18n.t(250).to_owned())
                     .child(
                         div()
                             .id("cancel-connect")
-                            .size(px(40.))
+                            .w(px(76.))
+                            .h(px(48.))
                             .rounded_full()
                             .bg(rgb(0xe33340))
                             .flex()
@@ -1259,7 +1357,8 @@ impl SeikaApp {
         let mut header_actions = div().flex().items_center().gap(px(8.0)).child(
             div()
                 .id("btn-chat-search")
-                .size(px(34.0))
+                .aria_label(self.i18n.t(364).to_owned())
+                .size(px(40.0))
                 .rounded_full()
                 .bg(if self.fold.message_search_open {
                     pal.accent
@@ -1304,11 +1403,11 @@ impl SeikaApp {
                             })
                             .to_string(),
                     )
-                    .size(px(36.))
+                    .size(px(42.))
                     .rounded_full()
-                    .bg(rgb(0x20ae5a))
-                    .hover(|s| s.bg(rgb(0x179949)))
-                    .text_color(rgb(0xffffff))
+                    .bg(pal.soft)
+                    .hover(|s| s.bg(pal.soft.blend(pal.accent.opacity(0.13))))
+                    .text_color(pal.tint)
                     .text_size(px(pal.metrics.get(Metric::HeaderAction)))
                     .flex()
                     .items_center()
@@ -1320,7 +1419,7 @@ impl SeikaApp {
                     }))
                     .when(self.is_connecting_call(), |b| b.child("…"))
                     .when(!self.is_connecting_call(), |b| {
-                        b.child(render_handset(rgb(0xffffff), 22.))
+                        b.child(render_handset(pal.tint, 21.))
                     }),
             );
         }
@@ -1332,7 +1431,7 @@ impl SeikaApp {
                     .min_h(px(36.0))
                     .py(px(6.))
                     .flex_shrink_0()
-                    .rounded(px(8.0))
+                    .rounded(px(14.0))
                     .bg(pal.surface_alt)
                     .text_color(pal.text)
                     .text_size(px(pal.metrics.get(Metric::HeaderAction)))
@@ -1348,27 +1447,13 @@ impl SeikaApp {
             );
         }
 
-        let header_avatar = if let Some(bot) = bot_dm_bot
-            && let Some(avatar) = self.bot_avatars.get(&bot.bot_id)
-        {
-            let side = pal.metrics.get(Metric::HeaderAvatar);
-            img(avatar.for_size(side))
-                .w(px(side))
-                .h(px(side))
-                .rounded_full()
-                .object_fit(ObjectFit::Cover)
-                .flex_shrink_0()
-                .into_any_element()
-        } else {
-            render_avatar_circle(
-                &title,
-                pal.metrics.get(Metric::HeaderAvatar),
-                online,
-                chat.is_bot_dm,
-                pal,
-            )
-            .into_any_element()
-        };
+        let header_avatar = self.chat_avatar(
+            chat,
+            &title,
+            pal.metrics.get(Metric::HeaderAvatar),
+            online,
+            pal,
+        );
 
         let header_identity = {
             let mut id_box = div()
@@ -1379,7 +1464,7 @@ impl SeikaApp {
                 .min_w_0()
                 .px(px(6.0))
                 .py(px(4.0))
-                .rounded(px(8.0))
+                .rounded(px(14.0))
                 .child(header_avatar)
                 .child(
                     div()
@@ -1388,6 +1473,7 @@ impl SeikaApp {
                         .min_w_0()
                         .child(
                             div()
+                                .font_weight(gpui::FontWeight::BOLD)
                                 .text_size(px(pal.metrics.get(Metric::Title)))
                                 .text_color(pal.text)
                                 .truncate()
@@ -1398,7 +1484,7 @@ impl SeikaApp {
                                 div()
                                     .truncate()
                                     .text_size(px(pal.metrics.get(Metric::Status)))
-                                    .text_color(pal.muted)
+                                    .text_color(if online { pal.tint } else { pal.muted })
                                     .child(subtitle),
                             )
                         }),
@@ -1418,7 +1504,7 @@ impl SeikaApp {
         };
 
         div()
-            .min_h(px(58.))
+            .min_h(px(76.))
             .py(px(5.))
             .flex_shrink_0()
             .px(px(16.0))
@@ -1524,22 +1610,51 @@ impl SeikaApp {
                 self.call_snapshot.status_text.clone()
             };
 
+        let title = self.chat_display_title(chat);
         let mut top_left = div()
             .flex()
+            .min_w_0()
             .items_center()
-            .gap(px(8.0))
-            .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(
-                if self.call_snapshot.connected {
-                    pal.success
-                } else {
-                    pal.muted
-                },
+            .gap(px(10.))
+            .child(self.chat_avatar(
+                chat,
+                &title,
+                pal.metrics.get(Metric::HeaderAvatar),
+                false,
+                pal,
             ))
             .child(
                 div()
-                    .text_size(px(pal.metrics.get(Metric::CallStatus)))
-                    .text_color(pal.text)
-                    .child(status_label),
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_size(px(pal.metrics.get(Metric::Title)))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(8.)).rounded_full().flex_shrink_0().bg(
+                                if self.call_snapshot.connected {
+                                    pal.success
+                                } else {
+                                    pal.muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(pal.metrics.get(Metric::CallStatus)))
+                                    .text_color(pal.muted)
+                                    .child(status_label),
+                            ),
+                    ),
             );
 
         for sender_id in &self.call_snapshot.hidden_screen_senders {
@@ -1574,9 +1689,9 @@ impl SeikaApp {
             top_right = top_right.child(
                 div()
                     .id("btn-call-pip")
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(7.0))
+                    .w(px(38.))
+                    .h(px(38.))
+                    .rounded_full()
                     .bg(if pip_active {
                         pal.accent
                     } else {
@@ -1610,8 +1725,8 @@ impl SeikaApp {
                     .id("missing")
                     .aria_label(self.i18n.t(if show_list { 281 } else { 254 }).to_string())
                     .cursor_pointer()
-                    .size(px(30.))
-                    .rounded(px(7.))
+                    .size(px(38.))
+                    .rounded_full()
                     .bg(if show_list {
                         pal.accent
                     } else {
@@ -1648,9 +1763,9 @@ impl SeikaApp {
         top_right = top_right.child(
             div()
                 .id("btn-call-fullscreen")
-                .w(px(30.0))
-                .h(px(30.0))
-                .rounded(px(7.0))
+                .w(px(38.))
+                .h(px(38.))
+                .rounded_full()
                 .bg(if self.call_fullscreen {
                     pal.accent
                 } else {
@@ -1740,8 +1855,8 @@ impl SeikaApp {
                         .flex_shrink_0()
                         .py(px(10.))
                         .px(px(8.))
-                        .rounded(px(12.))
-                        .bg(pal.surface)
+                        .rounded(px(19.))
+                        .bg(pal.surface_alt)
                         .border_2()
                         .border_color(if speaking && !mic {
                             pal.success
@@ -1806,7 +1921,7 @@ impl SeikaApp {
                 let tile_speaking = speaking && !mic;
 
                 let mut card = div()
-                    .rounded(px(10.0))
+                    .rounded(px(18.))
                     .bg(rgb(0x000000))
                     .border_2()
                     .border_color(if tile_speaking {
@@ -1857,16 +1972,15 @@ impl SeikaApp {
                         .unwrap_or(&tile.id)
                         .to_string();
                     if let Ok(id) = sender_id.parse() {
-                        footer = footer.child(self.stream_button(id, 30., pal, cx));
+                        footer = footer.child(self.stream_button(id, 34., pal, cx));
                     }
                     let btn_id = SharedString::from(format!("btn-stop-remote-screen-{sender_id}"));
                     footer = footer.child(
                         div()
                             .id(btn_id)
                             .flex_shrink_0()
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
+                            .size(px(34.))
+                            .rounded_full()
                             .hover(|s| s.bg(pal.item_hover))
                             .flex()
                             .items_center()
@@ -2000,11 +2114,16 @@ impl SeikaApp {
             .child(
                 div()
                     .id("stage-btn-mic")
-                    .w(px(40.0))
-                    .h(px(40.0))
-                    .rounded(px(20.0))
-                    .bg(pal.surface_alt)
-                    .hover(|s| s.bg(pal.item_hover))
+                    .aria_label(self.i18n.t(25).to_owned())
+                    .w(px(48.))
+                    .h(px(48.))
+                    .rounded_full()
+                    .bg(if mic_on {
+                        pal.surface_alt
+                    } else {
+                        pal.surface.blend(pal.danger.opacity(0.13))
+                    })
+                    .hover(|s| s.bg(pal.soft))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2047,11 +2166,12 @@ impl SeikaApp {
                 el.child(
                     div()
                         .id("stage-btn-cam")
-                        .w(px(40.0))
-                        .h(px(40.0))
-                        .rounded(px(20.0))
+                        .aria_label(self.i18n.t(261).to_owned())
+                        .w(px(48.))
+                        .h(px(48.))
+                        .rounded_full()
                         .bg(if cam_on { pal.accent } else { pal.surface_alt })
-                        .hover(|s| s.bg(if cam_on { pal.accent } else { pal.item_hover }))
+                        .hover(|s| s.bg(if cam_on { pal.accent } else { pal.soft }))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2095,9 +2215,10 @@ impl SeikaApp {
             .child(
                 div()
                     .id("stage-btn-screen")
-                    .w(px(40.0))
-                    .h(px(40.0))
-                    .rounded(px(20.0))
+                    .aria_label(self.i18n.t(22).to_owned())
+                    .w(px(48.))
+                    .h(px(48.))
+                    .rounded_full()
                     .bg(if screen_on {
                         pal.accent
                     } else {
@@ -2151,7 +2272,7 @@ impl SeikaApp {
                         } else {
                             pal.surface_alt
                         })
-                        .hover(|s| s.bg(if res_open { pal.accent } else { pal.item_hover }))
+                        .hover(|s| s.bg(if res_open { pal.accent } else { pal.soft }))
                         .text_size(px(pal.metrics.get(Metric::Preset)))
                         .text_color(if res_open { pal.accent_text } else { pal.text })
                         .flex()
@@ -2199,7 +2320,7 @@ impl SeikaApp {
                             .py(px(6.0))
                             .rounded(px(6.0))
                             .bg(if active { pal.accent } else { pal.surface })
-                            .hover(|s| s.bg(if active { pal.accent } else { pal.item_hover }))
+                            .hover(|s| s.bg(if active { pal.accent } else { pal.soft }))
                             .text_size(px(pal.metrics.get(Metric::Preset)))
                             .text_color(if active { pal.accent_text } else { pal.text })
                             .cursor_pointer()
@@ -2235,7 +2356,7 @@ impl SeikaApp {
                         } else {
                             pal.surface_alt
                         })
-                        .hover(|s| s.bg(if fps_open { pal.accent } else { pal.item_hover }))
+                        .hover(|s| s.bg(if fps_open { pal.accent } else { pal.soft }))
                         .text_size(px(pal.metrics.get(Metric::Preset)))
                         .text_color(if fps_open { pal.accent_text } else { pal.text })
                         .flex()
@@ -2276,7 +2397,7 @@ impl SeikaApp {
                             .py(px(6.0))
                             .rounded(px(6.0))
                             .bg(if active { pal.accent } else { pal.surface })
-                            .hover(|s| s.bg(if active { pal.accent } else { pal.item_hover }))
+                            .hover(|s| s.bg(if active { pal.accent } else { pal.soft }))
                             .text_size(px(pal.metrics.get(Metric::Preset)))
                             .text_color(if active { pal.accent_text } else { pal.text })
                             .flex()
@@ -2307,15 +2428,15 @@ impl SeikaApp {
                 div()
                     .id("stage-btn-speaker")
                     .aria_label(self.i18n.t(401).to_string())
-                    .w(px(40.0))
-                    .h(px(40.0))
-                    .rounded(px(20.0))
+                    .w(px(48.))
+                    .h(px(48.))
+                    .rounded_full()
                     .bg(if vol_open {
                         pal.accent
                     } else {
                         pal.surface_alt
                     })
-                    .hover(|s| s.bg(if vol_open { pal.accent } else { pal.item_hover }))
+                    .hover(|s| s.bg(if vol_open { pal.accent } else { pal.soft }))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2358,88 +2479,94 @@ impl SeikaApp {
             speaker_anchor = speaker_anchor.child(self.volume_slider(
                 SliderKind::CallVolume,
                 call_vol,
-                40.,
+                48.,
                 pal,
                 cx,
             ));
         }
         controls = controls.child(speaker_anchor);
         if let Some(id) = self.stop_target().and_then(|id| id.parse().ok()) {
-            controls = controls.child(self.stream_button(id, 40., pal, cx));
+            controls = controls.child(self.stream_button(id, 48., pal, cx));
         }
 
+        if stop {
+            controls = controls.child(
+                div()
+                    .id("stage-stop-screen")
+                    .relative()
+                    .aria_label(self.i18n.t(145).to_string())
+                    .size(px(48.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(0xcf3e50))
+                    .hover(|s| s.bg(rgb(0xb72d43)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_hold = this
+                                .stop_target()
+                                .map(|id| (id.to_owned(), std::time::Instant::now()));
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.stop_hold = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                        if !*inside {
+                            this.stop_hold = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some((id, start)) = this.stop_hold.take()
+                                && this.stop_target() == Some(&id)
+                            {
+                                if start.elapsed().as_millis() >= 1500 {
+                                    this.leave_active_call();
+                                } else {
+                                    this.stop_or_hide_remote_screen(id);
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(render_screen_icon(rgb(0xffffff)))
+                    .child(render_stop_ring(
+                        self.stop_hold
+                            .as_ref()
+                            .map_or(0., |(_, t)| t.elapsed().as_secs_f32() / 1.5),
+                    )),
+            );
+        }
         controls = controls.child(
             div()
-                .id(if stop {
-                    "stage-stop-screen"
-                } else {
-                    "stage-btn-hangup"
-                })
-                .relative()
-                .aria_label(self.i18n.t(if stop { 145 } else { 21 }).to_string())
-                .size(px(40.0))
-                .flex_shrink_0()
+                .id("stage-btn-hangup")
+                .aria_label(self.i18n.t(21).to_owned())
+                .w(px(76.))
+                .h(px(48.))
                 .rounded_full()
-                .bg(rgb(0xe33340))
-                .hover(|s| s.bg(rgb(0xc72030)))
+                .bg(rgb(0xcf3e50))
+                .hover(|s| s.bg(rgb(0xb72d43)))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .when(!stop, |button| {
-                    button
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.leave_active_call();
-                            cx.notify();
-                        }))
-                        .child(render_hangup())
-                })
-                .when(stop, |button| {
-                    button
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.stop_hold = this
-                                    .stop_target()
-                                    .map(|id| (id.to_owned(), std::time::Instant::now()));
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.stop_hold = None;
-                                cx.notify();
-                            }),
-                        )
-                        .on_hover(cx.listener(|this, inside: &bool, _, cx| {
-                            if !*inside {
-                                this.stop_hold = None;
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some((id, start)) = this.stop_hold.take()
-                                    && this.stop_target() == Some(&id)
-                                {
-                                    if start.elapsed().as_millis() >= 1500 {
-                                        this.leave_active_call();
-                                    } else {
-                                        this.stop_or_hide_remote_screen(id);
-                                    }
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child(render_screen_icon(rgb(0xffffff)))
-                        .child(render_stop_ring(
-                            self.stop_hold
-                                .as_ref()
-                                .map_or(0., |(_, t)| t.elapsed().as_secs_f32() / 1.5),
-                        ))
-                }),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.leave_active_call();
+                    cx.notify();
+                }))
+                .child(render_hangup()),
         );
 
         if !group
@@ -2453,11 +2580,11 @@ impl SeikaApp {
             controls = controls.child(self.ring_button(target.user_id, false, cx));
         }
         let mut wrapper = div()
-            .bg(pal.chat_bg)
-            .p(px(12.0))
+            .bg(pal.surface)
+            .p(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(12.0))
             .child(stage_top)
             .child(video_area)
             .child(controls);
@@ -2537,7 +2664,8 @@ impl SeikaApp {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .py(px(10.0))
                 .px(px(6.0))
-                .rounded(px(10.0))
+                .rounded(px(17.0))
+                .shadow_md()
                 .bg(pal.surface)
                 .border_1()
                 .border_color(pal.border)
@@ -2826,6 +2954,19 @@ impl SeikaApp {
                 .collect();
             let has_buttons = !valid_buttons.is_empty();
 
+            let inline_time = (is_mine || !is_group)
+                && !has_buttons
+                && msg.reply.is_none()
+                && msg.title.is_none()
+                && msg.edited_at.is_none()
+                && msg.shares.is_empty()
+                && msg.attachments.is_empty()
+                && msg.image_file.is_none()
+                && msg.image_url.is_none()
+                && !msg.body.contains(['\n', '[', '>', '`'])
+                && msg.body.len() < 140
+                && !msg.body.contains("://")
+                && msg.body.chars().count() <= 45;
             let mut bubble = div()
                 .when(
                     self.chat.highlight.is_some_and(|(id, _)| id == message_id),
@@ -2844,25 +2985,43 @@ impl SeikaApp {
                     }),
                 )
                 .when(has_buttons, |d| {
-                    d.w_full().rounded_t(px(14.0)).rounded_b(px(4.0))
+                    d.w_full().rounded_t(px(20.)).rounded_b(px(4.))
                 })
-                .when(!has_buttons, |d| d.max_w(px(560.0)).rounded(px(14.0)))
-                .px(px(14.0))
-                .py(px(9.0))
+                .when(!has_buttons, |d| {
+                    let bubble = d.max_w(px(620.)).rounded(px(20.));
+                    if is_mine {
+                        bubble.rounded_br(px(6.))
+                    } else {
+                        bubble.rounded_bl(px(6.))
+                    }
+                })
+                .min_w_0()
+                .px(px(15.))
+                .py(px(11.))
                 .bg(if is_mine {
                     pal.bubble_out
                 } else {
                     pal.bubble_in
                 })
+                .text_color(if is_mine {
+                    pal.bubble_out_text
+                } else {
+                    pal.bubble_in_text
+                })
                 .flex()
-                .flex_col()
-                .gap(px(4.0));
+                .when(inline_time, |d| d.items_end().gap(px(11.)))
+                .when(!inline_time, |d| d.flex_col().gap(px(4.)));
 
             if !is_mine && is_group {
                 let mut author_row = div().flex().items_center().gap(px(6.0)).child(
                     div()
                         .text_size(px(pal.metrics.get(Metric::Author)))
-                        .text_color(avatar_color_for(&sender))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(crate::theme::readable_tint(
+                            avatar_color_for(&sender),
+                            pal.bubble_in,
+                            pal.bubble_in_text,
+                        ))
                         .child(sender.clone()),
                 );
                 if is_bot {
@@ -2889,7 +3048,7 @@ impl SeikaApp {
             if let Some(target) = msg.reply {
                 let quote = div()
                     .id(SharedString::from(format!("reply-{message_id}")))
-                    .rounded(px(8.))
+                    .rounded(px(13.))
                     .bg(pal.attachment_bg)
                     .border_l_2()
                     .border_color(pal.accent)
@@ -2991,12 +3150,13 @@ impl SeikaApp {
                         div()
                             .px(px(10.0))
                             .py(px(6.0))
-                            .rounded(px(10.0))
+                            .rounded(px(14.0))
                             .bg(pal.attachment_bg)
                             .text_color(pal.attachment_text)
                             .child(self.voice_player(
                                 crate::app::chat::File::Remote(att.clone()),
                                 pal.attachment_text,
+                                pal,
                                 cx,
                             )),
                     );
@@ -3017,7 +3177,7 @@ impl SeikaApp {
                     let attachment = att.clone();
                     download = download
                         .cursor_pointer()
-                        .hover(|btn| btn.bg(pal.item_hover))
+                        .hover(|btn| btn.bg(pal.attachment_text.opacity(0.10)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.save_attachment(&attachment);
                             cx.notify();
@@ -3028,7 +3188,7 @@ impl SeikaApp {
                     div()
                         .px(px(12.0))
                         .py(px(8.0))
-                        .rounded(px(10.0))
+                        .rounded(px(14.0))
                         .bg(pal.attachment_bg)
                         .text_color(pal.attachment_text)
                         .flex()
@@ -3073,12 +3233,18 @@ impl SeikaApp {
 
             let mut bottom = div()
                 .flex()
-                .w_full()
+                .flex_shrink_0()
+                .when(!inline_time, |d| d.w_full())
                 .items_center()
-                .justify_between()
-                .gap(px(18.))
-                .text_color(bubble_text_color)
-                .text_size(px(pal.metrics.get(Metric::Time)));
+                .justify_end()
+                .gap(px(5.))
+                .text_color(if is_mine {
+                    bubble_text_color.opacity(0.95)
+                } else {
+                    pal.bubble_in_muted
+                })
+                .text_size(px(pal.metrics.get(Metric::Time)))
+                .child(time_str);
             if is_mine && !chat.is_bot_dm {
                 let (mark, read) = crate::app::activity::readers(&chat.members, msg, is_group);
                 let id = msg.id;
@@ -3121,14 +3287,13 @@ impl SeikaApp {
                     }
                 }
                 bottom = bottom.child(status);
-            } else {
-                bottom = bottom.child(div());
             }
-            bubble = bubble.child(bottom.child(time_str));
+            bubble = bubble.child(bottom);
 
             let content_box = if has_buttons {
                 let mut col = div()
-                    .max_w(px(560.0))
+                    .max_w(px(620.0))
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -3142,7 +3307,7 @@ impl SeikaApp {
                         .px(px(12.0))
                         .py(px(8.0))
                         .bg(pal.attachment_bg)
-                        .hover(|s| s.bg(pal.item_hover))
+                        .hover(|s| s.bg(pal.attachment_bg.blend(pal.attachment_text.opacity(0.08))))
                         .text_color(pal.attachment_text)
                         .text_size(px(pal.metrics.get(Metric::BotButton)))
                         .flex()
@@ -3167,7 +3332,7 @@ impl SeikaApp {
                         make_btn(0, sign, url)
                             .w_full()
                             .rounded_t(px(4.0))
-                            .rounded_b(px(14.0)),
+                            .rounded_b(px(20.0)),
                     );
                 } else if valid_buttons.len() == 2 {
                     let (s0, u0) = valid_buttons[0].clone();
@@ -3180,14 +3345,14 @@ impl SeikaApp {
                             .child(
                                 make_btn(0, s0, u0)
                                     .rounded_tl(px(4.0))
-                                    .rounded_bl(px(14.0))
+                                    .rounded_bl(px(20.0))
                                     .rounded_tr(px(0.0))
                                     .rounded_br(px(0.0)),
                             )
                             .child(
                                 make_btn(1, s1, u1)
                                     .rounded_tr(px(4.0))
-                                    .rounded_br(px(14.0))
+                                    .rounded_br(px(20.0))
                                     .rounded_tl(px(0.0))
                                     .rounded_bl(px(0.0)),
                             ),
@@ -3216,20 +3381,28 @@ impl SeikaApp {
             } else {
                 let mut left = div().w_full().flex().items_end().gap(px(8.0));
                 if is_group || is_bot {
-                    left = left.child(render_avatar_circle(
-                        &sender,
-                        pal.metrics.get(Metric::MessageAvatar),
-                        false,
-                        is_bot,
-                        pal,
-                    ));
+                    let side = pal.metrics.get(Metric::MessageAvatar);
+                    let sender_face = msg
+                        .sender_user_id
+                        .and_then(|id| self.activity.avatars.get(&id))
+                        .or_else(|| msg.sender_bot_id.and_then(|id| self.bot_avatars.get(&id)));
+                    left = left.child(if let Some(avatar) = sender_face {
+                        img(avatar.for_size(side))
+                            .size(px(side))
+                            .rounded_full()
+                            .object_fit(ObjectFit::Cover)
+                            .flex_shrink_0()
+                            .into_any_element()
+                    } else {
+                        render_avatar_circle(&sender, side, false, is_bot, pal).into_any_element()
+                    });
                 }
                 left.child(content_box)
             };
 
             feed = feed.child(
-                row.px(px(20.0))
-                    .py(px(8.0))
+                row.px(gpui::relative(0.06))
+                    .py(px(6.))
                     .flex_shrink_0()
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                         this.handle_messages_wheel(ev, cx);
@@ -3251,11 +3424,18 @@ impl SeikaApp {
         &self,
         file: crate::app::chat::File,
         fg: gpui::Rgba,
+        pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let name = crate::app::voice::key(&file);
         let active = self.chat.voice.playing(&name);
         let shape = self.chat.waves.shapes.get(&name).copied().flatten();
+        let wave_color = match &file {
+            crate::app::chat::File::Remote(_) => {
+                crate::theme::readable_tint(pal.tint, pal.attachment_bg, fg)
+            }
+            _ => pal.tint,
+        };
         let visible = self.chat.waves.visible.clone();
         let fetch = file.clone();
         let (paused, elapsed, speed) = {
@@ -3278,7 +3458,13 @@ impl SeikaApp {
         row = row.child(
             div()
                 .id(SharedString::from(format!("voice-play-{name}")))
-                .w(px(20.))
+                .size(px(38.))
+                .rounded_full()
+                .bg(pal.accent)
+                .text_color(pal.accent_text)
+                .flex()
+                .items_center()
+                .justify_center()
                 .flex_shrink_0()
                 .cursor_pointer()
                 .aria_label(self.i18n.t(315).to_string())
@@ -3295,6 +3481,7 @@ impl SeikaApp {
         let wave = div()
             .id(SharedString::from(format!("wave-{name}")))
             .w(px(144.))
+            .min_w_0()
             .h(px(32.))
             .cursor_pointer()
             .on_mouse_down(
@@ -3331,7 +3518,7 @@ impl SeikaApp {
                         for (i, peak) in shape.peaks.iter().enumerate() {
                             let top = rect.origin.y + rect.size.height * 0.5;
                             let h = 3. + f32::from(*peak) / 255. * 25.;
-                            let mut color = fg;
+                            let mut color = wave_color;
                             if i as f32 >= ratio * 40. {
                                 color.a *= 0.42;
                             }
@@ -3396,14 +3583,18 @@ impl SeikaApp {
         row
     }
     fn render_composer(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let record = cfg!(feature = "livekit-rtc")
+            && self.chat.draft.edit.is_none()
+            && self.message_draft.trim().is_empty()
+            && self.chat.draft.files.is_empty()
+            && self.chat.draft.shares.is_empty();
         div()
             .relative()
             .flex_shrink_0()
-            .px(px(14.0))
-            .py(px(10.0))
+            .px(px(10.0))
+            .py(px(9.0))
             .bg(pal.surface)
-            .border_t_1()
-            .border_color(pal.border)
+            .rounded(px(24.))
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -3416,11 +3607,12 @@ impl SeikaApp {
             .child(
                 div()
                     .id("btn-composer-attach")
+                    .aria_label(self.i18n.t(33).to_owned())
                     .w(px(36.0))
                     .h(px(36.0))
                     .text_color(pal.muted)
                     .hover(|s| s.text_color(pal.text))
-                    .text_size(px(pal.metrics.get(Metric::ComposerButton)))
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -3434,11 +3626,14 @@ impl SeikaApp {
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child("+"),
+                    .child(render_clip_icon(
+                        pal.muted,
+                        pal.metrics.get(Metric::ComposerButton),
+                    )),
             )
             .child(div().flex_1().min_w_0().child(self.render_borderless_input(
                 "input-message-draft",
-                self.i18n.t(31),
+                self.i18n.t(407),
                 &self.message_draft,
                 ActiveField::MessageDraft,
                 pal,
@@ -3473,7 +3668,8 @@ impl SeikaApp {
                         cx.stop_propagation();
                         cx.notify();
                     }))
-                    .child("😀"),
+                    .aria_label(self.i18n.t(390).to_owned())
+                    .child(render_smile_icon(pal.muted)),
             )
             .child(
                 div()
@@ -3510,12 +3706,14 @@ impl SeikaApp {
                                 311
                             } else if self.chat.draft.edit.is_some() {
                                 83
+                            } else if record {
+                                408
                             } else {
                                 302
                             })
                             .to_string(),
                     )
-                    .when(self.busy(), |b| b.child("…"))
+                    .when(self.busy(), |b| b.text_color(pal.accent_text).child("…"))
                     .when(
                         !self.busy()
                             && !self.chat.voice.recording()
@@ -3531,7 +3729,13 @@ impl SeikaApp {
                         !self.busy()
                             && !self.chat.voice.recording()
                             && self.chat.draft.edit.is_none(),
-                        |b| b.child(render_arrow_up_icon(pal.accent_text)),
+                        |b| {
+                            if record {
+                                b.child(render_mic_icon(false, pal.accent_text))
+                            } else {
+                                b.child(render_arrow_up_icon(pal.accent_text))
+                            }
+                        },
                     ),
             )
     }
@@ -3585,6 +3789,7 @@ impl SeikaApp {
             .items_center()
             .child(
                 div()
+                    .font_weight(gpui::FontWeight::BOLD)
                     .text_size(px(pal.metrics.get(Metric::Dialog)))
                     .text_color(pal.text)
                     .child(title),
@@ -3620,7 +3825,9 @@ impl SeikaApp {
                 tabs.push((SettingsTab::Dev, "tab-dev", "Dev"));
             }
             let mut left_pane = div()
-                .w(px(188.0))
+                .id("settings-tabs")
+                .overflow_y_scroll()
+                .w(px(196.0))
                 .flex_shrink_0()
                 .h_full()
                 .bg(pal.sidebar)
@@ -3636,12 +3843,16 @@ impl SeikaApp {
                     div()
                         .id(id)
                         .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(9.0))
-                        .bg(if selected { pal.accent } else { gpui::rgba(0) })
+                        .py(px(12.0))
+                        .flex_shrink_0()
+                        .rounded(px(14.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .bg(if selected { pal.soft } else { gpui::rgba(0) })
                         .hover(move |s| if selected { s } else { s.bg(pal.item_hover) })
                         .text_size(px(pal.metrics.get(Metric::Tab)))
-                        .text_color(if selected { pal.accent_text } else { pal.text })
+                        .text_color(if selected { pal.tint } else { pal.text })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if tab != SettingsTab::Sound {
@@ -3661,7 +3872,16 @@ impl SeikaApp {
                                 .set_offset(gpui::point(px(0.0), px(0.0)));
                             cx.notify();
                         }))
-                        .child(label.to_string()),
+                        .font_weight(if selected {
+                            gpui::FontWeight::BOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .child(settings_symbol(
+                            tab,
+                            if selected { pal.tint } else { pal.muted },
+                        ))
+                        .child(div().min_w_0().child(label.to_string())),
                 );
             }
             div()
@@ -3736,13 +3956,13 @@ impl SeikaApp {
                     }))
                     .max_h(gpui::relative(0.94))
                     .max_w(gpui::relative(0.96))
-                    .rounded(px(14.))
+                    .rounded(px(24.))
             })
             .when(!settings, |d| {
                 d.w(card_width)
                     .max_w(gpui::relative(0.96))
                     .max_h(px(640.))
-                    .rounded(px(14.))
+                    .rounded(px(24.))
             })
             .bg(pal.surface)
             .border_1()
@@ -6035,8 +6255,8 @@ impl SeikaApp {
         div().flex().justify_end().child(
             div()
                 .id(id)
-                .w(px(44.))
-                .h(px(24.))
+                .w(px(46.))
+                .h(px(26.))
                 .rounded_full()
                 .p(px(3.))
                 .flex()
@@ -6044,7 +6264,11 @@ impl SeikaApp {
                 .when(on, |d| d.justify_end())
                 .cursor_pointer()
                 .bg(if on { pal.accent } else { pal.divider })
-                .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff)))
+                .child(div().size(px(20.)).rounded_full().bg(if on {
+                    pal.accent_text
+                } else {
+                    pal.surface
+                }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_settings_dropdown = None;
                     if id == "mirror" {
@@ -7361,6 +7585,152 @@ fn render_settings_row(label: String, control: impl IntoElement, pal: Palette) -
         .child(div().w_1_2().min_w_0().child(control))
 }
 
+fn chat_background(accent: gpui::Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            let mut lines = PathBuilder::stroke(px(0.85));
+            for n in 0..18 {
+                let offset = n as f32 * 0.013;
+                let p = |x: f32, y: f32| bounds.origin + point(px(w * x), px(h * (y + offset)));
+                lines.move_to(p(0., 0.33));
+                lines.curve_to(p(0.45, 0.42), p(0.28, 0.57));
+                lines.curve_to(p(0.81, 0.34), p(0.64, 0.26));
+                lines.curve_to(p(1., 0.40), p(0.92, 0.39));
+            }
+            if let Ok(path) = lines.build() {
+                window.paint_path(path, accent.opacity(0.045));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn settings_symbol(tab: SettingsTab, color: gpui::Rgba) -> gpui::AnyElement {
+    match tab {
+        SettingsTab::General => render_gear_icon(color).into_any_element(),
+        SettingsTab::Sound => render_speaker_icon(false, color).into_any_element(),
+        SettingsTab::Camera => render_webcam_icon(color).into_any_element(),
+        SettingsTab::About => div()
+            .size(px(18.))
+            .rounded_full()
+            .border_2()
+            .border_color(color)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(color)
+            .text_size(px(12.))
+            .child("i")
+            .into_any_element(),
+        SettingsTab::Themes => div()
+            .size(px(18.))
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .size(px(12.))
+                    .rounded_full()
+                    .bg(color),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(px(12.))
+                    .rounded_full()
+                    .bg(color.opacity(0.55)),
+            )
+            .into_any_element(),
+        SettingsTab::Dev => div()
+            .text_size(px(14.))
+            .text_color(color)
+            .child("<>")
+            .into_any_element(),
+        SettingsTab::Notifications => canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let p = |x, y| bounds.origin + point(px(x), px(y));
+                let mut bell = PathBuilder::stroke(px(1.6));
+                bell.move_to(p(2., 14.));
+                bell.curve_to(p(4., 7.), p(4., 12.));
+                bell.curve_to(p(9., 2.), p(4., 2.));
+                bell.curve_to(p(14., 7.), p(14., 2.));
+                bell.curve_to(p(16., 14.), p(14., 12.));
+                bell.close();
+                bell.move_to(p(7., 16.));
+                bell.curve_to(p(11., 16.), p(9., 19.));
+                if let Ok(path) = bell.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .size(px(18.))
+        .into_any_element(),
+    }
+}
+
+fn render_clip_icon(color: gpui::Rgba, side: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let p = |x: f32, y: f32| bounds.origin + point(px(x * side / 24.), px(y * side / 24.));
+            let mut path = PathBuilder::stroke(px(1.8));
+            path.move_to(p(21., 10.));
+            path.line_to(p(11., 20.));
+            path.curve_to(p(3., 20.), p(7., 24.));
+            path.curve_to(p(3., 12.), p(-1., 16.));
+            path.line_to(p(12.5, 2.5));
+            path.curve_to(p(18., 2.5), p(15.25, -0.25));
+            path.curve_to(p(18., 8.), p(20.75, 5.25));
+            path.line_to(p(8.5, 17.5));
+            path.curve_to(p(6., 15.), p(4.25, 19.25));
+            path.line_to(p(15., 6.));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(side))
+}
+
+fn render_smile_icon(color: gpui::Rgba) -> impl IntoElement {
+    div()
+        .size(px(20.))
+        .border_2()
+        .rounded_full()
+        .border_color(color)
+        .relative()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let p = |x, y| bounds.origin + point(px(x), px(y));
+                    for x in [6., 12.] {
+                        window.paint_quad(
+                            fill(Bounds::new(p(x, 6.), size(px(2.), px(2.))), color)
+                                .corner_radii(px(1.)),
+                        );
+                    }
+                    let mut path = PathBuilder::stroke(px(1.5));
+                    path.move_to(p(6., 11.));
+                    path.curve_to(p(14., 11.), p(10., 16.));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+}
+
 fn render_search_icon(color: gpui::Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -7814,15 +8184,15 @@ fn render_stop_ring(progress: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |b, _, window, _| {
-            let p = |x, y| b.origin + point(px(x), px(y));
+            let p = |x, y| b.origin + point(px(x + 4.), px(y + 4.));
             let mut stroke = PathBuilder::stroke(px(2.1));
             stroke.move_to(p(12., 12.));
             stroke.line_to(p(28., 28.));
             if progress > 0. {
-                stroke.move_to(p(20., 1.5));
+                stroke.move_to(p(20., -2.5));
                 for i in 1..=96 {
                     let angle = std::f32::consts::TAU * progress.min(1.) * i as f32 / 96.;
-                    stroke.line_to(p(20. + 18.5 * angle.sin(), 20. - 18.5 * angle.cos()));
+                    stroke.line_to(p(20. + 22.5 * angle.sin(), 20. - 22.5 * angle.cos()));
                 }
             }
             if let Ok(path) = stroke.build() {
@@ -8215,9 +8585,9 @@ fn render_section_header(
     let arrow = if collapsed { "▸" } else { "▾" };
     let mut row = div()
         .id(id)
-        .mx(px(6.0))
+        .mx(px(12.0))
         .px(px(8.0))
-        .py(px(6.0))
+        .py(px(8.0))
         .rounded(px(6.0))
         .hover(|s| s.bg(pal.item_hover))
         .cursor_pointer()
@@ -8230,6 +8600,7 @@ fn render_section_header(
                 .flex()
                 .items_center()
                 .gap(px(6.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_size(px(pal.metrics.get(Metric::Section)))
                 .text_color(pal.muted)
                 .child(arrow)
@@ -8247,8 +8618,8 @@ fn render_section_header(
                 .line_height(px(pal.metrics.get(Metric::Badge) + 4.))
                 .px(px(5.0))
                 .rounded_full()
-                .bg(color)
-                .text_color(pal.accent_text)
+                .text_color(color)
+                .font_weight(gpui::FontWeight::BOLD)
                 .text_size(px(pal.metrics.get(Metric::Badge)))
                 .flex()
                 .items_center()

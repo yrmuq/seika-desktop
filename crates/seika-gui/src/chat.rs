@@ -396,6 +396,15 @@ impl SeikaApp {
         {
             self.dismiss_incoming_call();
         }
+        let me = self.session.as_ref().map(|session| session.user.id);
+        let faces = list
+            .iter()
+            .filter(|chat| chat.kind == "direct" && !chat.is_bot_dm)
+            .flat_map(|chat| chat.members.iter())
+            .filter(|m| Some(m.user_id) != me && m.avatar_url.is_some())
+            .map(|m| m.user_id)
+            .collect();
+        self.load_faces(faces);
         self.chats = list;
     }
 
