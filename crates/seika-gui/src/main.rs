@@ -153,12 +153,15 @@ fn main() {
     let _tokio_guard = rt.enter();
 
     gpui_platform::application().run(move |cx: &mut App| {
-        if let Err(error) =
-            cx.text_system()
-                .add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
-                    "../../../assets/fonts/Manrope.ttf"
-                ))])
-        {
+        // Linux font matching otherwise uses the variable font's ExtraLight default.
+        const FONTS: [&[u8]; 4] = [
+            include_bytes!("../../../assets/fonts/Manrope-Regular.ttf"),
+            include_bytes!("../../../assets/fonts/Manrope-Medium.ttf"),
+            include_bytes!("../../../assets/fonts/Manrope-SemiBold.ttf"),
+            include_bytes!("../../../assets/fonts/Manrope-Bold.ttf"),
+        ];
+        let fonts = FONTS.map(std::borrow::Cow::Borrowed);
+        if let Err(error) = cx.text_system().add_fonts(fonts.into()) {
             tracing::warn!(%error, "Could not load Manrope");
         }
         let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
