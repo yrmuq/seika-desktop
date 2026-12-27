@@ -7692,10 +7692,6 @@ fn render_mic_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
                 window.paint_path(path, color);
             }
 
-            if let Some(muted) = speaker {
-                paint_speaker(window, cx - 6.5, y + h * 0.5 - 1.75, 0.65, muted, color);
-            }
-
             // Stand stem + base
             let mut stand = PathBuilder::stroke(px(1.7));
             stand.move_to(point(px(cx), px(cy + r)));
@@ -7786,6 +7782,10 @@ fn render_monitor_icon(color: gpui::Rgba, speaker: Option<bool>) -> impl IntoEle
                 color,
                 BorderStyle::Solid,
             ));
+
+            if let Some(muted) = speaker {
+                paint_speaker(window, cx - 6.5, y + h * 0.5 - 1.75, 0.65, muted, color);
+            }
 
             // Stand stem
             let mut stem = PathBuilder::stroke(px(1.8));
