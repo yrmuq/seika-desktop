@@ -765,12 +765,12 @@ impl SeikaApp {
             };
             trailing = trailing.child(
                 div()
-                    .min_w(px(26.0))
-                    .min_h(px(26.0))
+                    .min_w(px(20.))
+                    .min_h(px(20.))
                     .flex_shrink_0()
-                    .py(px(2.))
-                    .px(px(8.0))
-                    .rounded(px(13.0))
+                    .line_height(px(pal.metrics.get(Metric::Badge) + 4.))
+                    .px(px(5.))
+                    .rounded_full()
                     .bg(badge_color)
                     .text_color(badge_text)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -781,7 +781,7 @@ impl SeikaApp {
                     .child(format!("{unread}")),
             );
         } else if chat.manual_unread {
-            trailing = trailing.child(div().size(px(12.)).flex_shrink_0().rounded_full().bg(
+            trailing = trailing.child(div().size(px(9.)).flex_shrink_0().rounded_full().bg(
                 if selected {
                     pal.accent_text
                 } else {
@@ -1107,13 +1107,13 @@ impl SeikaApp {
             pane = pane.child(
                 div()
                     .h(px(self.call_stage_height))
-                    .bg(rgb(0x111113))
+                    .bg(pal.chat_bg)
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
                     .gap(px(18.))
-                    .text_color(rgb(0xffffff))
+                    .text_color(pal.text)
                     .child(self.chat_display_title(chat))
                     .child(self.i18n.t(250).to_owned())
                     .child(
@@ -1535,7 +1535,7 @@ impl SeikaApp {
             .child(
                 div()
                     .text_size(px(pal.metrics.get(Metric::CallStatus)))
-                    .text_color(rgb(0xf5f5f5))
+                    .text_color(pal.text)
                     .child(status_label),
             );
 
@@ -1577,13 +1577,13 @@ impl SeikaApp {
                     .bg(if pip_active {
                         pal.accent
                     } else {
-                        rgb(0x232429)
+                        pal.surface_alt
                     })
                     .hover(|s| {
                         s.bg(if pip_active {
                             pal.accent
                         } else {
-                            rgb(0x30323a)
+                            pal.item_hover
                         })
                     })
                     .flex()
@@ -1597,7 +1597,7 @@ impl SeikaApp {
                     .child(render_pip_icon(if pip_active {
                         pal.accent_text
                     } else {
-                        rgb(0xe8e8ed)
+                        pal.text
                     })),
             );
         }
@@ -1609,7 +1609,11 @@ impl SeikaApp {
                     .cursor_pointer()
                     .size(px(30.))
                     .rounded(px(7.))
-                    .bg(if show_list { pal.accent } else { rgb(0x232429) })
+                    .bg(if show_list {
+                        pal.accent
+                    } else {
+                        pal.surface_alt
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1623,13 +1627,17 @@ impl SeikaApp {
                             .flex_col()
                             .gap(px(2.))
                             .items_center()
-                            .child(div().size(px(8.)).rounded_full().bg(rgb(0xffffff)))
+                            .child(div().size(px(8.)).rounded_full().bg(if show_list {
+                                pal.accent_text
+                            } else {
+                                pal.text
+                            }))
                             .child(
                                 div()
                                     .w(px(16.))
                                     .h(px(7.))
                                     .rounded_t(px(7.))
-                                    .bg(rgb(0xffffff)),
+                                    .bg(if show_list { pal.accent_text } else { pal.text }),
                             ),
                     ),
             );
@@ -1643,13 +1651,13 @@ impl SeikaApp {
                 .bg(if self.call_fullscreen {
                     pal.accent
                 } else {
-                    rgb(0x232429)
+                    pal.surface_alt
                 })
                 .hover(|s| {
                     s.bg(if self.call_fullscreen {
                         pal.accent
                     } else {
-                        rgb(0x30323a)
+                        pal.item_hover
                     })
                 })
                 .flex()
@@ -1666,7 +1674,7 @@ impl SeikaApp {
                     if self.call_fullscreen {
                         pal.accent_text
                     } else {
-                        rgb(0xe8e8ed)
+                        pal.text
                     },
                 )),
         );
@@ -1696,7 +1704,7 @@ impl SeikaApp {
                 video_area = video_area.child(
                     div()
                         .text_size(px(pal.metrics.get(Metric::CallStatus)))
-                        .text_color(rgb(0xa8a8b2))
+                        .text_color(pal.muted)
                         .child(self.i18n.t(118).to_string()),
                 );
             } else {
@@ -1730,12 +1738,12 @@ impl SeikaApp {
                         .py(px(10.))
                         .px(px(8.))
                         .rounded(px(12.))
-                        .bg(rgb(0x1b1c20))
+                        .bg(pal.surface)
                         .border_2()
                         .border_color(if speaking && !mic {
                             pal.success
                         } else {
-                            rgb(0x2a2b31)
+                            pal.border
                         })
                         .flex()
                         .flex_col()
@@ -1747,7 +1755,7 @@ impl SeikaApp {
                             div()
                                 .max_w_full()
                                 .text_size(px(participant))
-                                .text_color(rgb(0xe8eef8))
+                                .text_color(pal.text)
                                 .truncate()
                                 .child(name.to_owned()),
                         )
@@ -1800,10 +1808,8 @@ impl SeikaApp {
                     .border_2()
                     .border_color(if tile_speaking {
                         pal.success
-                    } else if tile.is_screen {
-                        rgb(0x2e3038)
                     } else {
-                        rgb(0x25262c)
+                        pal.border
                     })
                     .overflow_hidden()
                     .flex()
@@ -1816,7 +1822,7 @@ impl SeikaApp {
                     .py(px(4.0))
                     .flex_shrink_0()
                     .bg(if tile.is_screen {
-                        rgb(0x18181b)
+                        pal.surface
                     } else {
                         gpui::rgba(0x101014b0)
                     })
@@ -1827,7 +1833,12 @@ impl SeikaApp {
                     .child(
                         div()
                             .text_size(px(pal.metrics.get(Metric::Video)))
-                            .text_color(rgb(0xe8e8ed))
+                            .text_color(if tile.is_screen {
+                                pal.text
+                            } else {
+                                rgb(0xffffff)
+                            })
+                            .when(tile.is_screen, |d| d.flex_1().min_w_0())
                             .truncate()
                             .child(tile.label.clone()),
                     );
@@ -1842,14 +1853,18 @@ impl SeikaApp {
                         .strip_suffix(":screen")
                         .unwrap_or(&tile.id)
                         .to_string();
+                    if let Ok(id) = sender_id.parse() {
+                        footer = footer.child(self.stream_button(id, 30., pal, cx));
+                    }
                     let btn_id = SharedString::from(format!("btn-stop-remote-screen-{sender_id}"));
                     footer = footer.child(
                         div()
                             .id(btn_id)
+                            .flex_shrink_0()
                             .w(px(22.0))
                             .h(px(22.0))
                             .rounded(px(5.0))
-                            .hover(|s| s.bg(rgb(0x2a2b31)))
+                            .hover(|s| s.bg(pal.item_hover))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1903,7 +1918,7 @@ impl SeikaApp {
                     .py(px(12.))
                     .flex_shrink_0()
                     .rounded(px(12.))
-                    .bg(rgb(0x18181b))
+                    .bg(pal.surface)
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1925,7 +1940,7 @@ impl SeikaApp {
                             .child(
                                 div()
                                     .text_size(px(pal.metrics.get(Metric::Participant)))
-                                    .text_color(rgb(0x9999a4))
+                                    .text_color(pal.muted)
                                     .truncate()
                                     .child(m.display_name.clone()),
                             ),
@@ -1970,10 +1985,10 @@ impl SeikaApp {
         let cam_on = self.call_snapshot.cam_enabled;
         let screen_on = self.call_snapshot.screen_sharing;
         let call_vol = self.audio.call_volume_percent.min(200);
-        let vol_ratio = f32::from(call_vol) / 200.0;
 
         let mut controls = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_center()
             .gap(px(10.0))
@@ -1985,8 +2000,8 @@ impl SeikaApp {
                     .w(px(40.0))
                     .h(px(40.0))
                     .rounded(px(20.0))
-                    .bg(rgb(0x232429))
-                    .hover(|s| s.bg(rgb(0x2e3038)))
+                    .bg(pal.surface_alt)
+                    .hover(|s| s.bg(pal.item_hover))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2021,7 +2036,7 @@ impl SeikaApp {
                     )
                     .child(render_mic_icon(
                         !mic_on,
-                        if mic_on { rgb(0xf0f1f5) } else { pal.danger },
+                        if mic_on { pal.text } else { pal.danger },
                     )),
             )
             // 2. Webcam icon button (normal off, accent on)
@@ -2032,8 +2047,8 @@ impl SeikaApp {
                         .w(px(40.0))
                         .h(px(40.0))
                         .rounded(px(20.0))
-                        .bg(if cam_on { pal.accent } else { rgb(0x232429) })
-                        .hover(|s| s.bg(if cam_on { pal.accent } else { rgb(0x2e3038) }))
+                        .bg(if cam_on { pal.accent } else { pal.surface_alt })
+                        .hover(|s| s.bg(if cam_on { pal.accent } else { pal.item_hover }))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2069,7 +2084,7 @@ impl SeikaApp {
                         .child(render_webcam_icon(if cam_on {
                             pal.accent_text
                         } else {
-                            rgb(0xf0f1f5)
+                            pal.text
                         })),
                 )
             })
@@ -2080,8 +2095,18 @@ impl SeikaApp {
                     .w(px(40.0))
                     .h(px(40.0))
                     .rounded(px(20.0))
-                    .bg(if screen_on { pal.accent } else { rgb(0x232429) })
-                    .hover(|s| s.bg(if screen_on { pal.accent } else { rgb(0x2e3038) }))
+                    .bg(if screen_on {
+                        pal.accent
+                    } else {
+                        pal.surface_alt
+                    })
+                    .hover(|s| {
+                        s.bg(if screen_on {
+                            pal.accent
+                        } else {
+                            pal.item_hover
+                        })
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2097,7 +2122,7 @@ impl SeikaApp {
                     .child(render_screen_icon(if screen_on {
                         pal.accent_text
                     } else {
-                        rgb(0xf0f1f5)
+                        pal.text
                     })),
             );
 
@@ -2118,14 +2143,14 @@ impl SeikaApp {
                         .flex_shrink_0()
                         .px(px(11.0))
                         .rounded(px(17.0))
-                        .bg(if res_open { pal.accent } else { rgb(0x232429) })
-                        .hover(|s| s.bg(if res_open { pal.accent } else { rgb(0x2e3038) }))
-                        .text_size(px(pal.metrics.get(Metric::Preset)))
-                        .text_color(if res_open {
-                            pal.accent_text
+                        .bg(if res_open {
+                            pal.accent
                         } else {
-                            rgb(0xf0f1f5)
+                            pal.surface_alt
                         })
+                        .hover(|s| s.bg(if res_open { pal.accent } else { pal.item_hover }))
+                        .text_size(px(pal.metrics.get(Metric::Preset)))
+                        .text_color(if res_open { pal.accent_text } else { pal.text })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2150,9 +2175,9 @@ impl SeikaApp {
                     .min_w(px(96.0))
                     .p(px(4.0))
                     .rounded(px(8.0))
-                    .bg(rgb(0x1c1d22))
+                    .bg(pal.surface)
                     .border_1()
-                    .border_color(rgb(0x343640))
+                    .border_color(pal.border)
                     .flex()
                     .flex_col()
                     .gap(px(2.0));
@@ -2170,14 +2195,10 @@ impl SeikaApp {
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(6.0))
-                            .bg(if active { pal.accent } else { rgb(0x1c1d22) })
-                            .hover(|s| s.bg(if active { pal.accent } else { rgb(0x2a2c34) }))
+                            .bg(if active { pal.accent } else { pal.surface })
+                            .hover(|s| s.bg(if active { pal.accent } else { pal.item_hover }))
                             .text_size(px(pal.metrics.get(Metric::Preset)))
-                            .text_color(if active {
-                                pal.accent_text
-                            } else {
-                                rgb(0xf0f1f5)
-                            })
+                            .text_color(if active { pal.accent_text } else { pal.text })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_screen_preset(preset);
@@ -2206,14 +2227,14 @@ impl SeikaApp {
                         .min_w(px(42.0))
                         .px(px(10.0))
                         .rounded(px(17.0))
-                        .bg(if fps_open { pal.accent } else { rgb(0x232429) })
-                        .hover(|s| s.bg(if fps_open { pal.accent } else { rgb(0x2e3038) }))
-                        .text_size(px(pal.metrics.get(Metric::Preset)))
-                        .text_color(if fps_open {
-                            pal.accent_text
+                        .bg(if fps_open {
+                            pal.accent
                         } else {
-                            rgb(0xf0f1f5)
+                            pal.surface_alt
                         })
+                        .hover(|s| s.bg(if fps_open { pal.accent } else { pal.item_hover }))
+                        .text_size(px(pal.metrics.get(Metric::Preset)))
+                        .text_color(if fps_open { pal.accent_text } else { pal.text })
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2237,9 +2258,9 @@ impl SeikaApp {
                     .min_w(px(64.0))
                     .p(px(4.0))
                     .rounded(px(8.0))
-                    .bg(rgb(0x1c1d22))
+                    .bg(pal.surface)
                     .border_1()
-                    .border_color(rgb(0x343640))
+                    .border_color(pal.border)
                     .flex()
                     .flex_col()
                     .gap(px(2.0));
@@ -2251,14 +2272,10 @@ impl SeikaApp {
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(6.0))
-                            .bg(if active { pal.accent } else { rgb(0x1c1d22) })
-                            .hover(|s| s.bg(if active { pal.accent } else { rgb(0x2a2c34) }))
+                            .bg(if active { pal.accent } else { pal.surface })
+                            .hover(|s| s.bg(if active { pal.accent } else { pal.item_hover }))
                             .text_size(px(pal.metrics.get(Metric::Preset)))
-                            .text_color(if active {
-                                pal.accent_text
-                            } else {
-                                rgb(0xf0f1f5)
-                            })
+                            .text_color(if active { pal.accent_text } else { pal.text })
                             .flex()
                             .justify_center()
                             .cursor_pointer()
@@ -2286,11 +2303,16 @@ impl SeikaApp {
             .child(
                 div()
                     .id("stage-btn-speaker")
+                    .aria_label(self.i18n.t(401).to_string())
                     .w(px(40.0))
                     .h(px(40.0))
                     .rounded(px(20.0))
-                    .bg(if vol_open { pal.accent } else { rgb(0x232429) })
-                    .hover(|s| s.bg(if vol_open { pal.accent } else { rgb(0x2e3038) }))
+                    .bg(if vol_open {
+                        pal.accent
+                    } else {
+                        pal.surface_alt
+                    })
+                    .hover(|s| s.bg(if vol_open { pal.accent } else { pal.item_hover }))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2325,128 +2347,25 @@ impl SeikaApp {
                     )
                     .child(render_speaker_icon(
                         call_vol == 0,
-                        if vol_open {
-                            pal.accent_text
-                        } else {
-                            rgb(0xf0f1f5)
-                        },
+                        if vol_open { pal.accent_text } else { pal.text },
                     )),
             );
 
         if vol_open {
-            let slider_bounds = self.slider_bounds.clone();
-            let fill_color = pal.accent;
-            let track_color = rgb(0x3a3c46);
-            let thumb_border = rgb(0x1c1d22);
-
-            speaker_anchor = speaker_anchor.child(
-                div()
-                    .occlude()
-                    .absolute()
-                    .bottom(px(48.0))
-                    .left(px(-6.0))
-                    .w(px(52.0))
-                    .py(px(10.0))
-                    .px(px(6.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(0x1c1d22))
-                    .border_1()
-                    .border_color(rgb(0x343640))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(pal.metrics.get(Metric::Volume)))
-                            .text_color(rgb(0xe8e8ed))
-                            .child(format!("{call_vol}%")),
-                    )
-                    .child(
-                        div()
-                            .id("stage-vertical-volume-slider")
-                            .w(px(32.0))
-                            .h(px(124.0))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                    this.handle_slider_mouse_down(SliderKind::CallVolume, ev, cx);
-                                }),
-                            )
-                            .child(
-                                canvas(
-                                    |_, _, _| {},
-                                    move |bounds, _, window, _| {
-                                        let thumb_r = 7.5f32;
-                                        let left: f32 = bounds.origin.x.into();
-                                        let top: f32 = bounds.origin.y.into();
-                                        let full_w: f32 = bounds.size.width.into();
-                                        let full_h: f32 = bounds.size.height.into();
-                                        let center_x = left + full_w * 0.5;
-                                        let track_top = top + thumb_r;
-                                        let track_h = (full_h - thumb_r * 2.0).max(1.0);
-
-                                        slider_bounds.borrow_mut().insert(
-                                            SliderKind::CallVolume,
-                                            Bounds::new(
-                                                point(bounds.origin.x, px(track_top)),
-                                                size(bounds.size.width, px(track_h)),
-                                            ),
-                                        );
-
-                                        // Full vertical rail
-                                        window.paint_quad(
-                                            fill(
-                                                Bounds::new(
-                                                    point(px(center_x - 2.0), px(track_top)),
-                                                    size(px(4.0), px(track_h)),
-                                                ),
-                                                track_color,
-                                            )
-                                            .corner_radii(px(2.0)),
-                                        );
-
-                                        // Active bottom-up fill
-                                        let fill_h = (track_h * vol_ratio.clamp(0.0, 1.0)).max(0.0);
-                                        let thumb_cy = track_top + track_h - fill_h;
-                                        if fill_h > 0.5 {
-                                            window.paint_quad(
-                                                fill(
-                                                    Bounds::new(
-                                                        point(px(center_x - 2.0), px(thumb_cy)),
-                                                        size(px(4.0), px(fill_h)),
-                                                    ),
-                                                    fill_color,
-                                                )
-                                                .corner_radii(px(2.0)),
-                                            );
-                                        }
-
-                                        // Round draggable thumb
-                                        window.paint_quad(quad(
-                                            Bounds::new(
-                                                point(
-                                                    px(center_x - thumb_r),
-                                                    px(thumb_cy - thumb_r),
-                                                ),
-                                                size(px(thumb_r * 2.0), px(thumb_r * 2.0)),
-                                            ),
-                                            px(thumb_r),
-                                            fill_color,
-                                            Edges::all(px(2.0)),
-                                            thumb_border,
-                                            BorderStyle::Solid,
-                                        ));
-                                    },
-                                )
-                                .size_full(),
-                            ),
-                    ),
-            );
+            speaker_anchor = speaker_anchor.child(self.volume_slider(
+                SliderKind::CallVolume,
+                call_vol,
+                40.,
+                pal,
+                cx,
+            ));
+        }
+        controls = controls.child(speaker_anchor);
+        if let Some(id) = self.stop_target().and_then(|id| id.parse().ok()) {
+            controls = controls.child(self.stream_button(id, 40., pal, cx));
         }
 
-        controls = controls.child(speaker_anchor).child(
+        controls = controls.child(
             div()
                 .id(if stop {
                     "stage-stop-screen"
@@ -2531,7 +2450,7 @@ impl SeikaApp {
             controls = controls.child(self.ring_button(target.user_id, false, cx));
         }
         let mut wrapper = div()
-            .bg(rgb(0x111113))
+            .bg(pal.chat_bg)
             .p(px(12.0))
             .flex()
             .flex_col()
@@ -2546,6 +2465,169 @@ impl SeikaApp {
             wrapper = wrapper.h(px(self.call_stage_height)).flex_shrink_0();
         }
         wrapper
+    }
+
+    fn stream_button(
+        &self,
+        id: uuid::Uuid,
+        side: f32,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let volume = self.stream_volumes.get(&id.to_string());
+        let target = CallPopover::StreamVolume(id);
+        let open = self.call_popover == Some(target);
+        div()
+            .relative()
+            .flex_shrink_0()
+            .size(px(side))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id(SharedString::from(format!("stream-volume-{id}")))
+                    .aria_label(self.i18n.t(402).to_string())
+                    .size_full()
+                    .rounded_full()
+                    .bg(if open { pal.accent } else { pal.surface_alt })
+                    .hover(|style| style.bg(if open { pal.accent } else { pal.item_hover }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.hardware.menu = None;
+                        this.call_popover = (this.call_popover != Some(target)).then_some(target);
+                        cx.notify();
+                    }))
+                    .child(render_monitor_icon(
+                        if open { pal.accent_text } else { pal.text },
+                        Some(volume == 0),
+                    )),
+            )
+            .when(open, |d| {
+                d.child(self.volume_slider(SliderKind::StreamVolume(id), volume, side, pal, cx))
+            })
+    }
+
+    fn volume_slider(
+        &self,
+        kind: SliderKind,
+        call_vol: u16,
+        side: f32,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let vol_ratio = f32::from(call_vol) / 200.;
+        let width = (pal.metrics.get(Metric::Volume) * 3.4 + 12.).max(52.);
+        let slider_bounds = self.slider_bounds.clone();
+        let fill_color = pal.accent;
+        let track_color = pal.border;
+        let thumb_border = pal.surface;
+
+        gpui::deferred(
+            div()
+                .occlude()
+                .absolute()
+                .bottom(px(side + 6.))
+                .left(px((side - width) / 2.))
+                .w(px(width))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .py(px(10.0))
+                .px(px(6.0))
+                .rounded(px(10.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(pal.metrics.get(Metric::Volume)))
+                        .text_color(pal.text)
+                        .child(format!("{call_vol}%")),
+                )
+                .child(
+                    div()
+                        .id("stage-vertical-volume-slider")
+                        .w(px(32.0))
+                        .h(px(124.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                this.handle_slider_mouse_down(kind, ev, cx);
+                            }),
+                        )
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let thumb_r = 7.5f32;
+                                    let left: f32 = bounds.origin.x.into();
+                                    let top: f32 = bounds.origin.y.into();
+                                    let full_w: f32 = bounds.size.width.into();
+                                    let full_h: f32 = bounds.size.height.into();
+                                    let center_x = left + full_w * 0.5;
+                                    let track_top = top + thumb_r;
+                                    let track_h = (full_h - thumb_r * 2.0).max(1.0);
+
+                                    slider_bounds.borrow_mut().insert(
+                                        kind,
+                                        Bounds::new(
+                                            point(bounds.origin.x, px(track_top)),
+                                            size(bounds.size.width, px(track_h)),
+                                        ),
+                                    );
+
+                                    // Full vertical rail
+                                    window.paint_quad(
+                                        fill(
+                                            Bounds::new(
+                                                point(px(center_x - 2.0), px(track_top)),
+                                                size(px(4.0), px(track_h)),
+                                            ),
+                                            track_color,
+                                        )
+                                        .corner_radii(px(2.0)),
+                                    );
+
+                                    // Active bottom-up fill
+                                    let fill_h = (track_h * vol_ratio.clamp(0.0, 1.0)).max(0.0);
+                                    let thumb_cy = track_top + track_h - fill_h;
+                                    if fill_h > 0.5 {
+                                        window.paint_quad(
+                                            fill(
+                                                Bounds::new(
+                                                    point(px(center_x - 2.0), px(thumb_cy)),
+                                                    size(px(4.0), px(fill_h)),
+                                                ),
+                                                fill_color,
+                                            )
+                                            .corner_radii(px(2.0)),
+                                        );
+                                    }
+
+                                    // Round draggable thumb
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(px(center_x - thumb_r), px(thumb_cy - thumb_r)),
+                                            size(px(thumb_r * 2.0), px(thumb_r * 2.0)),
+                                        ),
+                                        px(thumb_r),
+                                        fill_color,
+                                        Edges::all(px(2.0)),
+                                        thumb_border,
+                                        BorderStyle::Solid,
+                                    ));
+                                },
+                            )
+                            .size_full(),
+                        ),
+                ),
+        )
+        .with_priority(2)
     }
 
     fn member_face(
@@ -7610,6 +7692,10 @@ fn render_mic_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
                 window.paint_path(path, color);
             }
 
+            if let Some(muted) = speaker {
+                paint_speaker(window, cx - 6.5, y + h * 0.5 - 1.75, 0.65, muted, color);
+            }
+
             // Stand stem + base
             let mut stand = PathBuilder::stroke(px(1.7));
             stand.move_to(point(px(cx), px(cy + r)));
@@ -7674,6 +7760,11 @@ fn render_webcam_icon(color: gpui::Rgba) -> impl IntoElement {
 }
 
 fn render_screen_icon(color: gpui::Rgba) -> impl IntoElement {
+    render_monitor_icon(color, None)
+}
+
+fn render_monitor_icon(color: gpui::Rgba, speaker: Option<bool>) -> impl IntoElement {
+    let side = if speaker.is_some() { 24. } else { 20. };
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -7713,8 +7804,7 @@ fn render_screen_icon(color: gpui::Rgba) -> impl IntoElement {
             }
         },
     )
-    .w(px(20.0))
-    .h(px(20.0))
+    .size(px(side))
 }
 
 fn render_stop_ring(progress: f32) -> impl IntoElement {
@@ -7879,50 +7969,64 @@ fn render_speaker_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
             let h: f32 = bounds.size.height.into();
             let cy = y + h * 0.5;
 
-            // Speaker body + flared cone
-            let mut body = PathBuilder::fill();
-            body.move_to(point(px(x + 2.0), px(cy - 3.0)));
-            body.line_to(point(px(x + 6.0), px(cy - 3.0)));
-            body.line_to(point(px(x + 10.6), px(cy - 6.6)));
-            body.line_to(point(px(x + 10.6), px(cy + 6.6)));
-            body.line_to(point(px(x + 6.0), px(cy + 3.0)));
-            body.line_to(point(px(x + 2.0), px(cy + 3.0)));
-            body.close();
-            if let Ok(path) = body.build() {
-                window.paint_path(path, color);
-            }
-
-            if muted {
-                let mut slash = PathBuilder::stroke(px(2.));
-                slash.move_to(point(px(x + 1.5), px(cy - 8.)));
-                slash.line_to(point(px(x + 18.), px(cy + 8.)));
-                if let Ok(path) = slash.build() {
-                    window.paint_path(path, color);
-                }
-            } else {
-                // Two crisp acoustic wave arcs
-                for r in [3.2f32, 6.0f32] {
-                    let mut wave = PathBuilder::stroke(px(1.6));
-                    let steps = 8usize;
-                    for i in 0..=steps {
-                        let deg = -48.0 + 96.0 * (i as f32) / (steps as f32);
-                        let rad = deg.to_radians();
-                        let pt = point(px(x + 11.2 + r * rad.cos()), px(cy + r * rad.sin()));
-                        if i == 0 {
-                            wave.move_to(pt);
-                        } else {
-                            wave.line_to(pt);
-                        }
-                    }
-                    if let Ok(path) = wave.build() {
-                        window.paint_path(path, color);
-                    }
-                }
-            }
+            paint_speaker(window, x, cy, 1., muted, color);
         },
     )
     .w(px(20.0))
     .h(px(20.0))
+}
+
+fn paint_speaker(
+    window: &mut gpui::Window,
+    x: f32,
+    cy: f32,
+    scale: f32,
+    muted: bool,
+    color: gpui::Rgba,
+) {
+    // Speaker body + flared cone
+    let mut body = PathBuilder::fill();
+    body.move_to(point(px(x + scale * 2.0), px(cy - scale * 3.0)));
+    body.line_to(point(px(x + scale * 6.0), px(cy - scale * 3.0)));
+    body.line_to(point(px(x + scale * 10.6), px(cy - scale * 6.6)));
+    body.line_to(point(px(x + scale * 10.6), px(cy + scale * 6.6)));
+    body.line_to(point(px(x + scale * 6.0), px(cy + scale * 3.0)));
+    body.line_to(point(px(x + scale * 2.0), px(cy + scale * 3.0)));
+    body.close();
+    if let Ok(path) = body.build() {
+        window.paint_path(path, color);
+    }
+
+    if muted {
+        let mut slash = PathBuilder::stroke(px(scale * 2.));
+        slash.move_to(point(px(x + scale * 1.5), px(cy - scale * 8.)));
+        slash.line_to(point(px(x + scale * 18.), px(cy + scale * 8.)));
+        if let Ok(path) = slash.build() {
+            window.paint_path(path, color);
+        }
+    } else {
+        // Two crisp acoustic wave arcs
+        for r in [3.2f32, 6.0f32] {
+            let mut wave = PathBuilder::stroke(px(scale * 1.6));
+            let steps = 8usize;
+            for i in 0..=steps {
+                let deg = -48.0 + 96.0 * (i as f32) / (steps as f32);
+                let rad = deg.to_radians();
+                let pt = point(
+                    px(x + scale * 11.2 + scale * r * rad.cos()),
+                    px(cy + scale * r * rad.sin()),
+                );
+                if i == 0 {
+                    wave.move_to(pt);
+                } else {
+                    wave.line_to(pt);
+                }
+            }
+            if let Ok(path) = wave.build() {
+                window.paint_path(path, color);
+            }
+        }
+    }
 }
 
 fn render_pip_icon(color: gpui::Rgba) -> impl IntoElement {
@@ -8134,12 +8238,12 @@ fn render_section_header(
     {
         row = row.child(
             div()
-                .min_w(px(20.0))
+                .min_w(px(18.0))
                 .min_h(px(18.))
                 .flex_shrink_0()
-                .py(px(1.))
-                .px(px(6.0))
-                .rounded(px(9.0))
+                .line_height(px(pal.metrics.get(Metric::Badge) + 4.))
+                .px(px(5.0))
+                .rounded_full()
                 .bg(color)
                 .text_color(pal.accent_text)
                 .text_size(px(pal.metrics.get(Metric::Badge)))

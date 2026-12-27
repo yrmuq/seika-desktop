@@ -142,6 +142,7 @@ pub(crate) enum SliderKind {
     Delay,
     MicVolume,
     CallVolume,
+    StreamVolume(Uuid),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +150,7 @@ pub(crate) enum CallPopover {
     Resolution,
     Fps,
     Volume,
+    StreamVolume(Uuid),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +300,7 @@ pub struct SeikaApp {
     pub(crate) i18n: Localizer,
     pub(crate) audio: AudioSettings,
     requested_volume: Arc<AtomicU16>,
+    pub(crate) stream_volumes: seika_media::rtc::StreamVolumes,
     pub(crate) screen_preset: ScreenQualityPreset,
     pub(crate) screen_fps: u32,
     pub(crate) active_field: ActiveField,
@@ -688,6 +691,7 @@ impl SeikaApp {
             show_owner_leave_prompt: false,
             active_call: None,
             live_session: None,
+            stream_volumes: Default::default(),
             requested_volume: Arc::new(AtomicU16::new(call_vol)),
             call_snapshot_shared: None,
             call_frames_shared: None,
@@ -994,6 +998,7 @@ impl SeikaApp {
                         CallConnectResult::Connected { call, session } => {
                             let session = *session;
                             self.call_snapshot = session.snapshot();
+                            self.stream_volumes = session.stream_volumes.clone();
                             self.call_snapshot_shared = Some(session.shared_snapshot());
                             self.call_frames_shared = Some(session.shared_frames());
                             let session_arc = Arc::new(tokio::sync::Mutex::new(Some(session)));
@@ -1741,6 +1746,16 @@ impl SeikaApp {
                 self.leave_active_call();
             }
         }
+        if let Some(CallPopover::StreamVolume(id)) = self.call_popover
+            && !self.video_tiles.contains_key(&format!("{id}:screen"))
+        {
+            self.call_popover = None;
+            self.dragging_slider = None;
+            self.slider_bounds
+                .borrow_mut()
+                .remove(&SliderKind::StreamVolume(id));
+            dirty = true;
+        }
         let open = self.pip_open.load(Ordering::Relaxed);
         if self.pip_was_open != open {
             self.pip_was_open = open;
@@ -1911,7 +1926,7 @@ impl SeikaApp {
         let Some(b) = bounds else {
             return;
         };
-        let t = if kind == SliderKind::CallVolume {
+        let t = if matches!(kind, SliderKind::CallVolume | SliderKind::StreamVolume(_)) {
             1. - (pos.y - b.origin.y) / b.size.height.max(gpui::px(1.))
         } else {
             (pos.x - b.origin.x) / b.size.width.max(gpui::px(1.))
@@ -1939,6 +1954,9 @@ impl SeikaApp {
             SliderKind::Clicks => self.set_click_suppression((t * 100.).round() as u8),
             SliderKind::MicVolume => self.set_mic_volume((t * 200.).round() as u8),
             SliderKind::CallVolume => self.set_call_volume((t * 200.).round() as u16),
+            SliderKind::StreamVolume(id) => self
+                .stream_volumes
+                .set(&id.to_string(), (t * 200.).round() as u16),
             SliderKind::Delay => self.config.test_delay = (t * 300.).round() as u16 * 10,
         }
         if let Some(test) = &self.mic_test {
@@ -4307,6 +4325,10 @@ impl SeikaApp {
         self.rendered_tiles.clear();
         self.stop_result = None;
         self.previous_screens.clear();
+        self.stream_volumes = Default::default();
+        self.slider_bounds
+            .borrow_mut()
+            .retain(|kind, _| !matches!(kind, SliderKind::StreamVolume(_)));
         self.pending_call_rx = None;
         self.hardware.camera_rx = None;
         self.hardware.audio_rx = None;

@@ -1,5 +1,32 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
+
+type StreamLevel = Arc<AtomicU16>;
+
+#[derive(Clone, Default)]
+pub struct StreamVolumes(Arc<Mutex<HashMap<String, StreamLevel>>>);
+
+impl StreamVolumes {
+    fn level(&self, sender: &str) -> StreamLevel {
+        let mut levels = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(level) = levels.get(sender) {
+            return level.clone();
+        }
+        let level = Arc::new(AtomicU16::new(100));
+        levels.insert(sender.into(), level.clone());
+        level
+    }
+
+    pub fn get(&self, sender: &str) -> u16 {
+        self.level(sender).load(Ordering::Relaxed)
+    }
+
+    pub fn set(&self, sender: &str, percent: u16) {
+        self.level(sender)
+            .store(percent.min(200), Ordering::Relaxed);
+    }
+}
 
 use crate::ScreenQualityPreset;
 #[derive(Default)]
@@ -196,6 +223,7 @@ mod live {
     static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
     struct AudioTrackBuffer {
+        stream_level: Option<super::StreamLevel>,
         frames: VecDeque<[i16; 2]>,
         primed: bool,
         last_frame: [f32; 2],
@@ -205,16 +233,61 @@ mod live {
     impl AudioTrackBuffer {
         fn new() -> Self {
             Self {
+                stream_level: None,
                 frames: VecDeque::with_capacity(MAX_TRACK_FRAMES),
                 primed: false,
                 last_frame: [0.0, 0.0],
                 underrun_frames: 0,
             }
         }
+
+        fn push(&mut self, frames: impl Iterator<Item = [i16; 2]>) {
+            for pair in frames {
+                if self.frames.len() >= MAX_TRACK_FRAMES {
+                    self.frames.pop_front();
+                }
+                self.frames.push_back(pair);
+            }
+            self.primed |= self.frames.len() >= JITTER_PREFILL_FRAMES;
+        }
     }
 
     type SharedAudioMixer = Arc<Mutex<HashMap<String, AudioTrackBuffer>>>;
     type RemoteTaskMap = Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>;
+
+    fn receive_screen_audio(
+        decoders: &mut HashMap<String, opus::Decoder>,
+        mixer: &SharedAudioMixer,
+        levels: &super::StreamVolumes,
+        id: &str,
+        packet: &[u8],
+    ) {
+        if !(1..=1275).contains(&packet.len()) {
+            return;
+        }
+        let decoder = match decoders.entry(id.to_owned()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let Ok(decoder) = opus::Decoder::new(AUDIO_SAMPLE_RATE, opus::Channels::Mono)
+                else {
+                    return;
+                };
+                e.insert(decoder)
+            }
+        };
+        let mut pcm = [0; 960];
+        if let Ok(960) = decoder.decode(packet, &mut pcm, false)
+            && let Ok(mut tracks) = mixer.lock()
+        {
+            let buffer = tracks
+                .entry(format!("{id}:mobile-audio"))
+                .or_insert_with(|| AudioTrackBuffer {
+                    stream_level: Some(levels.level(id)),
+                    ..AudioTrackBuffer::new()
+                });
+            buffer.push(pcm.into_iter().map(|sample| [sample, sample]));
+        }
+    }
 
     fn pop_mixed_frame(tracks: &mut HashMap<String, AudioTrackBuffer>, vol_gain: f32) -> [f32; 2] {
         let mut sum_l = 0.0f32;
@@ -228,8 +301,6 @@ mod live {
                 let fr = f32::from(r) / 32768.0;
                 tb.last_frame = [fl, fr];
                 tb.underrun_frames = 0;
-                sum_l += fl;
-                sum_r += fr;
             } else {
                 // Smooth exponential decay on brief jitter underruns (zero clicks/pops)
                 tb.last_frame[0] *= 0.94;
@@ -239,11 +310,14 @@ mod live {
                     tb.primed = false;
                     tb.last_frame = [0.0, 0.0];
                 }
-                sum_l += tb.last_frame[0];
-                sum_r += tb.last_frame[1];
             }
+            let gain = tb.stream_level.as_ref().map_or(vol_gain, |level| {
+                playback_gain(level.load(Ordering::Relaxed))
+            });
+            sum_l += tb.last_frame[0] * gain;
+            sum_r += tb.last_frame[1] * gain;
         }
-        [soft_limit(sum_l * vol_gain), soft_limit(sum_r * vol_gain)]
+        [soft_limit(sum_l), soft_limit(sum_r)]
     }
 
     struct PlayoutHandle {
@@ -391,6 +465,7 @@ mod live {
     }
 
     pub struct LiveCallSession {
+        pub stream_volumes: super::StreamVolumes,
         room: Arc<Room>,
         room_events_task: JoinHandle<()>,
         indicators: tokio::sync::watch::Sender<[bool; 2]>,
@@ -490,6 +565,8 @@ mod live {
             let ev_frames = frames.clone();
             let ev_snapshot = snapshot.clone();
             let ev_mixer = mixer_tracks.clone();
+            let stream_volumes = super::StreamVolumes::default();
+            let ev_volumes = stream_volumes.clone();
             let ev_audio_tasks = remote_audio_tasks.clone();
             let ev_audio_stop = audio_stop.clone();
 
@@ -520,6 +597,7 @@ mod live {
             });
             let room_events_task = tokio::spawn(async move {
                 let mut videos = VideoTasks::default();
+                let mut screen_decoders = HashMap::new();
                 while let Some(event) = events.recv().await {
                     match event {
                         RoomEvent::Reconnected => relay.send_modify(|_| {}),
@@ -570,6 +648,7 @@ mod live {
                             }
                             if let Ok(mut m) = ev_mixer.lock() {
                                 m.retain(|k, _| !k.starts_with(&prefix));
+                                screen_decoders.remove(&id);
                             }
                             crate::sound_cues::play_leave_chime();
                         }
@@ -579,6 +658,30 @@ mod live {
                             participant: Some(sender),
                             ..
                         } => {
+                            if topic.as_deref() == Some("seika-screen-opus-v1") {
+                                let id = sender.identity().0;
+                                if sender.is_encrypted()
+                                    && ev_snapshot.lock().is_ok_and(|s| {
+                                        !s.hidden_screen_senders.contains(&id)
+                                            && s.participants
+                                                .iter()
+                                                .any(|p| p.identity == id && p.has_screen)
+                                    })
+                                    && !sender
+                                        .track_publications()
+                                        .values()
+                                        .any(|p| p.source() == TrackSource::ScreenshareAudio)
+                                {
+                                    receive_screen_audio(
+                                        &mut screen_decoders,
+                                        &ev_mixer,
+                                        &ev_volumes,
+                                        &id,
+                                        &payload,
+                                    );
+                                }
+                                continue;
+                            }
                             if topic.as_deref() == Some("seika-audio")
                                 && let [mic @ 0..=1, output @ 0..=1] = payload.as_slice()
                                 && let Ok(mut s) = ev_snapshot.lock()
@@ -639,6 +742,8 @@ mod live {
                                         AUDIO_SAMPLE_RATE as i32,
                                         AUDIO_CHANNELS as i32,
                                     );
+                                    let stream_level = (source == TrackSource::ScreenshareAudio)
+                                        .then(|| ev_volumes.level(&pid));
                                     let mixer = ev_mixer.clone();
                                     let stop_flag = ev_audio_stop.clone();
                                     let key_for_task = track_key.clone();
@@ -681,18 +786,13 @@ mod live {
                                             if let Ok(mut map) = mixer.lock() {
                                                 let tb = map
                                                     .entry(key_for_task.clone())
-                                                    .or_insert_with(AudioTrackBuffer::new);
-                                                for &pair in frame.data.as_chunks::<2>().0 {
-                                                    if tb.frames.len() >= MAX_TRACK_FRAMES {
-                                                        tb.frames.pop_front();
-                                                    }
-                                                    tb.frames.push_back(pair);
-                                                }
-                                                if !tb.primed
-                                                    && tb.frames.len() >= JITTER_PREFILL_FRAMES
-                                                {
-                                                    tb.primed = true;
-                                                }
+                                                    .or_insert_with(|| AudioTrackBuffer {
+                                                        stream_level: stream_level.clone(),
+                                                        ..AudioTrackBuffer::new()
+                                                    });
+                                                tb.push(
+                                                    frame.data.as_chunks::<2>().0.iter().copied(),
+                                                );
                                             }
                                         }
                                         if was_speaking
@@ -841,6 +941,10 @@ mod live {
                             }
                             if let Ok(mut m) = ev_mixer.lock() {
                                 m.remove(&audio_key);
+                                if source == TrackSource::Screenshare {
+                                    screen_decoders.remove(&pid);
+                                    m.remove(&format!("{pid}:mobile-audio"));
+                                }
                             }
                             if let Ok(mut f) = ev_frames.lock() {
                                 if matches!(source, TrackSource::Screenshare) {
@@ -934,6 +1038,7 @@ mod live {
                 room,
                 room_events_task,
                 indicators,
+                stream_volumes,
                 mixer: mixer_tracks,
                 output_stop,
                 audio_stop,
@@ -3020,6 +3125,70 @@ mod live {
             }
         }
     }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn voice_and_each_share_have_independent_levels_even_during_underrun() {
+            let levels = super::super::StreamVolumes::default();
+            let mut tracks = HashMap::new();
+            for (name, frame, stream) in [
+                ("voice", [4096, 0], false),
+                ("first", [0, 4096], true),
+                ("second", [0, 2048], true),
+            ] {
+                let mut track = AudioTrackBuffer::new();
+                track.stream_level = stream.then(|| levels.level(name));
+                track.primed = true;
+                track.frames.extend([frame; 3]);
+                tracks.insert(name.to_string(), track);
+            }
+            assert_eq!(pop_mixed_frame(&mut tracks, 1.), [0.125, 0.1875]);
+            levels.set("first", 0);
+            levels.set("second", 250);
+            assert_eq!(levels.get("second"), 200);
+            assert_eq!(pop_mixed_frame(&mut tracks, 2.), [0.25, 0.125]);
+            levels.set("first", 200);
+            assert_eq!(pop_mixed_frame(&mut tracks, 0.), [0., 0.375]);
+            levels.set("first", 0);
+            levels.set("second", 0);
+            assert_eq!(pop_mixed_frame(&mut tracks, 1.), [0.125 * 0.94, 0.]);
+        }
+
+        #[test]
+        fn android_opus_uses_screen_level_and_bounded_stereo_playout() {
+            let mixer = SharedAudioMixer::default();
+            let mut decoders = HashMap::new();
+            let levels = super::super::StreamVolumes::default();
+            let mut encoder = opus::Encoder::new(
+                AUDIO_SAMPLE_RATE,
+                opus::Channels::Mono,
+                opus::Application::Audio,
+            )
+            .unwrap();
+            let wave: Vec<i16> = (0..960)
+                .map(|i| if i % 96 < 48 { 4096 } else { -4096 })
+                .collect();
+            for invalid in [vec![], vec![0; 1276]] {
+                receive_screen_audio(&mut decoders, &mixer, &levels, "a", &invalid);
+            }
+            assert!(decoders.is_empty());
+            for _ in 0..8 {
+                let packet = encoder.encode_vec(&wave, 1275).unwrap();
+                receive_screen_audio(&mut decoders, &mixer, &levels, "a", &packet);
+            }
+            let mut tracks = mixer.lock().unwrap();
+            assert_eq!(tracks["a:mobile-audio"].frames.len(), MAX_TRACK_FRAMES);
+            levels.set("a", 0);
+            assert_eq!(pop_mixed_frame(&mut tracks, 1.), [0., 0.]);
+            levels.set("a", 100);
+            assert!((0..960).any(|_| {
+                let [left, right] = pop_mixed_frame(&mut tracks, 0.);
+                left == right && left.abs() > 0.05
+            }));
+        }
+    }
 }
 
 #[cfg(not(feature = "livekit-rtc"))]
@@ -3052,6 +3221,7 @@ mod stub {
     }
 
     pub struct LiveCallSession {
+        pub stream_volumes: super::StreamVolumes,
         snapshot: Arc<Mutex<CallSnapshot>>,
         frames: SharedVideoFrames,
     }
@@ -3077,6 +3247,7 @@ mod stub {
                     status_text: "Connected".to_string(),
                     ..CallSnapshot::default()
                 })),
+                stream_volumes: Default::default(),
                 frames: Arc::new(Mutex::new(HashMap::new())),
             })
         }

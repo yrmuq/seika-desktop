@@ -19,6 +19,8 @@
 - Keep external image requests separate from authenticated attachments to prevent message authors receiving Seika credentials. Disabling automatic external loading must leave attachment previews available.
 - Display the actual host for plain links, preserve the original URL on copy, and leave authored Markdown/HTML link text intact. Only a single plain link may request a page preview. External image consent also covers page metadata and favicons.
 - In one-to-one calls a short press stops the other screen share, while a 1.5-second hold ends the call. Group viewers only hide a share locally.
+- Use the selected palette throughout pending and active call panels. Keep video backdrops black and preserve contrast on overlays.
+- The speaker controls voices. The monitor with a speaker immediately before Stop or Hide controls that sender’s screen audio (0–200%, local, reset on call end). Apply levels before mixing. Accept encrypted Android `seika-screen-opus-v1` packets (mono 48 kHz, 20 ms) only for visible shares without native screen audio.
 
 - Send typing actions without draft content to keep unsent text private.
 - Confirm attendance only after LiveKit connects so unanswered calls do not count as conversations.
@@ -49,7 +51,7 @@
 - Order chats inside their own category (`Groups`, `People`, `Bots`) without separate unread sections: unread chats stay first ordered by newest `last_message_at`, read chats return below unread chronologically, and each category header displays its total unread count even when collapsed.
 - Center-crop and Lanczos3-downscale all desktop avatars into 84px/168px mip pairs (`AvatarImage`) because GPUI `RenderImage` textures have no mipmaps and raw high-resolution avatars alias severely when drawn in small circles.
 - Persist downloaded avatars (with TTL revalidation), chat image attachments, and external previews (only after external-image consent) in `XDG_CACHE_HOME/io.github.yrmuq.Seika` (`cache.rs`) with bounded bucket pruning so restarts and AppImage updates do not re-download media.
-- Omit clock timestamps from sidebar chat rows, enlarge and vertically center the unread badge/dot (`Badge` default 14), and trim leading spaces/tabs before the first character of sidebar message previews without altering newlines.
+- Omit clock timestamps from sidebar chat rows, vertically center compact unread badges (20 px minimum, `Badge` default 12) and 9 px dots, and trim leading spaces/tabs before the first character of sidebar message previews without altering newlines.
 - Provide a categorized searchable composer emoji picker backed by the Renovate-tracked `emojis` crate (`emoji.rs`), excluding skin-tone variants and feline emojis matching `utaru-mobile`.
 
 ## Compatibility Workarounds

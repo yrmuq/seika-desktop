@@ -196,7 +196,7 @@ impl SeikaApp {
                         .bg(pal.accent)
                         .text_color(pal.accent_text)
                         .text_size(px(pal.metrics.get(Metric::Badge)))
-                        .px(px(7.))
+                        .px(px(5.))
                         .child(chat.unread_count.to_string()),
                 );
             }
