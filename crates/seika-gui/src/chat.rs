@@ -246,7 +246,26 @@ fn at_least_as_recent(msg: &ChatMessage, old: &ChatMessage) -> bool {
 }
 
 #[derive(Default)]
+struct RetryNotice(Option<String>);
+
+impl RetryNotice {
+    fn show(&mut self, banner: &mut Option<String>, message: String) {
+        self.0 = Some(message.clone());
+        *banner = Some(message);
+    }
+
+    fn resolved(&mut self, banner: &mut Option<String>) {
+        if self.0.take() == *banner {
+            *banner = None;
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct ChatUi {
+    send_error: RetryNotice,
+    save_error: RetryNotice,
+    history_error: RetryNotice,
     pub voice: super::voice::State,
     pub waves: super::voice::Waves,
     pub popup: Option<Popup>,
@@ -341,9 +360,13 @@ impl SeikaApp {
         self.chat.last_save = Some(Instant::now());
         if persist(path, &state).is_err() {
             self.chat.dirty = true;
-            self.error_banner = Some(format!("[SEIKA-DESK-5006] {}", self.i18n.t(299)));
+            self.chat.save_error.show(
+                &mut self.error_banner,
+                format!("[SEIKA-DESK-5006] {}", self.i18n.t(299)),
+            );
             return;
         }
+        self.chat.save_error.resolved(&mut self.error_banner);
         self.chat.dirty = false;
     }
 
@@ -688,6 +711,7 @@ impl SeikaApp {
             return false;
         };
         self.chat.pending.remove(&chat);
+        let open = self.selected_chat_id == Some(chat);
         let msg = match result {
             Ok(m) => m,
             Err(code) => {
@@ -698,12 +722,17 @@ impl SeikaApp {
                 } else {
                     312
                 };
-                self.error_banner = Some(format!("[{code}] {}", self.i18n.t(label)));
+                let message = format!("[{code}] {}", self.i18n.t(label));
+                if open {
+                    self.chat.send_error.show(&mut self.error_banner, message);
+                } else {
+                    self.error_banner = Some(message);
+                }
                 return true;
             }
         };
-        let open = self.selected_chat_id == Some(chat);
         if open {
+            self.chat.send_error.resolved(&mut self.error_banner);
             let mut draft = std::mem::take(&mut self.chat.draft);
             cleanup(&self.chat.dir, &draft.files);
             self.chat.draft = draft.original.take().map(|d| *d).unwrap_or_default();
@@ -856,9 +885,13 @@ impl SeikaApp {
                 let refresh = std::mem::take(&mut app.chat.refresh_after_load);
                 let Ok((mut rows, more)) = result else {
                     app.chat.retry_history = Some(Instant::now() + Duration::from_secs(5));
-                    app.error_banner = Some(format!("[SEIKA-DESK-2001] {}", app.i18n.t(304)));
+                    app.chat.history_error.show(
+                        &mut app.error_banner,
+                        format!("[SEIKA-DESK-2001] {}", app.i18n.t(304)),
+                    );
                     return;
                 };
+                app.chat.history_error.resolved(&mut app.error_banner);
                 app.chat.retry_history = None;
                 if before.is_some() {
                     rows.append(&mut app.messages);
@@ -1229,6 +1262,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn retry_clears_its_notice_without_erasing_other_failures() {
+        let mut send = RetryNotice::default();
+        let mut save = RetryNotice::default();
+        let mut banner = None;
+        send.show(&mut banner, "send".into());
+        save.show(&mut banner, "save".into());
+        send.resolved(&mut banner);
+        assert_eq!(banner.as_deref(), Some("save"));
+        save.resolved(&mut banner);
+        assert!(banner.is_none());
+        send.show(&mut banner, "send".into());
+        send.resolved(&mut banner);
+        assert!(banner.is_none());
+    }
     #[test]
     fn retry_reuses_the_receipt_until_draft_changes() {
         let id = |d: &mut Draft| match d.operation() {
