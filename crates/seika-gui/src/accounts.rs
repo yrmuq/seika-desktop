@@ -1,10 +1,14 @@
 use super::*;
 use seika_core::config::SavedAccount;
 
-type Pending = oneshot::Receiver<Option<(AuthSession, u64)>>;
+type Pending = oneshot::Receiver<Option<AuthSession>>;
 #[derive(Default)]
 pub(crate) struct Idle {
     pending: Option<Pending>,
+    client: Option<SeikaClient>,
+    counts: Option<oneshot::Receiver<Option<u64>>>,
+    recount: bool,
+    recount_after: Option<Instant>,
     socket: Option<UnboundedReceiver<WsEvent>>,
     retry: Option<Instant>,
     pub unread: u64,
@@ -22,7 +26,8 @@ impl SeikaApp {
         self.config.refresh_token = Some(session.refresh_token.clone());
     }
     fn switch_to(&mut self, index: Option<usize>) {
-        if self.active_call.is_some()
+        if self.refreshing
+            || self.active_call.is_some()
             || self.is_connecting_call()
             || !self.chat.pending.is_empty()
             || self.chat.voice.recording()
@@ -39,6 +44,9 @@ impl SeikaApp {
                 .is_some_and(|a| a.pending.is_some())
         {
             self.error_banner = Some(format!("[SEIKA-DESK-5015] {}", self.i18n.t(323)));
+            return;
+        }
+        if !self.save_before_switch() {
             return;
         }
         if let (Some(s), Some(token)) = (&self.session, &self.config.refresh_token) {
@@ -58,19 +66,16 @@ impl SeikaApp {
             self.config.server_url = account.server.clone();
             self.config.saved_username = account.username.clone();
             self.config.refresh_token = Some(account.token);
-            let ring = self
+            self.restore_ring = self
                 .idle
-                .get_mut(&(account.server, account.user))
-                .and_then(|state| state.ring.take());
+                .remove(&(account.server, account.user))
+                .and_then(|state| state.ring.map(|(_, ev, _)| ev));
+            self.config
+                .accounts
+                .remove(index.expect("selected saved account"));
             self.try_restore_session();
-            if self.session.is_none() {
-                self.config.refresh_token = None;
-                self.auth_step = AuthStep::Login;
-            } else if let Some((_, ev, _)) = ring {
-                self.apply_ws_event(ev);
-            }
         }
-        let _ = self.config.save();
+        self.persist_session();
     }
 
     pub(super) fn tick_accounts(&mut self) -> bool {
@@ -79,39 +84,28 @@ impl SeikaApp {
         for a in &mut self.config.accounts {
             let state = self.idle.entry((a.server.clone(), a.user)).or_default();
             if state.pending.is_none() && state.retry.is_none_or(|t| Instant::now() >= t) {
-                let Ok(mut client) = SeikaClient::new(&a.server) else {
+                let Ok(client) = SeikaClient::new(&a.server) else {
                     continue;
                 };
                 let token = a.token.clone();
                 let (tx, rx) = oneshot::channel();
                 state.pending = Some(rx);
                 self.rt.spawn(async move {
-                    let res = async {
-                        let session = client.refresh(&token).await.ok()?;
-                        client.set_access_token(Some(session.access_token.clone()));
-                        let unread = client
-                            .list_chats()
-                            .await
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|c| c.unread_total() as u64)
-                            .sum();
-                        Some((session, unread))
-                    }
-                    .await;
+                    let res = client.refresh(&token).await.ok();
                     let _ = tx.send(res);
                 });
             }
             if let Some(rx) = &mut state.pending {
                 match rx.try_recv() {
                     Err(TryRecvError::Empty) => continue,
-                    Ok(Some((session, n))) if session.user.id == a.user => {
+                    Ok(Some(session)) if session.user.id == a.user => {
                         a.token = session.refresh_token;
                         save = true;
-                        state.unread = n;
+                        state.recount = true;
                         if let Ok(mut client) = SeikaClient::new(&a.server) {
                             client.set_access_token(Some(session.access_token));
                             state.socket = client.spawn_websocket(self.rt.handle()).ok();
+                            state.client = Some(client);
                         }
                         state.retry = Some(Instant::now() + Duration::from_secs(2700));
                     }
@@ -131,12 +125,17 @@ impl SeikaApp {
             if let Some(rx) = &mut state.socket {
                 while let Ok(ev) = rx.try_recv() {
                     match ev.event_type.as_str() {
-                        "message.created" if ev.payload["sender_user_id"] != a.user.to_string() => {
-                            state.unread += 1
+                        "message.created"
+                            if ev.payload["call_history"].is_null()
+                                && ev.payload["sender_user_id"] != a.user.to_string() =>
+                        {
+                            state.recount = true
                         }
                         "chat.read" if ev.payload["user_id"] == a.user.to_string() => {
-                            state.unread = 0
+                            state.recount = true
                         }
+                        "sync.required" | "message.deleted" | "chat.member_left"
+                        | "chat.updated" => state.recount = true,
                         "chat.preferences" => {
                             if (ev.payload["action"] == "delete"
                                 || (ev.payload["action"] == "mute" && ev.payload["seconds"] != 0))
@@ -148,7 +147,7 @@ impl SeikaApp {
                             {
                                 state.ring = None;
                             }
-                            state.retry = Some(Instant::now());
+                            state.recount = true;
                         }
                         "call.ringing" => {
                             state.ring = Some((Instant::now(), ev, RingtoneHandle::start()))
@@ -165,9 +164,43 @@ impl SeikaApp {
                     changed = true;
                 }
             }
+            if let Some(rx) = &mut state.counts {
+                match rx.try_recv() {
+                    Ok(Some(count)) => {
+                        state.unread = count;
+                        state.counts = None;
+                        changed = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    _ => {
+                        state.counts = None;
+                        state.recount = true;
+                        state.recount_after = Some(Instant::now() + Duration::from_secs(10));
+                    }
+                }
+            }
+            if !save
+                && state.recount
+                && state.counts.is_none()
+                && state.recount_after.is_none_or(|t| Instant::now() >= t)
+                && let Some(client) = state.client.clone()
+            {
+                let (tx, rx) = oneshot::channel();
+                state.recount = false;
+                state.recount_after = Some(Instant::now() + Duration::from_millis(300));
+                state.counts = Some(rx);
+                self.rt.spawn(async move {
+                    let count = client
+                        .list_chats()
+                        .await
+                        .ok()
+                        .map(|chats| chats.iter().map(|c| c.unread_total() as u64).sum());
+                    let _ = tx.send(count);
+                });
+            }
         }
         if save {
-            let _ = self.config.save();
+            self.persist_session();
         }
         changed
     }

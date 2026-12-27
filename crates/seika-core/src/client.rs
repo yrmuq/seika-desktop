@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use reqwest::multipart::{Form, Part};
 use serde::de::DeserializeOwned;
@@ -81,7 +81,9 @@ impl SeikaClient {
                     }
                 })
                 .unwrap_or_else(|| format!("HTTP {status}: {text}"));
-            let code = if msg.starts_with("SEIKA-SRV-2008:") {
+            let code = if msg.starts_with("SEIKA-SRV-5004:") {
+                "SEIKA-SRV-5004"
+            } else if msg.starts_with("SEIKA-SRV-2008:") {
                 "SEIKA-SRV-2008"
             } else {
                 err_code
@@ -299,20 +301,34 @@ impl SeikaClient {
     }
 
     pub async fn upload_file(&self, chat_id: Uuid, path: &Path) -> ClientResult<MessageAttachment> {
-        let bytes = tokio::fs::read(path)
+        let size = tokio::fs::metadata(path)
             .await
-            .map_err(|e| ClientError::new("SEIKA-DESK-2001", format!("read file failed: {e}")))?;
-        let filename = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("upload.bin")
-            .to_string();
-        let part = Part::bytes(bytes).file_name(filename);
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?
+            .len();
+        let limit = self
+            .fetch_meta()
+            .await?
+            .max_file_size_mb
+            .saturating_mul(1024 * 1024);
+        if size > limit {
+            return Err(ClientError::new(
+                "SEIKA-DESK-2001",
+                "File exceeds server limit",
+            ));
+        }
+        let part = Part::file(path)
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
         let form = Form::new()
             .text("chat_id", chat_id.to_string())
             .part("file", part);
         let resp = self
-            .auth_header(self.http.post(self.url("/api/v1/files")).multipart(form))
+            .auth_header(
+                self.http
+                    .post(self.url("/api/v1/files"))
+                    .timeout(Duration::from_secs(1800))
+                    .multipart(form),
+            )
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
@@ -906,10 +922,12 @@ impl SeikaClient {
         &self,
         chat_id: Uuid,
         connection: Uuid,
+        expected: Option<Uuid>,
     ) -> ClientResult<CallJoinInfo> {
+        let suffix = expected.map(|id| format!("&call={id}")).unwrap_or_default();
         let resp = self
             .auth_header(self.http.post(self.url(&format!(
-                "/api/v1/chats/{chat_id}/call/start?connection={connection}"
+                "/api/v1/chats/{chat_id}/call/start?connection={connection}{suffix}"
             ))))
             .send()
             .await
@@ -958,18 +976,29 @@ impl SeikaClient {
                 if tx.is_closed() {
                     break;
                 }
-                if let Ok((stream, _)) = connect_async(&ws_url).await {
-                    let (_, mut reader) = stream.split();
+                use tokio_tungstenite::tungstenite::Message;
+                use tokio::time::{interval,timeout,Instant};
+                let limit=Duration::from_secs(15);
+                if let Ok(Ok((mut stream,_)))=timeout(limit,connect_async(&ws_url)).await{
+                    if tx.send(WsEvent{event_type:"sync.required".into(),payload:serde_json::json!({})}).is_err(){return}
+                    let mut heartbeat=interval(Duration::from_secs(25));
+                    let mut last=Instant::now();
                     loop {
                         let msg = tokio::select! {
                             _=tx.closed()=>return,
-                            packet=reader.next()=>match packet{Some(Ok(msg))=>msg,_=>break}
+                            _=heartbeat.tick()=>{
+                                if last.elapsed()>Duration::from_secs(65) || !matches!(timeout(limit,stream.send(Message::Ping(Default::default()))).await,Ok(Ok(()))){break}
+                                continue
+                            }
+                            packet=stream.next()=>match packet{Some(Ok(msg))=>msg,_=>break}
                         };
-                        if let Ok(text) = msg.into_text()
-                            && let Ok(ev) = serde_json::from_str::<WsEvent>(&text)
-                            && tx.send(ev).is_err()
-                        {
-                            return;
+                        last=Instant::now();
+                        match msg {
+                            Message::Close(_)=>break,
+                            Message::Text(text)=>{
+                                if let Ok(ev)=serde_json::from_str::<WsEvent>(&text) && tx.send(ev).is_err(){return}
+                            }
+                            _=>{}
                         }
                     }
                 }

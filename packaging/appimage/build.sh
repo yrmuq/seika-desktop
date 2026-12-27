@@ -23,6 +23,14 @@ fi
 export CC=clang
 export CXX=clang++
 
+export CHANNEL=${CHANNEL:-test}
+id=io.github.yrmuq.Seika
+if [ "$CHANNEL" = test ]; then
+    export SEIKA_DEV=1
+    id="$id.Dev"
+else
+    unset SEIKA_DEV
+fi
 cargo build --release --locked -p seika-gui
 
 mkdir -p "$root/dist"
@@ -51,9 +59,12 @@ install -m 644 /usr/share/doc/libxcb-xkb1/copyright "$notices/libxcb-COPYRIGHT"
 patchelf --set-rpath '$ORIGIN/../lib' "$binary"
 patchelf --set-rpath '$ORIGIN/xkb' "$xkb"
 
-install -m 644 packaging/io.github.yrmuq.Seika.desktop assets/io.github.yrmuq.Seika.png "$app_root/"
+install -m 644 packaging/io.github.yrmuq.Seika.desktop "$app_root/$id.desktop"
+install -m 644 assets/io.github.yrmuq.Seika.png "$app_root/$id.png"
+if [ "$CHANNEL" = test ]; then
+    sed -i "s/^Name=.*/Name=Seika dev/;s/^Icon=.*/Icon=$id/;s/^StartupWMClass=.*/StartupWMClass=$id/" "$app_root/$id.desktop"
+fi
 ln -s usr/bin/seika-desktop "$app_root/AppRun"
 
 export APP_NAME=${APP_NAME:-Seika}
-export CHANNEL=${CHANNEL:-test}
 sh shared-ci/desktop/appimage.sh "$app_root"

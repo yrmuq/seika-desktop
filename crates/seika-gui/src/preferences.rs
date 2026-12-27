@@ -148,7 +148,7 @@ impl SeikaApp {
                 kind: WindowKind::Floating,
                 titlebar: None,
                 window_decorations: Some(WindowDecorations::Client),
-                app_id: Some("io.github.yrmuq.Seika.Settings".to_owned()),
+                app_id: Some(format!("{}.Settings", seika_core::APP_ID)),
                 is_resizable: false,
                 is_minimizable: false,
                 ..Default::default()

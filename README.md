@@ -64,13 +64,11 @@ Manual releases are published from `main` via [Releases](https://github.com/yrmu
 
 ### AppImage
 
-Requires standard system graphics/display libraries (`libvulkan1`, Mesa/NVIDIA/Intel GPU drivers, PipeWire for Wayland capture, and GStreamer hardware encoder plugins). Download `Seika-x86_64.AppImage` from [Latest](https://github.com/yrmuq/seika-desktop/releases/latest) or [Releases](https://github.com/yrmuq/seika-desktop/releases) and manage updates with [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) (import only `.AppImage`; embedded metadata locates the stable `.zsync` automatically).
+Development builds use the name **Seika dev** and separate settings, account sessions, caches and drafts. The first launch of the isolated build requires signing in again. Existing Seika data stays in its original location. Maintainers can find numbered test builds in [Releases](https://github.com/yrmuq/seika-desktop/releases). Stable builds are pending.
 
 ### Flatpak
 
-Published through the GitHub Pages Flatpak repository (`Seika.flatpakref`) and standalone `.flatpak` bundles on [Releases](https://github.com/yrmuq/seika-desktop/releases) (not yet listed on Flathub). Manage installations with [Warehouse](https://flathub.org/apps/io.github.flattool.Warehouse) or install via `Seika.flatpakref` so `flatpak update` tracks signed stable releases.
-
----
+Signed distribution is pending verification of the publishing key and an installation and update test. Development bundles use a separate application ID.
 
 ## License & Attribution
 

@@ -31,6 +31,8 @@ commands:
   gear: sh packaging/tests/gear-lever.sh
 desktop:
   title: Seika
+  numbered_dev: true
+  dev_id: io.github.yrmuq.Seika.Dev
   manifest: .github/flatpak/io.github.yrmuq.Seika.yml
   remote: seika
   key: seika.gpg

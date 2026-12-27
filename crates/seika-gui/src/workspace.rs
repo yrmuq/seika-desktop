@@ -260,7 +260,7 @@ impl SeikaApp {
             .session
             .as_ref()
             .map(|s| s.user.display_name.clone())
-            .unwrap_or_else(|| "Seika".to_string());
+            .unwrap_or_else(|| seika_core::APP_NAME.to_string());
 
         let top_bar = div()
             .min_h(px(58.))
@@ -667,9 +667,9 @@ impl SeikaApp {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(if chat.kind == "group" {
                     if chat.governance_mode == "communist" {
-                        "Communist group"
+                        self.i18n.t(16)
                     } else {
-                        "Group"
+                        self.i18n.t(80)
                     }
                 } else {
                     ""
@@ -911,6 +911,7 @@ impl SeikaApp {
         // Incoming call banner
         if let Some(alert) = &self.incoming_call {
             let ring_chat_id = alert.chat_id;
+            let ring_call_id = alert.call_id;
             container = container.child(
                 div()
                     .px(px(16.0))
@@ -944,9 +945,16 @@ impl SeikaApp {
                                     .justify_center()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.incoming_call = None;
-                                        this.select_chat(ring_chat_id);
-                                        this.start_or_join_call();
+                                        if this
+                                            .incoming_call
+                                            .as_ref()
+                                            .is_some_and(|r| r.call_id == ring_call_id)
+                                        {
+                                            this.select_chat(ring_chat_id);
+                                            if this.selected_chat_id == Some(ring_chat_id) {
+                                                this.join_call(Some(ring_call_id));
+                                            }
+                                        }
                                         cx.notify();
                                     }))
                                     .child(self.i18n.t(20).to_string()),
@@ -4791,7 +4799,7 @@ impl SeikaApp {
             .session
             .as_ref()
             .map(|s| (s.user.display_name.clone(), s.user.username.clone()))
-            .unwrap_or_else(|| ("Seika".to_string(), String::new()));
+            .unwrap_or_else(|| (seika_core::APP_NAME.to_string(), String::new()));
 
         let avatar_inner = if let Some(avatar) = &self.my_avatar_image {
             let side = pal.metrics.get(Metric::ProfileAvatar);
@@ -6850,7 +6858,7 @@ impl SeikaApp {
             div()
                 .text_size(px(pal.metrics.get(Metric::About)))
                 .text_color(pal.text)
-                .child(self.i18n.t(1).to_string()),
+                .child(seika_core::APP_NAME.to_string()),
         );
 
         div()

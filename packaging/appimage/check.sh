@@ -5,5 +5,7 @@ arch=${ARCH:-$(uname -m)}
 asset="dist/Seika-$arch.AppImage"
 test -s "$asset"
 
-APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --version | grep -Fq "Seika"
+expected=Seika
+if [ "${CHANNEL:-test}" = test ]; then expected="Seika dev"; fi
+APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --version | grep -Fq "$expected $(cat VERSION)"
 APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --check-media | jq -e '.presets | length == 4' >/dev/null

@@ -65,6 +65,9 @@ impl SeikaApp {
             return;
         };
         if ev.event_type == "chat.read" {
+            if self.session.as_ref().is_some_and(|s| s.user.id == user) {
+                self.refresh_chat_list()
+            }
             if let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat)
                 && let Some(m) = chat.members.iter_mut().find(|m| m.user_id == user)
                 && let Ok(at) = serde_json::from_value::<DateTime<Utc>>(data["at"].clone())

@@ -66,15 +66,29 @@ impl SeikaApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if let Ok(users) = self.rt.block_on(client.list_users("")) {
-            self.users = users;
-        }
-        if let Ok(groups) = self.rt.block_on(client.discover_groups("")) {
-            self.fold.discover_groups = groups;
-        }
-        if let Ok(bots) = self.rt.block_on(client.list_bots_query("", true)) {
-            self.fold.discover_bots = bots;
-        }
+        self.directory_generation += 1;
+        let generation = self.directory_generation;
+        self.background(async move {
+            let (users, groups, bots) = tokio::join!(
+                client.list_users(""),
+                client.discover_groups(""),
+                client.list_bots_query("", true)
+            );
+            move |app: &mut Self| {
+                if generation != app.directory_generation {
+                    return;
+                }
+                if let Ok(users) = users {
+                    app.users = users
+                }
+                if let Ok(groups) = groups {
+                    app.fold.discover_groups = groups
+                }
+                if let Ok(bots) = bots {
+                    app.fold.discover_bots = bots
+                }
+            }
+        });
     }
 
     pub(crate) fn open_right_create_group(&mut self) {
@@ -113,47 +127,61 @@ impl SeikaApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        match self
-            .rt
-            .block_on(client.join_group(chat_id, from_message_id))
-        {
-            Ok(chat) => {
-                let id = chat.id;
-                self.fold.directory_open = false;
-                self.fold.right_create = None;
-                self.refresh_workspace();
-                self.select_chat(id);
+        self.navigation += 1;
+        let nav = self.navigation;
+        self.background(async move {
+            let result = client.join_group(chat_id, from_message_id).await;
+            move |app: &mut Self| {
+                if app.navigation != nav {
+                    return;
+                }
+                match result {
+                    Ok(chat) => {
+                        let id = chat.id;
+                        app.fold.directory_open = false;
+                        app.fold.right_create = None;
+                        app.refresh_workspace();
+                        app.select_chat(id);
+                    }
+                    Err(e) => {
+                        app.error_banner = Some(
+                            app.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        );
+                    }
+                }
             }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+        });
     }
 
     pub(crate) fn open_bot_dm(&mut self, bot_id: Uuid, from_message_id: Option<Uuid>) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        match self
-            .rt
-            .block_on(client.open_bot_chat(bot_id, from_message_id))
-        {
-            Ok(chat_id) => {
-                self.fold.directory_open = false;
-                self.fold.right_create = None;
-                self.refresh_workspace();
-                self.select_chat(chat_id);
+        self.navigation += 1;
+        let nav = self.navigation;
+        self.background(async move {
+            let result = client.open_bot_chat(bot_id, from_message_id).await;
+            move |app: &mut Self| {
+                if app.navigation != nav {
+                    return;
+                }
+                match result {
+                    Ok(chat_id) => {
+                        app.fold.directory_open = false;
+                        app.fold.right_create = None;
+                        app.refresh_workspace();
+                        app.select_chat(chat_id);
+                    }
+                    Err(e) => {
+                        app.error_banner = Some(
+                            app.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        );
+                    }
+                }
             }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+        });
     }
 
     pub(crate) fn toggle_selected_chat(&mut self, id: Uuid) {

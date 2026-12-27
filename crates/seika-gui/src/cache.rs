@@ -16,7 +16,7 @@ fn root_dir() -> Option<PathBuf> {
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".cache"))
         })?;
-    Some(base.join("io.github.yrmuq.Seika"))
+    Some(base.join(seika_core::APP_ID))
 }
 
 pub(crate) fn hash_key(input: &str) -> String {

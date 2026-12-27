@@ -4,10 +4,26 @@ pub mod errors;
 pub mod i18n;
 pub mod models;
 
+pub const DEVELOPMENT: bool = cfg!(debug_assertions) || option_env!("SEIKA_DEV").is_some();
+pub const APP_ID: &str = if DEVELOPMENT {
+    "io.github.yrmuq.Seika.Dev"
+} else {
+    "io.github.yrmuq.Seika"
+};
+pub const APP_NAME: &str = if DEVELOPMENT { "Seika dev" } else { "Seika" };
+
 #[cfg(test)]
 mod tests {
     use super::config::{AppConfig, LanguagePref, ThemePref};
     use super::i18n::{Catalog, detect_system_language};
+
+    #[test]
+    fn debug_build_uses_its_own_data_and_name() {
+        if cfg!(debug_assertions) {
+            assert_eq!(super::APP_NAME, "Seika dev");
+            assert!(AppConfig::config_path().ends_with("io.github.yrmuq.Seika.Dev/config.json"));
+        }
+    }
 
     #[test]
     fn config_roundtrip_and_domain_switch() {

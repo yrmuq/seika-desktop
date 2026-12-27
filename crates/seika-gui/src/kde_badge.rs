@@ -29,7 +29,7 @@ pub(crate) fn update_taskbar_badge(count: i64, urgent: bool) {
                 "/io/github/yrmuq/Seika",
                 "--signal",
                 "com.canonical.Unity.LauncherEntry.Update",
-                "application://io.github.yrmuq.Seika.desktop",
+                &format!("application://{}.desktop", seika_core::APP_ID),
                 &props,
             ])
             .stdout(Stdio::null())

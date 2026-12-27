@@ -240,13 +240,13 @@ pub(crate) fn open_pip_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Seika PiP".into()),
+                title: Some(format!("{} PiP", seika_core::APP_NAME).into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),
             icon,
             focus: false,
-            app_id: Some("io.github.yrmuq.Seika.PiP".to_string()),
+            app_id: Some(format!("{}.PiP", seika_core::APP_ID)),
             ..Default::default()
         },
         move |window, cx| {

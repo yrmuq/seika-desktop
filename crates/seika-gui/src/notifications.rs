@@ -1,21 +1,36 @@
 use std::path::PathBuf;
 use std::process::Stdio;
 
-const APP_ID: &str = "io.github.yrmuq.Seika";
+use seika_core::{APP_ID, APP_NAME};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+static REPLACEMENTS: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Default::default);
 const MAX_SUMMARY_CHARS: usize = 120;
 const MAX_BODY_CHARS: usize = 400;
 
 /// Sends a standard freedesktop desktop notification via session D-Bus (`gdbus call`).
 /// Works natively on KDE Plasma and other Linux desktops without extra crates.
-pub(crate) fn send(summary: &str, body: &str) {
+pub(crate) fn send(summary: &str, body: &str, priority: &str, key: Option<String>) {
     let summary_arg = gvariant_string(&truncate_chars(summary, MAX_SUMMARY_CHARS));
     let body_arg = gvariant_string(&escape_markup(&truncate_chars(body, MAX_BODY_CHARS)));
-    let app_arg = gvariant_string("Seika");
+    let app_arg = gvariant_string(APP_NAME);
     let icon_arg = gvariant_string(&resolve_app_icon());
-    let hints_arg = format!("{{'desktop-entry': <'{APP_ID}'>}}");
+    let urgency = if matches!(priority, "critical" | "high") {
+        2
+    } else {
+        1
+    };
+    let hints_arg = format!("{{'desktop-entry': <'{APP_ID}'>, 'urgency': <byte {urgency}>}}");
 
     std::thread::spawn(move || {
-        let _ = crate::material::host_command("gdbus")
+        let mut ids = key.as_ref().and_then(|_| REPLACEMENTS.lock().ok());
+        let replace = key
+            .as_ref()
+            .and_then(|k| ids.as_ref()?.get(k))
+            .copied()
+            .unwrap_or(0)
+            .to_string();
+        let reply = crate::material::host_command("gdbus")
             .args([
                 "call",
                 "--session",
@@ -26,7 +41,7 @@ pub(crate) fn send(summary: &str, body: &str) {
                 "--method",
                 "org.freedesktop.Notifications.Notify",
                 &app_arg,
-                "0",
+                &replace,
                 &icon_arg,
                 &summary_arg,
                 &body_arg,
@@ -34,9 +49,20 @@ pub(crate) fn send(summary: &str, body: &str) {
                 &hints_arg,
                 "5000",
             ])
-            .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .output();
+        if let (Some(key), Some(ids), Ok(out)) = (key, ids.as_mut(), reply)
+            && out.status.success()
+            && let Some(id) = String::from_utf8_lossy(&out.stdout)
+                .split("uint32 ")
+                .nth(1)
+                .and_then(|v| v.split(',').next()?.parse().ok())
+        {
+            if ids.len() >= 256 {
+                ids.clear()
+            }
+            ids.insert(key, id);
+        }
     });
 }
 
@@ -51,7 +77,7 @@ fn resolve_app_icon() -> String {
         });
 
     if let Some(base) = data_home {
-        let icon_path = base.join("icons/hicolor/256x256/apps/io.github.yrmuq.Seika.png");
+        let icon_path = base.join(format!("icons/hicolor/256x256/apps/{APP_ID}.png"));
         if icon_path.is_file()
             && let Some(path_str) = icon_path.to_str()
         {

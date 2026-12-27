@@ -2,9 +2,12 @@
 
 ## Required Behavior
 
+- Isolate development shortcuts, settings, caches and sessions under io.github.yrmuq.Seika.Dev. Keep stable data in place.
+- Restore accounts, refresh the workspace and paginate history asynchronously. Ignore out-of-date replies, preserve failed draft saves and persist rotated sessions before fetching unread totals.
+
 - Show one bot token on creation or rotation. A missing token prefix means the owner needs to issue a token before using webhooks.
 - Native Linux GUI built on GPUI (`gpui` + `gpui_platform` with `wayland` and `x11` backends) running natively on Wayland without XWayland and natively on X11 without a Wayland compositor.
-- Accepting `--window` opens the main GPUI window titled `Seika` cleanly for both normal launches and headless CI checks (`shared-ci/desktop/gui.sh`).
+- Accepting `--window` opens the main GPUI window titled `Seika` (or `Seika dev` for development builds) cleanly for both normal launches and headless CI checks (`shared-ci/desktop/gui.sh`).
 - Server URL is stored only in user preferences (`XDG_DATA_HOME/io.github.yrmuq.Seika/config.json`) and never baked into data structures, allowing instant reconnection when a Seika server migrates to a new domain.
 - Media capture and hardware encoding support both Wayland (XDG Desktop Portal + PipeWire) and X11 across AMD/Intel VA-API, NVIDIA NVENC, and Intel QSV, with four screen-share presets (`low`, `medium`, `high`, `original`), live `livekit 0.13` + E2EE (`AES-GCM`), `cpal` 48 kHz stereo audio I/O, and V4L2 webcam capture.
 - `webrtc-sys` (used by `livekit`) links Chromium's hermetic `libc++` and requires `CC=clang CXX=clang++` (Clang 21+) during Linux builds; `AppImage` bundles only non-excluded X11 capture extensions (`libXcomposite`, `libXdamage`, `libXfixes`, `libXext`, `libXrandr`, `libXrender`) plus private `libxkbcommon-x11` helpers.

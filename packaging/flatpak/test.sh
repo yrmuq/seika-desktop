@@ -15,6 +15,7 @@ trap cleanup EXIT
 
 case "$channel" in
     test)
+        id="$id.Dev"
         export FLATPAK_USER_DIR
         FLATPAK_USER_DIR=$(mktemp -d)
         runtime=$(grep -E "^runtime-version: '[0-9]+\.[0-9]+'" "$manifest" | cut -d"'" -f2)

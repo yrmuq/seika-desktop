@@ -1,3 +1,4 @@
+use seika_core::{APP_ID, APP_NAME};
 mod app;
 mod cache;
 mod emoji;
@@ -47,7 +48,7 @@ fn ensure_linux_desktop_icon() {
     };
 
     let icon_dir = data_home.join("icons/hicolor/256x256/apps");
-    let icon_path = icon_dir.join("io.github.yrmuq.Seika.png");
+    let icon_path = icon_dir.join(format!("{APP_ID}.png"));
     let mut updated = false;
     if std::fs::create_dir_all(&icon_dir).is_ok() {
         let needs_write = std::fs::metadata(&icon_path)
@@ -67,14 +68,11 @@ fn ensure_linux_desktop_icon() {
                 .and_then(|p| p.to_str().map(String::from))
         });
 
-    let icon_value = icon_path
-        .to_str()
-        .unwrap_or("io.github.yrmuq.Seika")
-        .to_string();
+    let icon_value = icon_path.to_str().unwrap_or(APP_ID).to_string();
 
     if let Some(exec_path) = exec_path {
         let apps_dir = data_home.join("applications");
-        let desktop_path = apps_dir.join("io.github.yrmuq.Seika.desktop");
+        let desktop_path = apps_dir.join(format!("{APP_ID}.desktop"));
         if std::fs::create_dir_all(&apps_dir).is_ok() {
             let escaped_exec = if exec_path.contains(' ') {
                 format!("\"{exec_path}\"")
@@ -84,14 +82,14 @@ fn ensure_linux_desktop_icon() {
             let content = format!(
                 "[Desktop Entry]\n\
                  Type=Application\n\
-                 Name=Seika\n\
+                 Name={APP_NAME}\n\
                  Comment=High-FPS voice, video, screen sharing and chat client\n\
                  Exec={escaped_exec} %u\n\
                  Icon={icon_value}\n\
                  Terminal=false\n\
                  Categories=Network;Chat;AudioVideo;\n\
                  StartupNotify=true\n\
-                 StartupWMClass=io.github.yrmuq.Seika\n"
+                 StartupWMClass={APP_ID}\n"
             );
             let existing = std::fs::read_to_string(&desktop_path).unwrap_or_default();
             if existing != content && std::fs::write(&desktop_path, content).is_ok() {
@@ -124,12 +122,12 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("Seika {}", env!("CARGO_PKG_VERSION"));
+        println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Seika {} — Native GPUI Linux client\n\nUsage:\n  seika-desktop [--window] [--check-media] [--version] [--help]",
+            "{APP_NAME} {} — Native GPUI Linux client\n\nUsage:\n  seika-desktop [--window] [--check-media] [--version] [--help]",
             env!("CARGO_PKG_VERSION")
         );
         return;
@@ -162,12 +160,12 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Seika".into()),
+                    title: Some(APP_NAME.into()),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
                 icon: icon_clone,
-                app_id: Some("io.github.yrmuq.Seika".to_string()),
+                app_id: Some(APP_ID.to_string()),
                 ..Default::default()
             },
             move |window, cx| {

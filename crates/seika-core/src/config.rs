@@ -251,7 +251,7 @@ impl AppConfig {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("io.github.yrmuq.Seika").join("config.json")
+        base.join(crate::APP_ID).join("config.json")
     }
 
     pub fn load() -> Self {

@@ -138,6 +138,9 @@ pub(crate) struct ChatUi {
     pub last_position: Option<Pixels>,
     last_save: Option<Instant>,
     dirty: bool,
+    pub(super) loading: bool,
+    pub(super) reload_again: bool,
+    retry_history: Option<Instant>,
     more: bool,
     pub rows: RefCell<HashMap<Uuid, Vec<TextRow>>>,
     pub selection: Selection,
@@ -205,11 +208,18 @@ impl SeikaApp {
             draft: self.chat.draft.clone(),
             anchor: self.chat.anchor,
         };
-        if persist(path, &state).is_err() {
-            self.error_banner = Some(format!("[SEIKA-DESK-5006] {}", self.i18n.t(299)));
-        }
         self.chat.last_save = Some(Instant::now());
+        if persist(path, &state).is_err() {
+            self.chat.dirty = true;
+            self.error_banner = Some(format!("[SEIKA-DESK-5006] {}", self.i18n.t(299)));
+            return;
+        }
         self.chat.dirty = false;
+    }
+
+    pub(super) fn save_before_switch(&mut self) -> bool {
+        self.save_chat();
+        !self.chat.dirty || self.chat.path.is_none()
     }
 
     pub(super) fn replace_chats(&mut self, list: Vec<ChatSummary>) {
@@ -265,7 +275,6 @@ impl SeikaApp {
     }
 
     pub(super) fn open_chat_state(&mut self, id: Uuid) {
-        self.save_chat();
         self.close_photo();
         let pending = std::mem::take(&mut self.chat.pending);
         self.chat = ChatUi {
@@ -601,24 +610,7 @@ impl SeikaApp {
         {
             chat.last_call_history = None;
             chat.last_message_at = Some(msg.created_at);
-            chat.last_message_preview = Some(
-                if let Some(title) = msg
-                    .title
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    title.chars().take(80).collect()
-                } else if !msg.body.is_empty() {
-                    msg.body.chars().take(80).collect()
-                } else if !msg.attachments.is_empty() {
-                    "[File]".to_string()
-                } else if !msg.shares.is_empty() {
-                    "[Card]".to_string()
-                } else {
-                    String::new()
-                },
-            );
+            chat.last_message_preview = Some(summary(msg).chars().take(80).collect());
             chat.last_message_from_bot = msg.sender_bot_id.is_some();
         }
     }
@@ -669,70 +661,121 @@ impl SeikaApp {
             }
             self.close_photo();
         }
-        if let Some(client) = &self.client
-            && let Ok(list) = self.rt.block_on(client.list_chats())
-        {
-            self.replace_chats(list);
-            self.sync_taskbar_badge();
-        }
+        self.refresh_chat_list();
     }
     pub(super) fn reload_messages(&mut self, client: &SeikaClient, id: Uuid) {
-        let Ok(mut rows) = self.rt.block_on(client.list_messages(id)) else {
-            self.error_banner = Some(format!("[SEIKA-DESK-2001] {}", self.i18n.t(304)));
-            return;
-        };
-        self.chat.more = rows.len() == 100;
         let target = [
             self.chat.anchor.map(|a| a.id),
             self.chat.draft.reply,
             self.chat.draft.edit,
+            self.messages.first().map(|m| m.id),
         ]
         .into_iter()
         .flatten()
         .min();
-        while self.chat.more && target.is_some_and(|id| rows.first().is_some_and(|m| m.id > id)) {
-            if !self.older(client, id, &mut rows) {
-                break;
-            }
-        }
-        self.messages = rows;
-        self.fold.messages_bounce.reset();
-        self.chat.restore = !self.messages.is_empty();
-        self.chat.last_position = None;
-        self.chat.away = self.chat.anchor.is_some();
-        if self.chat.anchor.is_none() {
-            self.messages_scroll_handle.scroll_to_bottom();
-        }
+        self.fetch_history(client.clone(), id, None, target, None);
     }
-    fn older(&mut self, client: &SeikaClient, id: Uuid, rows: &mut Vec<ChatMessage>) -> bool {
-        let Some(first) = rows.first().map(|m| m.id) else {
-            return false;
-        };
-        match self.rt.block_on(client.messages_before(id, Some(first))) {
-            Ok(mut page) => {
-                self.chat.more = page.len() == 100;
-                page.append(rows);
-                *rows = page;
-                true
+
+    fn fetch_history(
+        &mut self,
+        client: SeikaClient,
+        id: Uuid,
+        before: Option<Uuid>,
+        target: Option<Uuid>,
+        jump: Option<Uuid>,
+    ) {
+        self.history_generation += 1;
+        let generation = self.history_generation;
+        let (cancel, rx) = oneshot::channel();
+        self.history_cancel = Some(cancel);
+        self.chat.loading = true;
+        self.chat.reload_again = false;
+        self.background(async move {
+            let result = tokio::select! {
+                _=rx=>None,
+                res=async {
+                let mut cursor = before;
+                let mut pages = Vec::new();
+                loop {
+                    let page = if cursor.is_none() {
+                        client.list_messages(id).await?
+                    } else {
+                        client.messages_before(id, cursor).await?
+                    };
+                    let more = page.len() == 100;
+                    let first = page.first().map(|m| m.id);
+                    let reached = target.is_none_or(|t| first.is_none_or(|f| f <= t));
+                    pages.push(page);
+                    if !more || reached || first == cursor {
+                        return Ok::<_, seika_core::errors::ClientError>((
+                            pages.into_iter().rev().flatten().collect::<Vec<_>>(),
+                            more && first != cursor,
+                        ));
+                    }
+                    cursor = first;
+                }
+            }=>Some(res)
+            };
+            move |app: &mut Self| {
+                let Some(result) = result else { return };
+                if app.selected_chat_id != Some(id) || generation != app.history_generation {
+                    return;
+                }
+                app.chat.loading = false;
+                app.history_cancel = None;
+                if app.chat.reload_again {
+                    app.refresh_selected_chat();
+                    if before.is_none() {
+                        return;
+                    }
+                }
+                let Ok((mut rows, more)) = result else {
+                    app.chat.retry_history = Some(Instant::now() + Duration::from_secs(5));
+                    app.error_banner = Some(format!("[SEIKA-DESK-2001] {}", app.i18n.t(304)));
+                    return;
+                };
+                app.chat.retry_history = None;
+                if before.is_some() {
+                    rows.append(&mut app.messages);
+                }
+                app.messages = rows;
+                app.chat.more = more;
+                app.chat.restore = !app.messages.is_empty();
+                app.fold.messages_bounce.reset();
+                app.chat.last_position = None;
+                if let Some(to) = jump {
+                    app.highlight_message(to)
+                } else if before.is_none() {
+                    app.chat.away = app.chat.anchor.is_some();
+                    if app.chat.anchor.is_none() {
+                        app.messages_scroll_handle.scroll_to_bottom()
+                    }
+                }
             }
-            Err(_) => {
-                self.chat.more = false;
-                self.error_banner = Some(format!("[SEIKA-DESK-2001] {}", self.i18n.t(304)));
-                false
-            }
-        }
+        });
     }
-    pub(crate) fn jump_to(&mut self, id: Uuid) {
-        let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id) else {
+
+    fn older(&mut self, client: SeikaClient, chat: Uuid) {
+        if self.chat.loading || self.chat.retry_history.is_some_and(|t| Instant::now() < t) {
             return;
-        };
-        let mut rows = std::mem::take(&mut self.messages);
-        while self.chat.more && rows.first().is_some_and(|m| m.id > id) {
-            if !self.older(&client, chat, &mut rows) {
-                break;
-            }
         }
-        self.messages = rows;
+        if let Some(first) = self.messages.first().map(|m| m.id) {
+            self.fetch_history(client, chat, Some(first), None, None)
+        }
+    }
+
+    pub(crate) fn jump_to(&mut self, id: Uuid) {
+        if self.chat.more
+            && let Some(first) = self.messages.first().map(|m| m.id)
+            && first > id
+            && let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id)
+        {
+            self.fetch_history(client, chat, Some(first), Some(id), Some(id));
+        } else {
+            self.highlight_message(id)
+        }
+    }
+    fn highlight_message(&mut self, id: Uuid) {
         if self.messages.iter().any(|m| m.id == id) {
             self.fold.messages_bounce.reset();
             self.chat.highlight = Some((id, Instant::now()));
@@ -768,6 +811,14 @@ impl SeikaApp {
 
     pub(super) fn tick_chat(&mut self) -> bool {
         let mut dirty = self.poll_send() | self.poll_gallery();
+        if self.chat.dirty
+            && self
+                .chat
+                .last_save
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(2))
+        {
+            self.save_chat();
+        }
         if self
             .chat
             .highlight
@@ -811,9 +862,7 @@ impl SeikaApp {
                 && self.chat.more
                 && let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id)
             {
-                let mut rows = std::mem::take(&mut self.messages);
-                self.chat.restore = self.older(&client, chat, &mut rows);
-                self.messages = rows;
+                self.older(client, chat);
                 self.fold.messages_bounce.reset();
             }
             return true;
@@ -875,9 +924,7 @@ impl SeikaApp {
             && self.chat.more
             && let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id)
         {
-            let mut rows = std::mem::take(&mut self.messages);
-            self.chat.restore = self.older(&client, chat, &mut rows);
-            self.messages = rows;
+            self.older(client, chat);
             dirty = true;
         }
         if self.chat.dirty
@@ -893,20 +940,23 @@ impl SeikaApp {
 }
 
 pub(crate) fn summary(msg: &ChatMessage) -> String {
-    if let Some(title) = msg
+    let source = msg
         .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        title.chars().take(240).collect()
-    } else if msg.body.is_empty() {
-        msg.attachments
-            .first()
-            .map(|a| a.filename.clone())
-            .unwrap_or_default()
+        .unwrap_or(msg.body.trim());
+    if !source.is_empty() {
+        crate::rich::plain_preview(source, "Spoiler", "Hidden")
+            .chars()
+            .take(240)
+            .collect()
+    } else if let Some(file) = msg.attachments.first() {
+        file.filename.clone()
+    } else if !msg.shares.is_empty() {
+        "[Card]".into()
     } else {
-        msg.body.chars().take(240).collect()
+        String::new()
     }
 }
 fn cleanup(dir: &Path, files: &[File]) {
