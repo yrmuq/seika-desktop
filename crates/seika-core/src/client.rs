@@ -16,6 +16,23 @@ use crate::models::{
     GroupVote, MessageAttachment, ServerMeta, UserInfo, WsEvent,
 };
 
+fn livekit_base_url(raw: &str) -> ClientResult<String> {
+    let invalid = || ClientError::new("SEIKA-DESK-4001", "Invalid LiveKit URL");
+    let mut url = Url::parse(raw.trim()).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "ws" | "wss" | "http" | "https") || !url.has_host() {
+        return Err(invalid());
+    }
+    // The Rust SDK appends its own /rtc signaling path.
+    let path = url.path().trim_end_matches('/');
+    let base = path
+        .strip_suffix("/rtc")
+        .unwrap_or(path)
+        .trim_end_matches('/')
+        .to_owned();
+    url.set_path(&base);
+    Ok(url.into())
+}
+
 pub enum MessageWrite {
     Send {
         client_id: Uuid,
@@ -978,11 +995,31 @@ impl SeikaClient {
         .await
     }
     pub async fn connected(&self, chat: Uuid, connection: Uuid) -> ClientResult<()> {
-        self.activity(
-            &format!("/api/v1/chats/{chat}/call/connected?connection={connection}"),
-            serde_json::json!({}),
-        )
-        .await
+        let url = self.url(&format!(
+            "/api/v1/chats/{chat}/call/connected?connection={connection}"
+        ));
+        let mut retry = true;
+        loop {
+            let result = self
+                .auth_header(self.http.post(&url))
+                .timeout(Duration::from_secs(8))
+                .send()
+                .await;
+            let transient = match &result {
+                Err(e) => e.is_timeout() || e.is_connect() || e.is_request(),
+                Ok(r) => matches!(r.status().as_u16(), 408 | 500 | 502 | 503 | 504),
+            };
+            if retry && transient {
+                retry = false;
+                drop(result);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            }
+            let resp = result
+                .map_err(|e| ClientError::new("SEIKA-DESK-4011", e.without_url().to_string()))?;
+            let _: serde_json::Value = self.decode_response(resp, "SEIKA-DESK-4011").await?;
+            return Ok(());
+        }
     }
     pub async fn start_or_join_call(
         &self,
@@ -998,7 +1035,12 @@ impl SeikaClient {
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-4001", e.to_string()))?;
-        self.decode_response(resp, "SEIKA-DESK-4001").await
+        let mut call: CallJoinInfo = self.decode_response(resp, "SEIKA-DESK-4001").await?;
+        if call.chat_id != chat_id || expected.is_some_and(|id| id != call.call_id) {
+            return Err(ClientError::new("SEIKA-SRV-5004", "Call no longer active"));
+        }
+        call.livekit_url = livekit_base_url(&call.livekit_url)?;
+        Ok(call)
     }
 
     pub async fn leave_call(
@@ -1080,6 +1122,63 @@ impl SeikaClient {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
+
+    #[test]
+    fn livekit_signaling_path_is_appended_once_after_the_proxy_prefix() {
+        for (path, expected) in [
+            ("", "/rtc"),
+            ("/rtc/", "/rtc"),
+            ("/proxy/rtc", "/proxy/rtc"),
+            ("/proxy/", "/proxy/rtc"),
+            ("/myrtc", "/myrtc/rtc"),
+            ("/rtc/proxy", "/rtc/proxy/rtc"),
+        ] {
+            let base = livekit_base_url(&format!("wss://example.test:7443{path}?a=b")).unwrap();
+            let mut url = Url::parse(&base).unwrap();
+            url.path_segments_mut().unwrap().push("rtc");
+            assert_eq!(
+                url.as_str(),
+                format!("wss://example.test:7443{expected}?a=b")
+            );
+        }
+        assert!(livekit_base_url("file:///rtc").is_err());
+    }
+
+    #[tokio::test]
+    async fn call_confirmation_retries_the_same_connection_but_stops_on_conflict() {
+        let chat = Uuid::now_v7();
+        let conn = Uuid::now_v7();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            SeikaClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            for (status, body) in [
+                ("503 Unavailable", ""),
+                ("200 OK", r#"{"ok":true}"#),
+                ("409 Conflict", r#"{"code":"SEIKA-SRV-5004"}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
+                assert_eq!(
+                    lines.next().unwrap(),
+                    format!("POST /api/v1/chats/{chat}/call/connected?connection={conn} HTTP/1.1")
+                );
+                assert!(lines.any(|line| line.is_empty()));
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        client.connected(chat, conn).await.unwrap();
+        assert_eq!(
+            client.connected(chat, conn).await.unwrap_err().code,
+            "SEIKA-SRV-5004"
+        );
+        server.join().unwrap();
+    }
 
     #[tokio::test]
     async fn attachment_replaces_destination_only_after_complete_authenticated_download() {

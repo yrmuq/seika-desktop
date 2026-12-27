@@ -23,7 +23,8 @@
 - The speaker controls voices. The monitor with a speaker immediately before Stop or Hide controls that sender’s screen audio (0–200%, local, reset on call end). Apply levels before mixing. Accept encrypted Android `seika-screen-opus-v1` packets (mono 48 kHz, 20 ms) only for visible shares without native screen audio.
 
 - Send typing actions without draft content to keep unsent text private.
-- Confirm attendance only after LiveKit connects so unanswered calls do not count as conversations.
+- Confirm attendance only after LiveKit connects. Retry transient confirmation failures once with the same connection ID. Bind rejoin and hangup to the intended call so a delayed event cannot end or start another one.
+- Accept both a LiveKit base URL and a URL ending in `/rtc`. Preserve proxy prefixes and require a 32-byte encryption key before joining.
 - Use the same processed camera frames for the test and outgoing video so the crop and mirror settings match what other participants see.
 
 - Preserve each call card's original position and ignore older updates so completed calls stay stopped and later chat messages keep their preview.

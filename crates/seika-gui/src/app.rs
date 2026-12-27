@@ -24,8 +24,9 @@ use seika_core::models::{
     ServerMeta, UserInfo, WsEvent,
 };
 use seika_media::rtc::{
-    AudioAppInfo, CallSnapshot, CaptureSourceInfo, LiveCallSession, ScreenAudioTarget,
-    ScreenShareMode, ScreenShareRequest, SharedVideoFrames, list_audio_apps, list_capture_sources,
+    AudioAppInfo, CallConnectError, CallSnapshot, CaptureSourceInfo, LiveCallSession,
+    ScreenAudioTarget, ScreenShareMode, ScreenShareRequest, SharedVideoFrames, list_audio_apps,
+    list_capture_sources,
 };
 use seika_media::sound_cues::{self, Cue, RingtoneHandle};
 use seika_media::{AudioSettings, DisplayBackend, ScreenQualityPreset, detect_display_backend};
@@ -229,10 +230,12 @@ enum CallConnectResult {
     Connected {
         call: Box<CallJoinInfo>,
         session: Box<LiveCallSession>,
+        mic_failed: bool,
     },
     Err {
         code: &'static str,
-        message: String,
+        message: u32,
+        expected: Option<Uuid>,
     },
 }
 
@@ -247,7 +250,8 @@ pub(crate) mod voice;
 #[derive(Default)]
 pub(crate) struct CallUi {
     pub pending: Option<Uuid>,
-    pub failed: Option<Uuid>,
+    expected: Option<Uuid>,
+    pub failed: Option<(Uuid, Uuid)>,
     connection: Option<Uuid>,
     ping: Option<Instant>,
     ended: Option<oneshot::Receiver<bool>>,
@@ -995,7 +999,11 @@ impl SeikaApp {
                     self.pending_call_rx = None;
                     changed = true;
                     match res {
-                        CallConnectResult::Connected { call, session } => {
+                        CallConnectResult::Connected {
+                            call,
+                            session,
+                            mic_failed,
+                        } => {
                             let session = *session;
                             self.call_snapshot = session.snapshot();
                             self.stream_volumes = session.stream_volumes.clone();
@@ -1023,23 +1031,33 @@ impl SeikaApp {
                             self.incoming_call = None;
                             self.ringtone = None;
                             self.solo_call_since = None;
-                            self.error_banner = None;
+                            self.error_banner = mic_failed
+                                .then(|| format!("[SEIKA-DESK-4004] {}", self.i18n.t(277)));
                             self.status_banner = Some(self.i18n.t(124).to_string());
                             self.sync_taskbar_badge();
                         }
-                        CallConnectResult::Err { code, message } => {
-                            self.phone.failed = self.phone.pending.take();
-                            self.error_banner = Some(
-                                self.i18n
-                                    .t_fmt(58, &[("code", code), ("message", &message)]),
-                            );
+                        CallConnectResult::Err {
+                            code,
+                            message,
+                            expected,
+                        } => {
+                            self.phone.failed = self.phone.pending.take().zip(expected);
+                            if code == "SEIKA-SRV-5004" {
+                                self.phone.failed = None;
+                                self.refresh_workspace();
+                            }
+                            self.error_banner =
+                                Some(self.i18n.t_fmt(
+                                    58,
+                                    &[("code", code), ("message", self.i18n.t(message))],
+                                ));
                         }
                     }
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Closed) => {
                     self.pending_call_rx = None;
-                    self.phone.failed = self.phone.pending.take();
+                    self.phone.failed = self.phone.pending.take().zip(self.phone.expected);
                     self.error_banner = Some(format!("[SEIKA-DESK-4001] {}", self.i18n.t(280)));
                     changed = true;
                 }
@@ -1163,7 +1181,7 @@ impl SeikaApp {
             self.call_snapshot = snap;
         }
         if self.live_session.is_some() && !self.call_snapshot.connected {
-            let failed = self.active_call.as_ref().map(|c| c.chat_id);
+            let failed = self.active_call.as_ref().map(|c| (c.chat_id, c.call_id));
             self.leave_active_call();
             self.phone.failed = failed;
             self.error_banner = Some(format!("[SEIKA-DESK-4010] {}", self.i18n.t(282)));
@@ -1474,31 +1492,33 @@ impl SeikaApp {
                     let ended = ev.payload["call_id"]
                         .as_str()
                         .and_then(|v| Uuid::parse_str(v).ok());
-                    if let Some(chat) = self.chats.iter_mut().find(|c| c.id == cid) {
-                        if ended.is_some()
-                            && chat.active_call_id.is_some()
-                            && chat.active_call_id != ended
-                        {
-                            return;
-                        }
+                    if let Some(chat) = self.chats.iter_mut().find(|c| c.id == cid)
+                        && (ended.is_none() || chat.active_call_id == ended)
+                    {
                         chat.active_call_id = None;
                     }
                     if self
                         .incoming_call
                         .as_ref()
-                        .map(|a| a.chat_id == cid)
-                        .unwrap_or(false)
+                        .is_some_and(|a| a.chat_id == cid && ended.is_none_or(|id| id == a.call_id))
                     {
                         self.incoming_call = None;
                         self.ringtone = None;
                         self.missed_calls.insert(cid);
                         self.sync_taskbar_badge();
                     }
+                    if self.phone.failed.is_some_and(|(chat, call)| {
+                        chat == cid && ended.is_none_or(|id| id == call)
+                    }) {
+                        self.phone.failed = None;
+                    }
                     if self
                         .active_call
                         .as_ref()
-                        .map(|c| c.chat_id == cid)
-                        .unwrap_or(false)
+                        .is_some_and(|c| c.chat_id == cid && ended.is_none_or(|id| id == c.call_id))
+                        || (self.phone.pending == Some(cid)
+                            && self.phone.expected.is_some()
+                            && self.phone.expected == ended)
                     {
                         self.leave_active_call();
                     }
@@ -4224,9 +4244,6 @@ impl SeikaApp {
         self.pending_call_rx.is_some()
     }
 
-    pub(crate) fn start_or_join_call(&mut self) {
-        self.join_call(None)
-    }
     pub(crate) fn join_call(&mut self, expected: Option<Uuid>) {
         if self.pending_call_rx.is_some() {
             return;
@@ -4244,49 +4261,72 @@ impl SeikaApp {
         }
         let audio = self.audio.clone();
         let preset = self.screen_preset;
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         let connection = Uuid::now_v7();
         self.phone = CallUi {
             pending: Some(chat_id),
+            expected,
             connection: Some(connection),
             ..Default::default()
         };
         self.pending_call_rx = Some(rx);
         sound_cues::play(Cue::Call);
-        let timeout = self.i18n.t(256).to_string();
         self.rt.spawn(async move {
+            let mut retry_call = expected;
+            let timeout = ("SEIKA-DESK-4001", 256);
+            let disconnected = ("SEIKA-DESK-4010", 282);
+            let ended = ("SEIKA-SRV-5004", 405);
             let result = async {
                 let call = client
                     .start_or_join_call(chat_id, connection, expected)
                     .await
-                    .map_err(|e| e.message)?;
-                if tx.is_closed() {
-                    return Err(String::new());
-                }
-                let session = tokio::time::timeout(
-                    Duration::from_secs(25),
-                    LiveCallSession::connect(
-                        &call.livekit_url,
-                        &call.livekit_token,
-                        &call.e2ee_key_b64,
-                        &call.room_name,
-                        audio,
-                        preset,
-                    ),
-                )
-                .await
-                .map_err(|_| timeout)??;
-                if tx.is_closed() || !session.snapshot().connected {
-                    session.disconnect().await;
-                    return Err(String::from("LiveKit disconnected"));
-                }
-                if let Err(e) = client.connected(chat_id, connection).await {
-                    session.disconnect().await;
-                    return Err(e.message);
-                }
+                    .map_err(|e| if e.code == ended.0 { ended } else { ("SEIKA-DESK-4001", 280) })?;
+                retry_call = Some(call.call_id);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+                let connect = LiveCallSession::connect(
+                    &call.livekit_url,
+                    &call.livekit_token,
+                    &call.e2ee_key_b64,
+                    &call.room_name,
+                    audio,
+                    preset,
+                );
+                let mut session = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return Err(disconnected),
+                    result = tokio::time::timeout_at(deadline, connect) => result
+                        .map_err(|_| timeout)?
+                        .map_err(|err| match err {
+                            CallConnectError::InvalidKey => ("SEIKA-DESK-4012", 404),
+                            CallConnectError::Connection => ("SEIKA-DESK-4001", 280),
+                        })?,
+                };
+                // Keep ownership of the room and playout while publishing the microphone.
+                let setup = tokio::select! {
+                    biased;
+                    _ = tx.closed() => Err(disconnected),
+                    result = async {
+                        let mic_failed = tokio::time::timeout_at(deadline, session.switch_audio(true))
+                            .await.map_err(|_| timeout)?.is_err();
+                        if !session.snapshot().connected {
+                            return Err(disconnected);
+                        }
+                        client.connected(chat_id, connection).await
+                            .map_err(|e| if e.code == ended.0 { ended } else { ("SEIKA-DESK-4011", 403) })?;
+                        Ok(mic_failed)
+                    } => result,
+                };
+                let mic_failed = match setup {
+                    Ok(failed) if session.snapshot().connected => failed,
+                    other => {
+                        session.disconnect().await;
+                        return Err(other.err().unwrap_or(disconnected));
+                    }
+                };
                 Ok(CallConnectResult::Connected {
                     call: Box::new(call),
                     session: Box::new(session),
+                    mic_failed,
                 })
             }
             .await;
@@ -4297,10 +4337,11 @@ impl SeikaApp {
                         let _ = client.leave_call(chat_id, connection).await;
                     }
                 }
-                Err(message) => {
+                Err((code, message)) => {
                     let _ = tx.send(CallConnectResult::Err {
-                        code: "SEIKA-DESK-4001",
+                        code,
                         message,
+                        expected: retry_call,
                     });
                     let _ = client.leave_call(chat_id, connection).await;
                 }
@@ -4329,7 +4370,12 @@ impl SeikaApp {
         self.slider_bounds
             .borrow_mut()
             .retain(|kind, _| !matches!(kind, SliderKind::StreamVolume(_)));
-        self.pending_call_rx = None;
+        if let Some(mut pending) = self.pending_call_rx.take() {
+            pending.close();
+            if let Ok(CallConnectResult::Connected { session, .. }) = pending.try_recv() {
+                self.rt.spawn(session.disconnect());
+            }
+        }
         self.hardware.camera_rx = None;
         self.hardware.audio_rx = None;
         self.pending_screen_rx = None;

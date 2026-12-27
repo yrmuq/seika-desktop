@@ -161,6 +161,12 @@ impl Default for CallSnapshot {
 
 pub type SharedVideoFrames = Arc<Mutex<HashMap<String, VideoTileFrame>>>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallConnectError {
+    InvalidKey,
+    Connection,
+}
+
 #[cfg(feature = "livekit-rtc")]
 mod live {
     use std::borrow::Cow;
@@ -490,6 +496,14 @@ mod live {
         playout: Option<PlayoutHandle>,
     }
 
+    fn call_key(encoded: &str) -> Result<Vec<u8>, super::CallConnectError> {
+        STANDARD
+            .decode(encoded.trim())
+            .ok()
+            .filter(|key| key.len() == 32)
+            .ok_or(super::CallConnectError::InvalidKey)
+    }
+
     impl LiveCallSession {
         pub async fn connect(
             livekit_url: &str,
@@ -498,7 +512,8 @@ mod live {
             room_name: &str,
             audio_settings: AudioSettings,
             initial_preset: ScreenQualityPreset,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, super::CallConnectError> {
+            let key = call_key(e2ee_key_b64)?;
             let _ = livekit::webrtc::enable_zero_playout_delay();
 
             let mut options = RoomOptions::default();
@@ -506,25 +521,14 @@ mod live {
             options.adaptive_stream = false;
             options.dynacast = true;
 
-            let e2ee_active = if !e2ee_key_b64.trim().is_empty()
-                && let Ok(key_bytes) = STANDARD.decode(e2ee_key_b64.trim())
-                && !key_bytes.is_empty()
-            {
-                options.encryption = Some(E2eeOptions {
-                    encryption_type: EncryptionType::Gcm,
-                    key_provider: KeyProvider::with_shared_key(
-                        KeyProviderOptions::default(),
-                        key_bytes,
-                    ),
-                });
-                true
-            } else {
-                false
-            };
+            options.encryption = Some(E2eeOptions {
+                encryption_type: EncryptionType::Gcm,
+                key_provider: KeyProvider::with_shared_key(KeyProviderOptions::default(), key),
+            });
 
             let (room, mut events) = Room::connect(livekit_url, livekit_token, options)
                 .await
-                .map_err(|e| format!("LiveKit connect failed: {e}"))?;
+                .map_err(|_| super::CallConnectError::Connection)?;
             let room = Arc::new(room);
 
             let initial_fps = initial_preset.spec().fps.unwrap_or(120).clamp(30, 144);
@@ -532,7 +536,7 @@ mod live {
             let snapshot = Arc::new(Mutex::new(CallSnapshot {
                 connected: true,
                 room_name: room_name.to_string(),
-                e2ee_active,
+                e2ee_active: true,
                 participants: Vec::new(),
                 mic_enabled: true,
                 cam_enabled: false,
@@ -1014,26 +1018,6 @@ mod live {
             let click_suppression = Arc::new(AtomicU8::new(audio_settings.click_suppression));
             let local_speaking = Arc::new(AtomicBool::new(false));
             let active_screen_fps = Arc::new(AtomicU32::new(initial_fps));
-            let mic_handle = match start_mic_publisher(
-                room.clone(),
-                mic_enabled.clone(),
-                mic_gain_x100.clone(),
-                ns_level.clone(),
-                click_suppression.clone(),
-                local_speaking.clone(),
-                snapshot.clone(),
-            )
-            .await
-            {
-                Ok(h) => Some(h),
-                Err(err) => {
-                    if let Ok(mut s) = snapshot.lock() {
-                        s.error_text = Some(err);
-                    }
-                    None
-                }
-            };
-
             Ok(Self {
                 room,
                 room_events_task,
@@ -1049,7 +1033,7 @@ mod live {
                 click_suppression,
                 local_speaking,
                 audio_settings,
-                mic_handle,
+                mic_handle: None,
                 cam_handle: None,
                 screen_handle: None,
                 screen_audio_handle: None,
@@ -3130,6 +3114,22 @@ mod live {
         use super::*;
 
         #[test]
+        fn call_key_requires_exactly_32_decoded_bytes() {
+            for bad in [
+                String::new(),
+                "???".to_owned(),
+                STANDARD.encode([1; 31]),
+                STANDARD.encode([1; 33]),
+            ] {
+                assert_eq!(
+                    call_key(&bad),
+                    Err(super::super::CallConnectError::InvalidKey)
+                );
+            }
+            assert_eq!(call_key(&STANDARD.encode([1; 32])).unwrap(), [1; 32]);
+        }
+
+        #[test]
         fn voice_and_each_share_have_independent_levels_even_during_underrun() {
             let levels = super::super::StreamVolumes::default();
             let mut tracks = HashMap::new();
@@ -3237,7 +3237,7 @@ mod stub {
             room_name: &str,
             _audio_settings: AudioSettings,
             initial_preset: ScreenQualityPreset,
-        ) -> Result<Self, String> {
+        ) -> Result<Self, super::CallConnectError> {
             Ok(Self {
                 snapshot: Arc::new(Mutex::new(CallSnapshot {
                     connected: true,

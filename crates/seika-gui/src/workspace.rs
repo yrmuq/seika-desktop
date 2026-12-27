@@ -1134,7 +1134,9 @@ impl SeikaApp {
                     ),
             );
         } else if !in_this_call {
-            if self.phone.failed == Some(chat.id) {
+            if let Some((failed_chat, failed_call)) = self.phone.failed
+                && failed_chat == chat.id
+            {
                 pane = pane.child(
                     div()
                         .id("retry-call")
@@ -1143,8 +1145,8 @@ impl SeikaApp {
                         .text_color(pal.accent)
                         .cursor_pointer()
                         .child(self.i18n.t(252).to_string())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_or_join_call();
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.join_call(Some(failed_call));
                             cx.notify();
                         })),
                 );
@@ -1289,6 +1291,7 @@ impl SeikaApp {
                 })),
         );
         if !chat.is_bot_dm {
+            let expected = chat.active_call_id;
             header_actions = header_actions.child(
                 div()
                     .id("btn-header-call")
@@ -1312,7 +1315,7 @@ impl SeikaApp {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_or_join_call();
+                        this.join_call(expected);
                         cx.notify();
                     }))
                     .when(self.is_connecting_call(), |b| b.child("…"))
