@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.webp" alt="Seika" width="96">
+
 # Seika Desktop
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
@@ -14,6 +16,8 @@
 ---
 
 Seika Desktop is a native Linux client built in Rust with GPUI (`gpui` + `gpui_platform`) for high-FPS screen sharing, 48 kHz studio Opus voice/video calls, direct and group chats, democratic group governance, and interactive webhook bots. Its architecture renders natively on both Wayland and X11 with hardware GPU encoding across AMD, NVIDIA, and Intel GPUs.
+
+<table align="center"><tr><td align="center"><img src="assets/screenshot-dark.webp" alt="Dark Theme"><br>Dark Theme</td><td align="center"><img src="assets/screenshot-light.webp" alt="Light Theme"><br>Light Theme</td></tr></table>
 
 ---
 
@@ -60,11 +64,11 @@ Seika Desktop is a native Linux client built in Rust with GPUI (`gpui` + `gpui_p
 
 ### Release Scheme
 
-Manual releases are published from `main` via [Releases](https://github.com/yrmuq/seika-desktop/releases) ([Latest](https://github.com/yrmuq/seika-desktop/releases/latest)), and eligible dependency/security patches run on the weekly Friday schedule.
+[Releases](https://github.com/yrmuq/seika-desktop/releases) contains development drafts for maintainers. [Latest](https://github.com/yrmuq/seika-desktop/releases/latest) will become available with the first stable release from `main`. After that, eligible dependency and security patches run on Fridays.
 
 ### AppImage
 
-Development builds use the name **Seika dev** and separate settings, account sessions, caches and drafts. The first launch of the isolated build requires signing in again. Existing Seika data stays in its original location. Maintainers can find numbered test builds in [Releases](https://github.com/yrmuq/seika-desktop/releases). Stable builds are pending.
+Development builds use the name **Seika dev** and separate settings, account sessions, caches and drafts. The first launch of the isolated build requires signing in again. Existing Seika data stays in its original location. On x86_64 Linux, download the numbered AppImage from the development draft, allow execution and open it directly. For desktop integration, import only the `.AppImage` file into [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever).
 
 ### Flatpak
 

@@ -14,4 +14,4 @@
 - `crates/seika-gui/src/emoji.rs` — Categorized searchable Unicode emoji catalog backed by the `emojis` crate with feline filtering for the composer emoji popover.
 - `crates/seika-gui/src/workspace.rs` renders last-seen and call dates in local time, splits attachment labels at grapheme boundaries, and displays mute indicators and manual unread dots. `motion.rs` and `fold_ui.rs` implement spring overscroll/slide physics, category pills, two-pane floating settings, unified `+` directory and right-pane creators, chat context menus/multi-select, and draft/message share cards. `app.rs` and `chat.rs` handle registration, own profile gender, direct presence events, pulsing bot field validation, and synchronized chat preference updates.
 
-- The GUI runs background tasks in app.rs, reconciles history in chat.rs and refreshes inactive account totals in accounts.rs. Shared identity constants live in seika-core/src/lib.rs.
+- The GUI runs background tasks in app.rs, reconciles live changes with paginated history and persists retry IDs in chat.rs and refreshes inactive account totals in accounts.rs. Shared identity constants live in seika-core/src/lib.rs.

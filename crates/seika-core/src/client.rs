@@ -16,6 +16,25 @@ use crate::models::{
     GroupVote, MessageAttachment, ServerMeta, UserInfo, WsEvent,
 };
 
+pub enum MessageWrite {
+    Send {
+        client_id: Uuid,
+        reply: Option<Uuid>,
+    },
+    Edit(Uuid),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum MessageReceipt {
+    Delivered(Box<ChatMessage>),
+    Removed {
+        id: Uuid,
+        chat_id: Uuid,
+        removed: bool,
+    },
+}
+
 #[derive(Clone)]
 pub struct SeikaClient {
     base_url: String,
@@ -544,8 +563,17 @@ impl SeikaClient {
         chat_id: Uuid,
         before: Option<Uuid>,
     ) -> ClientResult<Vec<ChatMessage>> {
+        self.message_page(chat_id, before, 100).await
+    }
+
+    pub async fn message_page(
+        &self,
+        chat_id: Uuid,
+        before: Option<Uuid>,
+        limit: u16,
+    ) -> ClientResult<Vec<ChatMessage>> {
         let path = format!("/api/v1/chats/{chat_id}/messages");
-        let mut req = self.http.get(self.url(&path)).query(&[("limit", 100)]);
+        let mut req = self.http.get(self.url(&path)).query(&[("limit", limit)]);
         if let Some(id) = before {
             req = req.query(&[("before", id)]);
         }
@@ -566,10 +594,36 @@ impl SeikaClient {
         reply: Option<Uuid>,
         edit: Option<Uuid>,
     ) -> ClientResult<ChatMessage> {
+        let operation = edit.map_or_else(
+            || MessageWrite::Send {
+                client_id: Uuid::now_v7(),
+                reply,
+            },
+            MessageWrite::Edit,
+        );
+        self.write_draft(chat_id, body, attachments, shares, operation)
+            .await?
+            .ok_or_else(|| ClientError::new("SEIKA-DESK-2001", "Message no longer available"))
+    }
+
+    pub async fn write_draft(
+        &self,
+        chat_id: Uuid,
+        body: &str,
+        attachments: &[Uuid],
+        shares: &[(String, Uuid)],
+        operation: MessageWrite,
+    ) -> ClientResult<Option<ChatMessage>> {
         let path = format!("/api/v1/chats/{chat_id}/messages");
-        let req = match edit {
-            Some(id) => self.http.patch(self.url(&format!("{path}/{id}"))),
-            None => self.http.post(self.url(&path)),
+        let (req, client_id, reply) = match operation {
+            MessageWrite::Edit(id) => (
+                self.http.patch(self.url(&format!("{path}/{id}"))),
+                None,
+                None,
+            ),
+            MessageWrite::Send { client_id, reply } => {
+                (self.http.post(self.url(&path)), Some(client_id), reply)
+            }
         };
         let share_json: Vec<serde_json::Value> = shares
             .iter()
@@ -581,12 +635,24 @@ impl SeikaClient {
                 "body": body,
                 "attachments": attachments,
                 "shares": share_json,
+                "client_id": client_id,
                 "reply": reply,
             }))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;
-        self.decode_response(resp, "SEIKA-DESK-2001").await
+        match self.decode_response(resp, "SEIKA-DESK-2001").await? {
+            MessageReceipt::Delivered(message) => Ok(Some(*message)),
+            MessageReceipt::Removed {
+                id,
+                chat_id: chat,
+                removed: true,
+            } if client_id.is_some() && chat == chat_id && !id.is_nil() => Ok(None),
+            _ => Err(ClientError::new(
+                "SEIKA-DESK-2001",
+                "Invalid message receipt",
+            )),
+        }
     }
     pub async fn delete_message(&self, chat: Uuid, id: Uuid) -> ClientResult<()> {
         let resp = self

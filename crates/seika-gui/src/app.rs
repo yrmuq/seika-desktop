@@ -265,6 +265,7 @@ type Completion = Box<dyn FnOnce(&mut SeikaApp) + Send>;
 
 pub struct SeikaApp {
     background_jobs: Vec<oneshot::Receiver<Completion>>,
+    pending_actions: HashSet<(&'static str, Uuid)>,
     workspace_pending: bool,
     workspace_again: bool,
     refreshing: bool,
@@ -601,6 +602,7 @@ impl SeikaApp {
             downloads: HashMap::new(),
             pending_auth_rx: None,
             background_jobs: Vec::new(),
+            pending_actions: HashSet::new(),
             workspace_pending: false,
             workspace_again: false,
             refreshing: false,
@@ -759,6 +761,32 @@ impl SeikaApp {
             tokio::select! {
                 _=tx.closed()=>{},
                 result=work=>{let _=tx.send(Box::new(result));}
+            }
+        });
+    }
+
+    pub(crate) fn request<T: Send + 'static>(
+        &mut self,
+        key: (&'static str, Uuid),
+        work: impl std::future::Future<Output = seika_core::errors::ClientResult<T>> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        if !self.pending_actions.insert(key) {
+            return;
+        }
+        self.background(async move {
+            let result = work.await;
+            move |app: &mut Self| {
+                app.pending_actions.remove(&key);
+                match result {
+                    Ok(value) => apply(app, value),
+                    Err(e) => {
+                        app.error_banner = Some(
+                            app.i18n
+                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
+                        )
+                    }
+                }
             }
         });
     }
@@ -1221,17 +1249,10 @@ impl SeikaApp {
     }
 
     fn apply_ws_event(&mut self, ev: WsEvent) {
-        if ev.event_type.starts_with("message.") || ev.event_type.starts_with("call.") {
-            if self.workspace_pending {
-                self.workspace_again = true;
-            }
-            if self.chat.loading
-                && self
-                    .selected_chat_id
-                    .is_some_and(|id| ev.payload["chat_id"] == id.to_string())
-            {
-                self.chat.reload_again = true;
-            }
+        if self.workspace_pending
+            && (ev.event_type.starts_with("message.") || ev.event_type.starts_with("call."))
+        {
+            self.workspace_again = true;
         }
         match ev.event_type.as_str() {
             "sync.required" => self.refresh_workspace(),
@@ -1331,6 +1352,7 @@ impl SeikaApp {
                     }
 
                     if is_open {
+                        self.chat.record_change(&msg, true);
                         if !self.messages.iter().any(|m| m.id == msg.id) {
                             self.messages.push(msg.clone());
                             if !self.chat.away {
@@ -3224,6 +3246,8 @@ impl SeikaApp {
         self.error_banner = None;
         if self.selected_chat_id != Some(chat_id) {
             self.open_chat_state(chat_id);
+            self.messages.clear();
+            self.votes.clear();
             self.rich.trim(512);
             self.previews.trim(96, &mut self.retired_images);
             self.fold.trigger_chat_slide();
@@ -3238,8 +3262,6 @@ impl SeikaApp {
         self.call_popover = None;
         self.show_owner_leave_prompt = false;
         self.activity.read = None;
-        self.messages.clear();
-        self.votes.clear();
         self.refresh_selected_chat();
         self.select_field_end(ActiveField::MessageDraft);
         self.sync_taskbar_badge();
@@ -3456,108 +3478,70 @@ impl SeikaApp {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let text = self.inline_text(field).trim().to_owned();
         match field {
-            InlineEditField::ProfileName => {
-                let name = self.profile_name_draft.trim().to_string();
-                match self.rt.block_on(client.update_me(Some(&name), None, None)) {
-                    Ok(updated) => {
-                        if let Some(sess) = self.session.as_mut() {
-                            sess.user = updated;
+            InlineEditField::ProfileName | InlineEditField::ProfileUsername => {
+                self.request(
+                    ("edit-profile", Uuid::nil()),
+                    async move {
+                        let updated = if field == InlineEditField::ProfileName {
+                            client.update_me(Some(&text), None, None).await?
+                        } else {
+                            client.update_me(None, Some(&text), None).await?
+                        };
+                        Ok((updated, text))
+                    },
+                    move |app, (updated, text)| {
+                        if field == InlineEditField::ProfileUsername {
+                            app.config.saved_username = updated.username.clone();
+                            app.persist_session();
                         }
-                        self.profile_name_draft = name;
-                        self.editing_inline = None;
-                        self.inline_info_open = false;
-                        self.active_field = ActiveField::None;
-                        self.error_banner = None;
-                        self.refresh_workspace();
-                    }
-                    Err(e) => {
-                        self.error_banner = Some(
-                            self.i18n
-                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                        );
-                    }
-                }
-            }
-            InlineEditField::ProfileUsername => {
-                let username = self.profile_username_draft.trim().to_string();
-                match self
-                    .rt
-                    .block_on(client.update_me(None, Some(&username), None))
-                {
-                    Ok(updated) => {
-                        self.config.saved_username = updated.username.clone();
-                        let _ = self.config.save();
-                        self.profile_username_draft = updated.username.clone();
-                        if let Some(sess) = self.session.as_mut() {
-                            sess.user = updated;
+                        if let Some(session) = app.session.as_mut() {
+                            session.user = updated;
                         }
-                        self.editing_inline = None;
-                        self.inline_info_open = false;
-                        self.active_field = ActiveField::None;
-                        self.error_banner = None;
-                        self.refresh_workspace();
-                    }
-                    Err(e) => {
-                        self.error_banner = Some(
-                            self.i18n
-                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                        );
-                    }
-                }
+                        app.finish_inline_edit(field, &text);
+                        app.refresh_workspace();
+                    },
+                );
             }
-            InlineEditField::BotName => {
-                let Some(bot) = self.profile_bot.clone() else {
+            InlineEditField::BotName | InlineEditField::BotUsername => {
+                let Some(id) = self.profile_bot.as_ref().map(|b| b.id) else {
                     return;
                 };
-                let name = self.bot_edit_name.trim().to_string();
-                match self
-                    .rt
-                    .block_on(client.update_bot(bot.id, None, Some(&name), None))
-                {
-                    Ok(updated) => {
-                        self.bot_edit_name = updated.name.clone();
-                        self.profile_bot = Some(updated);
-                        self.editing_inline = None;
-                        self.inline_info_open = false;
-                        self.active_field = ActiveField::None;
-                        self.error_banner = None;
-                        self.refresh_workspace();
-                    }
-                    Err(e) => {
-                        self.error_banner = Some(
-                            self.i18n
-                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                        );
-                    }
-                }
+                self.request(
+                    ("edit-bot", id),
+                    async move {
+                        let updated = if field == InlineEditField::BotName {
+                            client.update_bot(id, None, Some(&text), None).await?
+                        } else {
+                            client.update_bot(id, Some(&text), None, None).await?
+                        };
+                        Ok((updated, text))
+                    },
+                    move |app, (updated, text)| {
+                        if app.profile_bot.as_ref().is_some_and(|bot| bot.id == id) {
+                            app.profile_bot = Some(updated);
+                            app.finish_inline_edit(field, &text);
+                        }
+                        app.refresh_workspace();
+                    },
+                );
             }
-            InlineEditField::BotUsername => {
-                let Some(bot) = self.profile_bot.clone() else {
-                    return;
-                };
-                let username = self.bot_edit_username.trim().to_string();
-                match self
-                    .rt
-                    .block_on(client.update_bot(bot.id, Some(&username), None, None))
-                {
-                    Ok(updated) => {
-                        self.bot_edit_username = updated.username.clone();
-                        self.profile_bot = Some(updated);
-                        self.editing_inline = None;
-                        self.inline_info_open = false;
-                        self.active_field = ActiveField::None;
-                        self.error_banner = None;
-                        self.refresh_workspace();
-                    }
-                    Err(e) => {
-                        self.error_banner = Some(
-                            self.i18n
-                                .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                        );
-                    }
-                }
-            }
+        }
+    }
+
+    fn inline_text(&self, field: InlineEditField) -> &str {
+        match field {
+            InlineEditField::ProfileName => &self.profile_name_draft,
+            InlineEditField::ProfileUsername => &self.profile_username_draft,
+            InlineEditField::BotName => &self.bot_edit_name,
+            InlineEditField::BotUsername => &self.bot_edit_username,
+        }
+    }
+
+    fn finish_inline_edit(&mut self, field: InlineEditField, text: &str) {
+        if self.editing_inline == Some(field) && self.inline_text(field).trim() == text {
+            self.cancel_inline_edit();
         }
     }
 
@@ -3582,35 +3566,32 @@ impl SeikaApp {
         else {
             return;
         };
-        match self.rt.block_on(client.upload_my_avatar(&path)) {
-            Ok(val) => {
-                if let Some(sess) = self.session.as_mut()
+        self.request(
+            ("avatar", Uuid::nil()),
+            async move {
+                let val = client.upload_my_avatar(&path).await?;
+                Ok((val, tokio::fs::read(path).await.ok()))
+            },
+            |app, (val, bytes)| {
+                if let Some(sess) = app.session.as_mut()
                     && let Some(url) = val.get("avatar_url").and_then(|v| v.as_str())
                 {
                     sess.user.avatar_url = Some(url.to_string());
                 }
-                if let Ok(bytes) = std::fs::read(&path) {
-                    if let Some(sess) = self.session.as_ref() {
-                        crate::cache::write("avatars", &format!("user-{}", sess.user.id), &bytes);
-                    }
+                if let Some(bytes) = bytes
+                    && let Some(sess) = app.session.as_ref()
+                {
+                    crate::cache::write("avatars", &format!("user-{}", sess.user.id), &bytes);
                     if let Some(img) = build_avatar_image(&bytes) {
-                        if let Some(old) = self.my_avatar_image.replace(img) {
-                            old.retire(&mut self.retired_images);
+                        if let Some(old) = app.my_avatar_image.replace(img) {
+                            old.retire(&mut app.retired_images);
                         }
-                    } else {
-                        self.load_my_avatar();
+                        return;
                     }
-                } else {
-                    self.load_my_avatar();
                 }
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+                app.load_my_avatar();
+            },
+        );
     }
 
     pub(crate) fn open_or_create_dm(&mut self, peer_user_id: Uuid) {
@@ -3629,7 +3610,9 @@ impl SeikaApp {
                     Ok(chat) => {
                         let id = chat.id;
                         if !app.chats.iter().any(|c| c.id == id) {
+                            app.list_generation += 1;
                             app.chats.insert(0, chat);
+                            app.refresh_chat_list();
                         }
                         app.select_chat(id);
                     }
@@ -3652,60 +3635,66 @@ impl SeikaApp {
         if name.is_empty() {
             return;
         }
-        match self.rt.block_on(client.create_group(
-            &name,
-            &self.new_group_mode,
-            &self.fold.new_group_members,
-            &self.fold.new_group_bots,
-            self.fold.new_group_private,
-        )) {
-            Ok(chat) => {
+        let members = self.fold.new_group_members.clone();
+        let bots = self.fold.new_group_bots.clone();
+        let private = self.fold.new_group_private;
+        let mode = self.new_group_mode.clone();
+        let nav = self.navigation;
+        self.request(
+            ("create-group", Uuid::nil()),
+            async move {
+                let chat = client
+                    .create_group(&name, &mode, &members, &bots, private)
+                    .await?;
+                Ok((chat, name, mode, members, bots))
+            },
+            move |app, (chat, name, mode, members, bots)| {
                 let id = chat.id;
-                self.new_group_name.clear();
-                self.fold.new_group_members.clear();
-                self.fold.new_group_bots.clear();
-                self.fold.group_member_search.clear();
-                self.fold.new_group_private = true;
-                self.fold.right_create = None;
-                self.fold.directory_open = false;
-                self.chats.insert(0, chat);
-                self.select_chat(id);
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+                app.list_generation += 1;
+                if !app.chats.iter().any(|c| c.id == id) {
+                    app.chats.insert(0, chat);
+                }
+                if app.navigation == nav
+                    && app.new_group_name.trim() == name
+                    && app.new_group_mode == mode
+                    && app.fold.new_group_members == members
+                    && app.fold.new_group_bots == bots
+                    && app.fold.new_group_private == private
+                {
+                    app.new_group_name.clear();
+                    app.fold.new_group_members.clear();
+                    app.fold.new_group_bots.clear();
+                    app.fold.group_member_search.clear();
+                    app.fold.new_group_private = true;
+                    app.fold.right_create = None;
+                    app.fold.directory_open = false;
+                    app.select_chat(id);
+                }
+                app.refresh_workspace();
+            },
+        );
     }
 
     pub(crate) fn add_member_to_selected_group(&mut self, user_id: Uuid) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
-        if let Err(e) = self.rt.block_on(client.add_member(chat_id, user_id)) {
-            self.error_banner = Some(
-                self.i18n
-                    .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-            );
-        } else {
-            self.refresh_workspace();
-        }
+        self.request(
+            ("add_member", user_id),
+            async move { client.add_member(chat_id, user_id).await },
+            |app, _| app.refresh_workspace(),
+        );
     }
 
     pub(crate) fn add_bot_to_selected_group(&mut self, bot_id: Uuid) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
-        if let Err(e) = self.rt.block_on(client.add_bot(chat_id, bot_id)) {
-            self.error_banner = Some(
-                self.i18n
-                    .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-            );
-        } else {
-            self.refresh_workspace();
-        }
+        self.request(
+            ("add_bot", bot_id),
+            async move { client.add_bot(chat_id, bot_id).await },
+            |app, _| app.refresh_workspace(),
+        );
     }
 
     pub(crate) fn propose_group_name_vote(&mut self) {
@@ -3721,76 +3710,66 @@ impl SeikaApp {
             .iter()
             .find(|v| v.status == "open" && v.kind == "change_name")
             .map(|v| v.id);
-        let res = match open_name_vote {
-            Some(vid) => self.rt.block_on(client.add_vote_name_option(vid, &name)),
-            None => self.rt.block_on(client.create_name_vote(chat_id, &name)),
-        };
-        match res {
-            Ok(_) => {
-                self.vote_name_draft.clear();
-                self.refresh_selected_chat();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+        self.request(
+            ("name-vote", chat_id),
+            async move {
+                match open_name_vote {
+                    Some(vid) => client.add_vote_name_option(vid, &name).await,
+                    None => client.create_name_vote(chat_id, &name).await,
+                }?;
+                Ok(name)
+            },
+            move |app, name| {
+                if app.selected_chat_id == Some(chat_id) {
+                    if app.vote_name_draft.trim() == name {
+                        app.vote_name_draft.clear();
+                    }
+                    app.refresh_selected_chat();
+                }
+            },
+        );
     }
 
     pub(crate) fn cast_vote_binary(&mut self, vote_id: Uuid, approve: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if let Err(e) = self.rt.block_on(client.cast_binary_vote(vote_id, approve)) {
-            self.error_banner = Some(
-                self.i18n
-                    .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-            );
-        } else {
-            self.refresh_workspace();
-        }
+        self.request(
+            ("cast_binary_vote", vote_id),
+            async move { client.cast_binary_vote(vote_id, approve).await },
+            |app, _| app.refresh_workspace(),
+        );
     }
 
     pub(crate) fn cast_vote_option(&mut self, vote_id: Uuid, option_id: Uuid) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        if let Err(e) = self
-            .rt
-            .block_on(client.cast_option_vote(vote_id, option_id))
-        {
-            self.error_banner = Some(
-                self.i18n
-                    .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-            );
-        } else {
-            self.refresh_workspace();
-        }
+        self.request(
+            ("cast_option_vote", vote_id),
+            async move { client.cast_option_vote(vote_id, option_id).await },
+            |app, _| app.refresh_workspace(),
+        );
     }
 
     pub(crate) fn trigger_leave_group(&mut self, action: Option<&str>, successor: Option<Uuid>) {
         let (Some(client), Some(chat_id)) = (self.client.clone(), self.selected_chat_id) else {
             return;
         };
-        match self
-            .rt
-            .block_on(client.leave_group(chat_id, action, successor))
-        {
-            Ok(_) => {
-                self.show_owner_leave_prompt = false;
-                self.active_modal = None;
-                self.selected_chat_id = None;
-                self.refresh_workspace();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+        let action = action.map(str::to_owned);
+        self.request(
+            ("leave", chat_id),
+            async move {
+                client
+                    .leave_group(chat_id, action.as_deref(), successor)
+                    .await
+            },
+            move |app, _| {
+                app.forget_chat(chat_id);
+                app.chats.retain(|c| c.id != chat_id);
+                app.refresh_workspace();
+            },
+        );
     }
 
     pub(crate) fn close_modal(&mut self) {
@@ -3875,6 +3854,13 @@ impl SeikaApp {
                 to_fetch.push(b.id);
             }
         }
+        if let Some(b) = &self.profile_bot
+            && b.avatar_url.is_some()
+            && !self.bot_avatars.contains_key(&b.id)
+            && !to_fetch.contains(&b.id)
+        {
+            to_fetch.push(b.id);
+        }
         for bid in to_fetch {
             let client = client.clone();
             self.background(async move {
@@ -3924,39 +3910,34 @@ impl SeikaApp {
         self.bot_profile_token_notice = None;
         self.error_banner = None;
 
-        let info = match self.rt.block_on(client.get_bot(bot_id)) {
-            Ok(b) => Some(b),
-            Err(_) => self.bots.iter().find(|b| b.id == bot_id).cloned(),
-        };
-
-        let Some(bot) = info else {
-            return;
-        };
-        if bot.avatar_url.is_some() && !self.bot_avatars.contains_key(&bot.id) {
-            let cache_key = format!("bot-{}", bot.id);
-            let bytes = crate::cache::read_fresh(
-                "avatars",
-                &cache_key,
-                crate::cache::AVATAR_MAX_BYTES,
-                crate::cache::AVATAR_TTL,
-            )
-            .or_else(|| match self.rt.block_on(client.fetch_bot_avatar(bot.id)) {
-                Ok(fresh) => {
-                    crate::cache::write("avatars", &cache_key, &fresh);
-                    Some(fresh)
+        self.navigation += 1;
+        let nav = self.navigation;
+        let modal = self.active_modal;
+        let cached = self.bots.iter().find(|b| b.id == bot_id).cloned();
+        self.background(async move {
+            let info = client.get_bot(bot_id).await;
+            move |app: &mut Self| {
+                if app.navigation != nav || app.active_modal != modal {
+                    return;
                 }
-                Err(_) => crate::cache::read("avatars", &cache_key, crate::cache::AVATAR_MAX_BYTES),
-            });
-            if let Some(bytes) = bytes
-                && let Some(img) = build_avatar_image(&bytes)
-            {
-                self.bot_avatars.insert(bot.id, img);
+                let bot = match info {
+                    Ok(bot) => bot,
+                    Err(e) => {
+                        if let Some(bot) = cached {
+                            bot
+                        } else {
+                            app.error_banner = Some(e.to_string());
+                            return;
+                        }
+                    }
+                };
+                app.bot_edit_name = bot.name.clone();
+                app.bot_edit_username = bot.username.clone();
+                app.profile_bot = Some(bot);
+                app.active_modal = Some(ActiveModal::BotProfile);
+                app.load_missing_bot_avatars();
             }
-        }
-        self.bot_edit_name = bot.name.clone();
-        self.bot_edit_username = bot.username.clone();
-        self.profile_bot = Some(bot);
-        self.active_modal = Some(ActiveModal::BotProfile);
+        });
     }
 
     pub(crate) fn upload_profile_bot_avatar(&mut self) {
@@ -3969,90 +3950,77 @@ impl SeikaApp {
         else {
             return;
         };
-        match self.rt.block_on(client.upload_bot_avatar(bot.id, &path)) {
-            Ok(val) => {
-                if let Some(pb) = self.profile_bot.as_mut()
+        self.request(
+            ("avatar", bot.id),
+            async move {
+                let val = client.upload_bot_avatar(bot.id, &path).await?;
+                Ok((val, tokio::fs::read(path).await.ok()))
+            },
+            move |app, (val, bytes)| {
+                if let Some(pb) = app.profile_bot.as_mut().filter(|b| b.id == bot.id)
                     && let Some(url) = val.get("avatar_url").and_then(|v| v.as_str())
                 {
                     pb.avatar_url = Some(url.to_string());
                 }
-                if let Ok(bytes) = std::fs::read(&path) {
+                if let Some(bytes) = bytes {
                     crate::cache::write("avatars", &format!("bot-{}", bot.id), &bytes);
                     if let Some(img) = build_avatar_image(&bytes)
-                        && let Some(old) = self.bot_avatars.insert(bot.id, img)
+                        && let Some(old) = app.bot_avatars.insert(bot.id, img)
                     {
-                        old.retire(&mut self.retired_images);
+                        old.retire(&mut app.retired_images);
                     }
                 }
-                self.refresh_workspace();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+                app.refresh_workspace();
+            },
+        );
     }
 
     pub(crate) fn reroll_profile_bot_token(&mut self) {
         let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
             return;
         };
-        match self.rt.block_on(client.reroll_bot_token(bot.id)) {
-            Ok(val) => {
-                if let Some(tok) = val.get("api_token").and_then(|v| v.as_str()) {
-                    let prefix = val
+        self.request(
+            ("rotate-bot", bot.id),
+            async move { client.reroll_bot_token(bot.id).await },
+            move |app, val| {
+                if let Some(tok) = val.get("api_token").and_then(|v| v.as_str())
+                    && let Some(pb) = app.profile_bot.as_mut().filter(|b| b.id == bot.id)
+                {
+                    pb.token_prefix = val
                         .get("token_prefix")
                         .and_then(|v| v.as_str())
                         .map(ToString::to_string)
                         .unwrap_or_else(|| tok.chars().take(11).collect());
-                    if let Some(pb) = self.profile_bot.as_mut() {
-                        pb.token_prefix = prefix;
+                    if app.active_modal == Some(ActiveModal::BotProfile) {
+                        app.bot_profile_token_notice = Some(tok.to_string());
                     }
-                    self.bot_profile_token_notice = Some(tok.to_string());
                 }
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+                app.refresh_workspace();
+            },
+        );
     }
 
     pub(crate) fn delete_profile_bot(&mut self) {
         let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
             return;
         };
-        match self.rt.block_on(client.delete_bot(bot.id)) {
-            Ok(_) => {
+        self.request(
+            ("delete-bot", bot.id),
+            async move { client.delete_bot(bot.id).await },
+            move |app, _| {
                 crate::cache::remove("avatars", &format!("bot-{}", bot.id));
-                if let Some(old) = self.bot_avatars.remove(&bot.id) {
-                    old.retire(&mut self.retired_images);
+                if let Some(old) = app.bot_avatars.remove(&bot.id) {
+                    old.retire(&mut app.retired_images);
                 }
-                if let Some(sel_id) = self.selected_chat_id
-                    && self.chats.iter().any(|c| {
-                        c.id == sel_id && c.is_bot_dm && c.bots.iter().any(|b| b.bot_id == bot.id)
-                    })
-                {
-                    self.selected_chat_id = None;
-                    self.rich = Default::default();
-                    self.previews.clear(&mut self.retired_images);
-                    self.messages.clear();
+                if app.profile_bot.as_ref().is_some_and(|b| b.id == bot.id) {
+                    app.profile_bot = None;
+                    if app.active_modal == Some(ActiveModal::BotProfile) {
+                        app.close_modal();
+                    }
                 }
-                self.profile_bot = None;
-                self.close_modal();
-                self.refresh_workspace();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+                app.refresh_workspace();
+            },
+        );
     }
 
     pub(crate) fn create_new_bot(&mut self) {
@@ -4069,46 +4037,54 @@ impl SeikaApp {
             self.bot_pulse = Some(Instant::now());
             return;
         }
-        match self
-            .rt
-            .block_on(client.create_bot(&username, &name, self.fold.new_bot_private))
-        {
-            Ok(mut bot) => {
-                if let Some(path) = self.new_bot_avatar_path.take()
-                    && self
-                        .rt
-                        .block_on(client.upload_bot_avatar(bot.id, &path))
-                        .is_ok()
-                {
-                    bot.avatar_url = Some(format!("/api/v1/bots/{}/avatar", bot.id));
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        crate::cache::write("avatars", &format!("bot-{}", bot.id), &bytes);
+        let private = self.fold.new_bot_private;
+        let path = self.new_bot_avatar_path.clone();
+        self.request(
+            ("create-bot", Uuid::nil()),
+            async move {
+                let mut bot = client.create_bot(&username, &name, private).await?;
+                let mut upload_error = None;
+                if let Some(p) = &path {
+                    match client.upload_bot_avatar(bot.id, p).await {
+                        Ok(_) => {
+                            bot.avatar_url = Some(format!("/api/v1/bots/{}/avatar", bot.id));
+                            if let Ok(bytes) = tokio::fs::read(p).await {
+                                crate::cache::write("avatars", &format!("bot-{}", bot.id), &bytes);
+                            }
+                        }
+                        Err(e) => upload_error = Some(e),
                     }
-                    if let Some(preview) = self.new_bot_avatar_preview.take()
-                        && let Some(old) = self.bot_avatars.insert(bot.id, preview)
-                    {
-                        old.retire(&mut self.retired_images);
-                    }
-                } else if let Some(old) = self.new_bot_avatar_preview.take() {
-                    old.retire(&mut self.retired_images);
                 }
-
-                self.last_created_bot_token = bot.api_token.take();
-                self.last_created_bot_webhook =
-                    Some(format!("{}{}", self.config.server_url, bot.webhook_path));
-                self.bot_pulse = None;
-                self.new_bot_username.clear();
-                self.new_bot_name.clear();
-                self.bots.insert(0, bot);
-                self.refresh_workspace();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+                Ok((bot, username, name, path, upload_error))
+            },
+            |app, (mut bot, username, name, path, upload_error)| {
+                app.last_created_bot_token = bot.api_token.take();
+                app.last_created_bot_webhook =
+                    Some(format!("{}{}", app.config.server_url, bot.webhook_path));
+                if app.new_bot_name.trim() == name
+                    && app.new_bot_username.trim() == username
+                    && app.new_bot_avatar_path == path
+                {
+                    app.new_bot_avatar_path = None;
+                    if let Some(preview) = app.new_bot_avatar_preview.take() {
+                        if upload_error.is_some() {
+                            preview.retire(&mut app.retired_images);
+                        } else if let Some(old) = app.bot_avatars.insert(bot.id, preview) {
+                            old.retire(&mut app.retired_images);
+                        }
+                    }
+                    app.bot_pulse = None;
+                    app.new_bot_username.clear();
+                    app.new_bot_name.clear();
+                }
+                if let Some(e) = upload_error {
+                    app.error_banner = Some(e.to_string());
+                }
+                app.bots.retain(|b| b.id != bot.id);
+                app.bots.insert(0, bot);
+                app.refresh_workspace();
+            },
+        );
     }
 
     fn load_group_faces(&mut self) {
@@ -4500,6 +4476,7 @@ impl SeikaApp {
     }
     fn detach(&mut self, revoke: bool) {
         self.background_jobs.clear();
+        self.pending_actions.clear();
         self.history_cancel = None;
         self.workspace_pending = false;
         self.workspace_again = false;
@@ -4873,22 +4850,16 @@ impl SeikaApp {
                         if registering {
                             app.registration_gender = Some(value);
                             app.error_banner = None;
-                        } else if !active && let Some(client) = app.client.as_ref() {
-                            match app.rt.block_on(client.update_me(None, None, Some(value))) {
-                                Ok(updated) => {
+                        } else if !active && let Some(client) = app.client.clone() {
+                            app.request(
+                                ("gender", Uuid::nil()),
+                                async move { client.update_me(None, None, Some(value)).await },
+                                |app, updated| {
                                     if let Some(session) = app.session.as_mut() {
-                                        session.user = updated;
+                                        session.user.gender = updated.gender;
                                     }
-                                    app.error_banner = None;
-                                }
-                                Err(e) => {
-                                    app.error_banner =
-                                        Some(app.i18n.t_fmt(
-                                            58,
-                                            &[("code", e.code), ("message", &e.message)],
-                                        ))
-                                }
-                            }
+                                },
+                            );
                         }
                         cx.notify();
                     }))

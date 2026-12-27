@@ -1,6 +1,7 @@
 use super::*;
 use crate::preview::{Gallery, Source};
 use gpui::{ClipboardEntry, TextLayout};
+use seika_core::client::MessageWrite;
 use seika_core::models::{MessageAttachment, Quote};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -72,6 +73,36 @@ pub(crate) struct Draft {
     pub reply: Option<Uuid>,
     pub edit: Option<Uuid>,
     pub original: Option<Box<Draft>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt: Option<(Uuid, String)>,
+}
+
+impl Draft {
+    fn sync_text(&mut self, text: &str) {
+        if self.text != text {
+            self.attempt = None;
+            self.text = text.to_owned();
+        }
+    }
+    fn operation(&mut self) -> MessageWrite {
+        if let Some(id) = self.edit {
+            return MessageWrite::Edit(id);
+        }
+        let content =
+            serde_json::to_string(&(&self.files, &self.shares, self.reply)).unwrap_or_default();
+        let client_id = match &self.attempt {
+            Some((id, old)) if *old == content => *id,
+            _ => {
+                let id = Uuid::now_v7();
+                self.attempt = Some((id, content));
+                id
+            }
+        };
+        MessageWrite::Send {
+            client_id,
+            reply: self.reply,
+        }
+    }
 }
 #[derive(Default, Clone, Copy, Serialize, Deserialize, PartialEq)]
 struct Anchor {
@@ -83,6 +114,15 @@ struct Saved {
     draft: Draft,
     anchor: Option<Anchor>,
 }
+fn draft_path(dir: &Path) -> PathBuf {
+    let recovery = dir.join("recovery.json");
+    if recovery.is_file() {
+        recovery
+    } else {
+        dir.join("draft.json")
+    }
+}
+
 fn persist(path: &Path, state: &Saved) -> io::Result<()> {
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir)?;
@@ -121,6 +161,90 @@ impl Selection {
         from..to
     }
 }
+async fn history_window(
+    client: SeikaClient,
+    chat: Uuid,
+    mut cursor: Option<Uuid>,
+    target: Option<Uuid>,
+) -> seika_core::errors::ClientResult<(Vec<ChatMessage>, bool)> {
+    let mut pages = Vec::new();
+    loop {
+        let mut page = client.message_page(chat, cursor, 101).await?;
+        let more = page.len() > 100;
+        if more {
+            page.remove(0);
+        }
+        let first = page.first().map(|m| m.id);
+        let reached = target.is_none_or(|t| first.is_none_or(|f| f <= t));
+        pages.push(page);
+        if !more || reached || first == cursor {
+            return Ok((
+                pages.into_iter().rev().flatten().collect(),
+                more && first != cursor,
+            ));
+        }
+        cursor = first;
+    }
+}
+
+#[derive(Default)]
+struct HistoryChanges {
+    created: HashSet<Uuid>,
+    changed: HashMap<Uuid, Option<ChatMessage>>,
+}
+
+impl HistoryChanges {
+    fn record(&mut self, msg: &ChatMessage, created: bool) {
+        if created {
+            self.created.insert(msg.id);
+        }
+        if let Some(old) = self.changed.get(&msg.id)
+            && old.as_ref().is_none_or(|old| !at_least_as_recent(msg, old))
+        {
+            return;
+        }
+        self.changed.insert(msg.id, Some(msg.clone()));
+    }
+
+    fn merge(mut self, rows: &mut Vec<ChatMessage>) {
+        if self.changed.is_empty() {
+            return;
+        }
+        rows.retain_mut(|row| {
+            self.created.remove(&row.id);
+            match self.changed.get(&row.id) {
+                Some(None) => return false,
+                Some(Some(new)) if at_least_as_recent(new, row) => *row = new.clone(),
+                _ => {}
+            }
+            true
+        });
+        if !self.created.is_empty() {
+            rows.extend(
+                self.created
+                    .into_iter()
+                    .filter_map(|id| self.changed.get(&id)?.clone()),
+            );
+            rows.sort_by_key(|row| row.id);
+        }
+        for row in rows {
+            if let Some(change) = row.reply.and_then(|id| self.changed.get(&id)) {
+                row.quote = change.as_ref().map(|msg| Quote {
+                    name: msg.sender_name.clone().unwrap_or_default(),
+                    text: summary(msg),
+                });
+            }
+        }
+    }
+}
+
+fn at_least_as_recent(msg: &ChatMessage, old: &ChatMessage) -> bool {
+    match (&msg.call_history, &old.call_history) {
+        (Some(new), Some(old)) => new.supersedes(old),
+        _ => msg.edited_at >= old.edited_at,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ChatUi {
     pub voice: super::voice::State,
@@ -139,14 +263,20 @@ pub(crate) struct ChatUi {
     last_save: Option<Instant>,
     dirty: bool,
     pub(super) loading: bool,
-    pub(super) reload_again: bool,
+    changes: HistoryChanges,
+    refresh_after_load: bool,
     retry_history: Option<Instant>,
     more: bool,
     pub rows: RefCell<HashMap<Uuid, Vec<TextRow>>>,
     pub selection: Selection,
-    pub pending: HashMap<Uuid, oneshot::Receiver<Result<ChatMessage, String>>>,
+    pub pending: HashMap<Uuid, oneshot::Receiver<Result<Option<ChatMessage>, String>>>,
 }
 impl ChatUi {
+    pub(super) fn record_change(&mut self, msg: &ChatMessage, created: bool) {
+        if self.loading {
+            self.changes.record(msg, created);
+        }
+    }
     pub fn selected(&self) -> Option<String> {
         let rows = self.rows.borrow();
         let s = &self.selection;
@@ -203,7 +333,7 @@ impl ChatUi {
 impl SeikaApp {
     pub(crate) fn save_chat(&mut self) {
         let Some(path) = &self.chat.path else { return };
-        self.chat.draft.text.clone_from(&self.message_draft);
+        self.chat.draft.sync_text(&self.message_draft);
         let state = Saved {
             draft: self.chat.draft.clone(),
             anchor: self.chat.anchor,
@@ -270,6 +400,7 @@ impl SeikaApp {
                 .join(session.user.id.to_string())
                 .join(id.to_string())
                 .join("draft.json");
+            let _ = std::fs::remove_file(path.with_file_name("recovery.json"));
             let _ = std::fs::remove_file(path);
         }
     }
@@ -289,7 +420,7 @@ impl SeikaApp {
         let mut dir = AppConfig::config_path().with_file_name("chats");
         dir.push(session.user.id.to_string());
         dir.push(id.to_string());
-        let path = dir.join("draft.json");
+        let path = draft_path(&dir);
         self.chat.dir = dir;
         let saved = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice::<Saved>(&bytes).ok(),
@@ -298,6 +429,7 @@ impl SeikaApp {
         };
         let Some(saved) = saved else {
             self.error_banner = Some(format!("[SEIKA-DESK-5007] {}", self.i18n.t(306)));
+            self.chat.path = Some(self.chat.dir.join("recovery.json"));
             return;
         };
         self.chat.path = Some(path);
@@ -449,7 +581,7 @@ impl SeikaApp {
             self.cancel_context();
         }
         if edit {
-            self.chat.draft.text.clone_from(&self.message_draft);
+            self.chat.draft.sync_text(&self.message_draft);
             let original = Box::new(std::mem::take(&mut self.chat.draft));
             self.message_draft = msg.body;
             self.chat.draft = Draft {
@@ -502,9 +634,13 @@ impl SeikaApp {
         {
             return;
         }
+        self.chat.draft.sync_text(&self.message_draft);
+        let operation = self.chat.draft.operation();
         self.save_chat();
-        let mut draft = self.chat.draft.clone();
-        draft.text.clone_from(&self.message_draft);
+        if self.chat.dirty {
+            return;
+        }
+        let draft = self.chat.draft.clone();
         let dir = self.chat.dir.clone();
         let (tx, rx) = oneshot::channel();
         self.chat.pending.insert(chat, rx);
@@ -530,7 +666,7 @@ impl SeikaApp {
                     .map(|s| (s.kind.clone(), s.id))
                     .collect();
                 client
-                    .write_message(chat, &draft.text, &ids, &shares, draft.reply, draft.edit)
+                    .write_draft(chat, &draft.text, &ids, &shares, operation)
                     .await
             }
             .await;
@@ -579,7 +715,7 @@ impl SeikaApp {
                 .with_file_name("chats")
                 .join(session.user.id.to_string())
                 .join(chat.to_string());
-            let path = dir.join("draft.json");
+            let path = draft_path(&dir);
             if let Ok(bytes) = std::fs::read(&path)
                 && let Ok(mut state) = serde_json::from_slice::<Saved>(&bytes)
             {
@@ -590,11 +726,16 @@ impl SeikaApp {
                 }
             }
         }
+        let Some(msg) = msg else {
+            self.refresh_chat_list();
+            return true;
+        };
         if msg.edited_at.is_some() {
             self.update_message(msg);
         } else {
             self.preview_message(&msg);
             if open {
+                self.chat.record_change(&msg, true);
                 if !self.messages.iter().any(|m| m.id == msg.id) {
                     self.messages.push(msg);
                 }
@@ -619,6 +760,7 @@ impl SeikaApp {
         if self.selected_chat_id != Some(msg.chat_id) {
             return;
         }
+        self.chat.record_change(&msg, false);
         self.chat.clear_selection();
         for m in &mut self.messages {
             if m.reply == Some(msg.id) {
@@ -634,14 +776,18 @@ impl SeikaApp {
     }
     pub(crate) fn confirm_delete(&mut self, id: Uuid) {
         if let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id) {
-            match self.rt.block_on(client.delete_message(chat, id)) {
-                Ok(()) => self.remove_message(chat, id),
-                Err(e) => self.error_banner = Some(format!("[{}] {}", e.code, self.i18n.t(307))),
-            }
+            self.request(
+                ("delete-message", id),
+                async move { client.delete_message(chat, id).await },
+                move |app, ()| app.remove_message(chat, id),
+            );
         }
     }
     pub(super) fn remove_message(&mut self, chat: Uuid, id: Uuid) {
         if self.selected_chat_id == Some(chat) {
+            if self.chat.loading {
+                self.chat.changes.changed.insert(id, None);
+            }
             self.messages.retain(|m| m.id != id);
             for msg in &mut self.messages {
                 if msg.reply == Some(id) {
@@ -664,6 +810,10 @@ impl SeikaApp {
         self.refresh_chat_list();
     }
     pub(super) fn reload_messages(&mut self, client: &SeikaClient, id: Uuid) {
+        if self.chat.loading {
+            self.chat.refresh_after_load = true;
+            return;
+        }
         let target = [
             self.chat.anchor.map(|a| a.id),
             self.chat.draft.reply,
@@ -689,32 +839,11 @@ impl SeikaApp {
         let (cancel, rx) = oneshot::channel();
         self.history_cancel = Some(cancel);
         self.chat.loading = true;
-        self.chat.reload_again = false;
+        self.chat.changes = HistoryChanges::default();
         self.background(async move {
             let result = tokio::select! {
-                _=rx=>None,
-                res=async {
-                let mut cursor = before;
-                let mut pages = Vec::new();
-                loop {
-                    let page = if cursor.is_none() {
-                        client.list_messages(id).await?
-                    } else {
-                        client.messages_before(id, cursor).await?
-                    };
-                    let more = page.len() == 100;
-                    let first = page.first().map(|m| m.id);
-                    let reached = target.is_none_or(|t| first.is_none_or(|f| f <= t));
-                    pages.push(page);
-                    if !more || reached || first == cursor {
-                        return Ok::<_, seika_core::errors::ClientError>((
-                            pages.into_iter().rev().flatten().collect::<Vec<_>>(),
-                            more && first != cursor,
-                        ));
-                    }
-                    cursor = first;
-                }
-            }=>Some(res)
+                _ = rx => None,
+                res = history_window(client,id,before,target) => Some(res),
             };
             move |app: &mut Self| {
                 let Some(result) = result else { return };
@@ -723,12 +852,8 @@ impl SeikaApp {
                 }
                 app.chat.loading = false;
                 app.history_cancel = None;
-                if app.chat.reload_again {
-                    app.refresh_selected_chat();
-                    if before.is_none() {
-                        return;
-                    }
-                }
+                let changes = std::mem::take(&mut app.chat.changes);
+                let refresh = std::mem::take(&mut app.chat.refresh_after_load);
                 let Ok((mut rows, more)) = result else {
                     app.chat.retry_history = Some(Instant::now() + Duration::from_secs(5));
                     app.error_banner = Some(format!("[SEIKA-DESK-2001] {}", app.i18n.t(304)));
@@ -738,6 +863,7 @@ impl SeikaApp {
                 if before.is_some() {
                     rows.append(&mut app.messages);
                 }
+                changes.merge(&mut rows);
                 app.messages = rows;
                 app.chat.more = more;
                 app.chat.restore = !app.messages.is_empty();
@@ -750,6 +876,9 @@ impl SeikaApp {
                     if app.chat.anchor.is_none() {
                         app.messages_scroll_handle.scroll_to_bottom()
                     }
+                }
+                if refresh && let Some(client) = app.client.clone() {
+                    app.reload_messages(&client, id);
                 }
             }
         });
@@ -811,6 +940,16 @@ impl SeikaApp {
 
     pub(super) fn tick_chat(&mut self) -> bool {
         let mut dirty = self.poll_send() | self.poll_gallery();
+        if !self.chat.loading
+            && self
+                .chat
+                .retry_history
+                .is_some_and(|at| Instant::now() >= at)
+            && let (Some(client), Some(id)) = (self.client.clone(), self.selected_chat_id)
+        {
+            self.chat.retry_history = None;
+            self.reload_messages(&client, id);
+        }
         if self.chat.dirty
             && self
                 .chat
@@ -1056,6 +1195,68 @@ mod tests {
         );
         assert!(file_urls(&format!("text\n{uri}")).is_none());
         assert!(file_urls("https://example.org/a.png").is_none());
+    }
+    #[test]
+    fn history_preserves_concurrent_sends_edits_and_deleted_quotes() {
+        let chat = Uuid::now_v7();
+        let message = |text| {
+            serde_json::from_value::<ChatMessage>(serde_json::json!({
+            "chat_id":chat, "id":Uuid::now_v7(), "body":text, "created_at":"2026-01-01T00:00:00Z"
+        })).unwrap()
+        };
+        let mut first = message("before");
+        let removed = message("gone");
+        let mut reply = message("reply");
+        reply.reply = Some(removed.id);
+        reply.quote = Some(Quote {
+            name: "Ada".into(),
+            text: "gone".into(),
+        });
+        let recent = message("recent");
+        let mut rows = vec![first.clone(), removed.clone(), reply, recent.clone()];
+        let mut changes = HistoryChanges::default();
+        first.body = "after".into();
+        first.edited_at = Some(chrono::Utc::now());
+        changes.record(&first, false);
+        changes.changed.insert(removed.id, None);
+        changes.record(&recent, true);
+        changes.record(&message("new"), true);
+        changes.merge(&mut rows);
+        assert!(rows[1].quote.is_none());
+        assert_eq!(
+            rows.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(),
+            ["after", "reply", "recent", "new"]
+        );
+    }
+
+    #[test]
+    fn retry_reuses_the_receipt_until_draft_changes() {
+        let id = |d: &mut Draft| match d.operation() {
+            MessageWrite::Send { client_id, .. } => client_id,
+            _ => unreachable!(),
+        };
+        let mut draft = Draft::default();
+        draft.sync_text("one");
+        let first = id(&mut draft);
+        let mut restored: Draft =
+            serde_json::from_slice(&serde_json::to_vec(&draft).unwrap()).unwrap();
+        restored.sync_text("one");
+        assert_eq!(first, id(&mut restored));
+        restored.sync_text("two");
+        let second = id(&mut restored);
+        assert_ne!(first, second);
+        restored.reply = Some(Uuid::now_v7());
+        assert_ne!(second, id(&mut restored));
+    }
+    #[test]
+    fn recovery_draft_survives_restart_without_overwriting_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = draft_path(tmp.path());
+        std::fs::write(&original, b"broken").unwrap();
+        let recovery = tmp.path().join("recovery.json");
+        persist(&recovery, &Saved::default()).unwrap();
+        assert_eq!(draft_path(tmp.path()), recovery);
+        assert_eq!(std::fs::read(original).unwrap(), b"broken");
     }
     #[test]
     fn draft_keeps_original_and_scroll_anchor_on_restart() {

@@ -226,118 +226,101 @@ impl SeikaApp {
         if action == "delete" && !self.validate_delete_chats(&ids) {
             return;
         }
-        match self.rt.block_on(client.chat_actions(&ids, action, seconds)) {
-            Ok(()) => {
+        let action = action.to_owned();
+        let selected = self.fold.selected_chats.clone();
+        self.request(
+            ("chat-action", ids[0]),
+            async move {
+                client.chat_actions(&ids, &action, seconds).await?;
+                Ok((ids, action))
+            },
+            move |app, (ids, action)| {
                 if action == "delete" {
                     for id in &ids {
-                        self.forget_chat(*id);
+                        app.forget_chat(*id);
                     }
-                    self.chats.retain(|c| !ids.contains(&c.id));
+                    app.chats.retain(|c| !ids.contains(&c.id));
                 }
                 if action == "mute"
                     && seconds != Some(0)
-                    && self
+                    && app
                         .incoming_call
                         .as_ref()
                         .is_some_and(|c| ids.contains(&c.chat_id))
                 {
-                    self.dismiss_incoming_call();
+                    app.dismiss_incoming_call();
                 }
-                self.fold.selected_chats.clear();
-                self.fold.select_mute_menu = false;
-                self.fold.select_confirm_delete = false;
-                self.fold.chat_context_menu = None;
-                self.refresh_workspace();
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+                if app.fold.selected_chats == selected {
+                    app.fold.selected_chats.clear();
+                    app.fold.select_mute_menu = false;
+                    app.fold.select_confirm_delete = false;
+                    app.fold.chat_context_menu = None;
+                }
+                app.refresh_workspace();
+            },
+        );
     }
 
     pub(crate) fn toggle_group_privacy(&mut self, chat_id: Uuid, is_private: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        match self
-            .rt
-            .block_on(client.update_group(chat_id, None, Some(is_private)))
-        {
-            Ok(_) => self.refresh_workspace(),
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+        self.request(
+            ("toggle_group_privacy", chat_id),
+            async move { client.update_group(chat_id, None, Some(is_private)).await },
+            |app, _| app.refresh_workspace(),
+        );
     }
 
     pub(crate) fn propose_group_privacy_vote(&mut self, chat_id: Uuid, target_private: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        match self
-            .rt
-            .block_on(client.create_privacy_vote(chat_id, target_private))
-        {
-            Ok(_) => self.refresh_workspace(),
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+        self.request(
+            ("propose_group_privacy_vote", chat_id),
+            async move { client.create_privacy_vote(chat_id, target_private).await },
+            |app, _| app.refresh_workspace(),
+        );
     }
 
     pub(crate) fn toggle_bot_privacy(&mut self, bot_id: Uuid, is_private: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        match self
-            .rt
-            .block_on(client.update_bot(bot_id, None, None, Some(is_private)))
-        {
-            Ok(updated) => {
-                self.profile_bot = Some(updated.clone());
-                if let Some(b) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+        self.request(
+            ("toggle_bot_privacy", bot_id),
+            async move {
+                client
+                    .update_bot(bot_id, None, None, Some(is_private))
+                    .await
+            },
+            move |app, updated| {
+                if app.profile_bot.as_ref().is_some_and(|bot| bot.id == bot_id) {
+                    app.profile_bot = Some(updated.clone());
+                }
+                if let Some(b) = app.bots.iter_mut().find(|b| b.id == bot_id) {
                     *b = updated;
                 }
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+            },
+        );
     }
 
     pub(crate) fn toggle_bot_critical_push(&mut self, bot_id: Uuid, allow: bool) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        match self
-            .rt
-            .block_on(client.update_bot_critical_push(bot_id, allow))
-        {
-            Ok(updated) => {
-                self.profile_bot = Some(updated.clone());
-                if let Some(b) = self.bots.iter_mut().find(|b| b.id == bot_id) {
+        self.request(
+            ("toggle_bot_critical_push", bot_id),
+            async move { client.update_bot_critical_push(bot_id, allow).await },
+            move |app, updated| {
+                if app.profile_bot.as_ref().is_some_and(|bot| bot.id == bot_id) {
+                    app.profile_bot = Some(updated.clone());
+                }
+                if let Some(b) = app.bots.iter_mut().find(|b| b.id == bot_id) {
                     *b = updated;
                 }
-            }
-            Err(e) => {
-                self.error_banner = Some(
-                    self.i18n
-                        .t_fmt(58, &[("code", e.code), ("message", &e.message)]),
-                );
-            }
-        }
+            },
+        );
     }
 
     pub(crate) fn shareable_groups(&self) -> Vec<ChatSummary> {

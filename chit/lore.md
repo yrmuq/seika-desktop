@@ -3,7 +3,10 @@
 ## Required Behavior
 
 - Isolate development shortcuts, settings, caches and sessions under io.github.yrmuq.Seika.Dev. Keep stable data in place.
-- Restore accounts, refresh the workspace and paginate history asynchronously. Ignore out-of-date replies, preserve failed draft saves and persist rotated sessions before fetching unread totals.
+- Run network actions off the UI thread. Merge incoming messages, edits and deletions into pending history pages without restarting the load on each event.
+- Persist rotated sessions before fetching unread totals so a list failure cannot invalidate the saved login.
+- Retain the client UUIDv7 of an unconfirmed send across restarts. Change it when the draft content changes.
+- Preserve unreadable draft files and save new text separately. Keep the current chat open if saving fails.
 
 - Show one bot token on creation or rotation. A missing token prefix means the owner needs to issue a token before using webhooks.
 - Native Linux GUI built on GPUI (`gpui` + `gpui_platform` with `wayland` and `x11` backends) running natively on Wayland without XWayland and natively on X11 without a Wayland compositor.

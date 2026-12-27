@@ -39,6 +39,7 @@ impl SeikaApp {
         if self.selected_chat_id != Some(msg.chat_id) {
             return;
         }
+        self.chat.record_change(&msg, true);
         if let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg.id) {
             if existing
                 .call_history
