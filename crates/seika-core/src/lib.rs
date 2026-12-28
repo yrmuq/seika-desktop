@@ -38,6 +38,31 @@ mod tests {
     }
 
     #[test]
+    fn rose_preserves_saved_appearance_settings() {
+        for (theme, name) in [
+            (ThemePref::RoseWhite, "rose-white"),
+            (ThemePref::RoseBlack, "rose-black"),
+        ] {
+            let config = AppConfig {
+                theme,
+                accent_color: Some("#dbbeed".into()),
+                material_you: true,
+                material_seed: Some("#112233".into()),
+                ..Default::default()
+            };
+            let json = serde_json::to_value(&config).unwrap();
+            assert_eq!(json["theme"], name);
+            let mut restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.theme, theme);
+            assert!(!restored.uses_material_you());
+            restored.theme = ThemePref::System;
+            assert!(restored.uses_material_you());
+            assert_eq!(restored.material_seed, config.material_seed);
+            assert_eq!(restored.accent_color, config.accent_color);
+        }
+    }
+
+    #[test]
     fn i18n_catalog_fallback_and_placeholders() {
         let en = Catalog::parse(
             "\u{feff}; code = en\n; name = English\n1 = Seika = Seika\n58 = Error ({code}): {message} = Error ({code}): {message}\n",

@@ -12,6 +12,24 @@ pub enum ThemePref {
     System,
     Light,
     Dark,
+    #[serde(rename = "rose-white")]
+    RoseWhite,
+    #[serde(rename = "rose-black")]
+    RoseBlack,
+}
+
+impl ThemePref {
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Light | Self::RoseWhite => false,
+            Self::Dark | Self::RoseBlack => true,
+        }
+    }
+
+    pub fn is_rose(self) -> bool {
+        matches!(self, Self::RoseWhite | Self::RoseBlack)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -225,6 +243,10 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn uses_material_you(&self) -> bool {
+        self.material_you && !self.theme.is_rose()
+    }
+
     // Older clients saved 25% steps or a single toggle.
     pub fn suppression_percentages(&self) -> (u8, u8) {
         let legacy = if self.noise_suppression_level > 0 {

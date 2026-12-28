@@ -51,9 +51,7 @@ fn ensure_linux_desktop_icon() {
     let icon_path = icon_dir.join(format!("{APP_ID}.png"));
     let mut updated = false;
     if std::fs::create_dir_all(&icon_dir).is_ok() {
-        let needs_write = std::fs::metadata(&icon_path)
-            .map(|m| m.len() != APP_ICON_PNG.len() as u64)
-            .unwrap_or(true);
+        let needs_write = std::fs::read(&icon_path).as_deref().ok() != Some(APP_ICON_PNG);
         if needs_write && std::fs::write(&icon_path, APP_ICON_PNG).is_ok() {
             updated = true;
         }
@@ -170,9 +168,10 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_decorations: Some(gpui::WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
                     title: Some(APP_NAME.into()),
-                    appears_transparent: false,
+                    appears_transparent: true,
                     traffic_light_position: None,
                 }),
                 icon: icon_clone,

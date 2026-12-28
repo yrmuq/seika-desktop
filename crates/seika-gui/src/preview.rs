@@ -273,9 +273,10 @@ impl SeikaApp {
         let cache = self.previews.images.borrow();
         match cache.get(&key) {
             Some(State::Ready((data, w, h))) => div()
-                .w(px(*w))
-                .max_w_full()
-                .h(px(*h))
+                .w_full()
+                .max_w(px(*w))
+                .max_h(px(*h))
+                .aspect_ratio(*w / *h)
                 .overflow_hidden()
                 .cursor_pointer()
                 .child(
@@ -283,6 +284,7 @@ impl SeikaApp {
                         .absolute()
                         .inset_0()
                         .size_full()
+                        .rounded(px(14.))
                         .object_fit(ObjectFit::Contain),
                 )
                 .on_mouse_down(

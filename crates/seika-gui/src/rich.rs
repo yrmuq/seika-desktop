@@ -600,29 +600,6 @@ fn single_link(rows: &[Line]) -> Option<(&url::Url, &str)> {
     (!style.literal && links.next().is_none()).then_some((url, raw))
 }
 
-fn link_color(bg: Rgba) -> Rgba {
-    let channel = |v: f32| {
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let luminance = |c: Rgba| 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
-    let base = luminance(bg) + 0.05;
-    let light = base < 0.23;
-    let target = if light { rgb(0xffffff) } else { rgb(0x000000) };
-    let mut color = if light { rgb(0x78cdff) } else { rgb(0x0053b0) };
-    for _ in 0..16 {
-        let text = luminance(color) + 0.05;
-        if text.max(base) / text.min(base) >= 4.5 {
-            return color;
-        }
-        color = color.blend(target.opacity(0.2));
-    }
-    target
-}
-
 struct Cached {
     src: String,
     pending: Option<oneshot::Receiver<Vec<Line>>>,
@@ -688,7 +665,8 @@ impl SeikaApp {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .max_w(px(532.));
+            .w_full()
+            .min_w_0();
         let mut rows = Vec::new();
         for (i, line) in lines.iter().enumerate() {
             let key = format!("message-{id}-{i}");
@@ -973,8 +951,14 @@ impl SeikaApp {
                 }
                 if let Some(url) = &style.link {
                     if style.literal {
+                        let back = h.background_color.map(Rgba::from).unwrap_or(bg);
                         h.color = Some(
-                            link_color(h.background_color.map(Rgba::from).unwrap_or(bg)).into(),
+                            crate::theme::readable_tint(
+                                pal.tint,
+                                back,
+                                crate::theme::on_fill(back),
+                            )
+                            .into(),
                         );
                     }
                     actions.push(url.clone());
@@ -1040,8 +1024,9 @@ impl SeikaApp {
                         cx.notify();
                     }),
                 )
-                .max_w(px(532.))
+                .max_w_full()
                 .text_size(px(size))
+                .line_height(px(size * 1.55))
                 .when(!first.quote, |el| {
                     el.pl(px(f32::from(first.indent.min(8)) * 12.))
                 })
@@ -1087,18 +1072,13 @@ impl SeikaApp {
             };
             if let Some(code_text) = raw_code {
                 body = body.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .max_w(px(532.))
-                        .child(block_el)
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(5.))
-                                .right(px(5.))
-                                .child(self.render_copy_button(id, i, code_text, pal, cx)),
-                        ),
+                    div().relative().w_full().min_w_0().child(block_el).child(
+                        div()
+                            .absolute()
+                            .top(px(5.))
+                            .right(px(5.))
+                            .child(self.render_copy_button(id, i, code_text, pal, cx)),
+                    ),
                 );
             } else {
                 body = body.child(block_el);

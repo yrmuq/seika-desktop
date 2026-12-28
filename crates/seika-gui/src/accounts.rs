@@ -258,7 +258,7 @@ impl SeikaApp {
                     .id("add-account")
                     .p(px(8.))
                     .cursor_pointer()
-                    .text_color(pal.accent)
+                    .text_color(pal.tint)
                     .child(self.i18n.t(321).to_string())
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.switch_to(None);

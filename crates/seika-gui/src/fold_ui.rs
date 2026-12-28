@@ -507,7 +507,13 @@ impl SeikaApp {
         let (selected, position) = state;
         let count = labels.len().max(1);
         let h = pal.metrics.get(Metric::TabsHeight);
+        let mut label_size = pal.metrics.get(Metric::Tab);
+        if count == 4 && self.sidebar_width < 252. && label_size == f32::from(Metric::Tab.spec().1)
+        {
+            label_size = 12.;
+        }
         let pill_color = pal.accent;
+        let inactive = readable_tint(pal.muted, pal.tabs, pal.text);
         let pos_clamped = position.clamp(0.0, (count - 1) as f32);
         let cb = std::rc::Rc::new(on_pick);
         let mut row = div().relative().size_full().flex().items_center();
@@ -518,14 +524,16 @@ impl SeikaApp {
                 div()
                     .id(SharedString::from(format!("{id_prefix}-{i}")))
                     .flex_1()
+                    .min_w_0()
+                    .px(px(2.))
                     .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_size(px(pal.metrics.get(Metric::Tab)))
+                    .text_size(px(label_size))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if active { pal.accent_text } else { pal.muted })
+                    .text_color(if active { pal.accent_text } else { inactive })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cb(this, i, cx);
                         cx.notify();
@@ -536,9 +544,11 @@ impl SeikaApp {
         div()
             .w_full()
             .h(px(h))
-            .p(px(4.0))
+            .p(px(3.0))
             .rounded_full()
-            .bg(pal.surface_alt)
+            .border_1()
+            .border_color(pal.tabs_border)
+            .bg(pal.tabs)
             .relative()
             .child(
                 div()
@@ -831,7 +841,7 @@ impl SeikaApp {
                             el.child(
                                 div()
                                     .text_size(px(pal.metrics.get(Metric::SmallButton)))
-                                    .text_color(pal.accent)
+                                    .text_color(pal.tint)
                                     .child(self.i18n.t(353).to_string()),
                             )
                         }),
@@ -1627,7 +1637,7 @@ impl SeikaApp {
                                     .py(px(8.0))
                                     .rounded(px(8.0))
                                     .bg(pal.danger)
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(on_fill(pal.danger))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.apply_chat_action(ids.clone(), "delete", None);

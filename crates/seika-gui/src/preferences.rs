@@ -122,7 +122,7 @@ impl SeikaApp {
         if self.prefs.drag.is_none() || !self.prefs.embedded || self.prefs.dim {
             return;
         }
-        let viewport = window.viewport_size();
+        let viewport = super::titlebar::content_size(window);
         let size = self.settings_size(window, cx);
         let offset = self.prefs.offset;
         if offset.x.abs() * 2. + size.width.min(viewport.width * 0.96) > viewport.width
@@ -136,6 +136,11 @@ impl SeikaApp {
         let requested = self.settings_size(window, cx);
         let bounds = Bounds::new(
             window.bounds().center() - point(requested.width / 2., requested.height / 2.)
+                + point(
+                    px(0.),
+                    (window.viewport_size().height - super::titlebar::content_size(window).height)
+                        / 2.,
+                )
                 + self.prefs.offset,
             requested,
         );

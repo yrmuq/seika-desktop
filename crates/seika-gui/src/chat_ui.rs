@@ -77,7 +77,11 @@ impl SeikaApp {
                             } else {
                                 pal.surface_alt
                             })
-                            .text_color(if code == 89 { rgb(0xffffff) } else { pal.text })
+                            .text_color(if code == 89 {
+                                on_fill(pal.danger)
+                            } else {
+                                pal.text
+                            })
                             .cursor_pointer()
                             .child(self.i18n.t(code).to_owned())
                             .on_click(cx.listener(move |app, _, _, cx| {
@@ -158,11 +162,15 @@ impl SeikaApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .mx(gpui::relative(0.06))
-            .mb(px(16.))
-            .rounded(px(24.))
-            .shadow_sm()
-            .bg(pal.surface);
+            .w_full()
+            .rounded(px(16.))
+            .border_1()
+            .border_color(if self.active_field == ActiveField::MessageDraft {
+                pal.tint
+            } else {
+                pal.divider
+            })
+            .bg(pal.surface_alt);
         if self.chat.away {
             let mut arrow = div()
                 .id("jump-latest")
@@ -229,7 +237,7 @@ impl SeikaApp {
                 text = text
                     .child(
                         div()
-                            .text_color(pal.accent)
+                            .text_color(pal.tint)
                             .truncate()
                             .child(msg.sender_name.clone().unwrap_or_default()),
                     )
@@ -326,8 +334,8 @@ impl SeikaApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .bg(rgb(0xd83345))
-                                .text_color(rgb(0xffffff))
+                                .bg(pal.danger)
+                                .text_color(on_fill(pal.danger))
                                 .cursor_pointer()
                                 .text_size(px(18.))
                                 .child("×")
@@ -424,7 +432,19 @@ impl SeikaApp {
             }
             panel = panel.child(tray);
         }
-        panel.child(self.render_composer(pal, cx))
+        div()
+            .w_full()
+            .flex()
+            .flex_shrink_0()
+            .justify_center()
+            .pb(px(16.))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(FEED_WIDTH))
+                    .px(px(20.))
+                    .child(panel.child(self.render_composer(pal, cx))),
+            )
     }
     pub(super) fn photo_tile(
         &self,

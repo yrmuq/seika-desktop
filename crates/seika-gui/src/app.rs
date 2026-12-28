@@ -268,9 +268,12 @@ pub(crate) mod hardware;
 pub(crate) mod motion;
 #[path = "preferences.rs"]
 mod preferences;
+#[path = "titlebar.rs"]
+mod titlebar;
 type Completion = Box<dyn FnOnce(&mut SeikaApp) + Send>;
 
 pub struct SeikaApp {
+    title_drag: Option<Point<Pixels>>,
     background_jobs: Vec<oneshot::Receiver<Completion>>,
     pending_actions: HashSet<(&'static str, Uuid)>,
     workspace_pending: bool,
@@ -555,6 +558,7 @@ impl SeikaApp {
         cx.on_release(|app, _| app.save_chat()).detach();
         let saved_material_seed = config.material_seed.as_deref().and_then(parse_hex_rgb);
         let app_init = Self {
+            title_drag: None,
             fold: motion::FoldUi::default(),
             phone: Default::default(),
             activity: Default::default(),
@@ -864,7 +868,8 @@ impl SeikaApp {
         let mut changed = media_loaded | self.poll_background();
         let dark = self.effective_dark(self.last_system_dark);
         let (mat_changed, uploaded_seed) =
-            self.material.poll(self.config.material_you, dark, &self.rt);
+            self.material
+                .poll(self.config.uses_material_you(), dark, &self.rt);
         if let Some(seed) = uploaded_seed {
             self.config.material_seed = Some(format_hex_rgb(seed));
             let _ = self.config.save();
@@ -1549,15 +1554,11 @@ impl SeikaApp {
     }
 
     pub(crate) fn effective_dark(&self, system_dark: bool) -> bool {
-        match self.config.theme {
-            ThemePref::Dark => true,
-            ThemePref::Light => false,
-            ThemePref::System => system_dark,
-        }
+        self.config.theme.is_dark(system_dark)
     }
 
     pub(crate) fn resolve_palette(&self, system_dark: bool) -> Palette {
-        let material_seed = if self.config.material_you {
+        let material_seed = if self.config.uses_material_you() {
             Some(
                 self.material
                     .active_seed
@@ -1583,9 +1584,11 @@ impl SeikaApp {
     pub(crate) fn set_theme(&mut self, pref: ThemePref, system_dark: bool) {
         self.config.theme = pref;
         let _ = self.config.save();
-        if self.config.material_you {
+        if self.config.uses_material_you() {
             self.material.invalidate_probe();
         }
+        self.active_field = ActiveField::None;
+        self.color_picker_target = None;
         self.refresh_theme_inputs(system_dark);
     }
 
@@ -1660,6 +1663,8 @@ impl SeikaApp {
             self.material.invalidate_probe();
             let dark = self.effective_dark(self.last_system_dark);
             let _ = self.material.poll(true, dark, &self.rt);
+        } else {
+            self.refresh_theme_inputs(self.last_system_dark);
         }
         let _ = self.config.save();
     }
@@ -1670,16 +1675,16 @@ impl SeikaApp {
 
     fn refresh_theme_inputs(&mut self, system_dark: bool) {
         let pal = self.resolve_palette(system_dark);
-        if self.config.accent_color.is_none() {
+        if self.active_field != ActiveField::ColorAccentHex {
             self.accent_hex_input = format_hex_rgb(pal.accent_hex);
         }
-        if self.config.bubble_out_color.is_none() {
+        if self.active_field != ActiveField::ColorBubbleOutHex {
             self.bubble_out_hex_input = format_hex_rgb(pal.bubble_out_hex);
         }
-        if self.config.bubble_in_color.is_none() {
+        if self.active_field != ActiveField::ColorBubbleInHex {
             self.bubble_in_hex_input = format_hex_rgb(pal.bubble_in_hex);
         }
-        if self.config.attachment_color.is_none() {
+        if self.active_field != ActiveField::ColorAttachmentHex {
             self.attachment_hex_input = format_hex_rgb(pal.attachment_hex);
         }
     }
@@ -5526,7 +5531,7 @@ impl Render for SeikaApp {
         }
         self.display_bounds = window.display(cx).map(|d| d.visible_bounds());
         if self.prefs.embedded && self.prefs.drag.is_none() {
-            let view = window.viewport_size();
+            let view = titlebar::content_size(window);
             let size = self.settings_size(window, cx);
             let dx = (view.width - size.width.min(view.width * 0.96)) / 2.;
             let dy = (view.height - size.height.min(view.height * 0.94)) / 2.;
@@ -5534,6 +5539,7 @@ impl Render for SeikaApp {
             self.prefs.offset.y = self.prefs.offset.y.clamp(-dy, dy);
         }
         if !window.is_window_active() {
+            self.title_drag = None;
             if self.prefs.embedded {
                 self.prefs.repeat = None;
                 self.prefs.drag = None;
@@ -5578,6 +5584,16 @@ impl SeikaApp {
         let view = cx.entity();
         let focus_handle = self.focus_handle.clone();
         let drag = cx.listener(move |app, ev: &MouseMoveEvent, window, cx| {
+            if !settings && let Some(start) = app.title_drag {
+                let delta = ev.position - start;
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    app.title_drag = None;
+                } else if delta.x.abs() + delta.y.abs() >= px(3.) {
+                    app.title_drag = None;
+                    window.start_window_move();
+                }
+                return;
+            }
             if app.prefs.drag.is_some() {
                 app.move_settings(ev, window, cx);
                 return;
@@ -5585,11 +5601,13 @@ impl SeikaApp {
             app.handle_mouse_move(ev, cx)
         });
         let release = cx.listener(|app, ev: &MouseUpEvent, window, cx| {
+            app.title_drag = None;
             app.release_settings(window, cx);
             app.handle_mouse_up(ev, cx);
         });
 
-        div()
+        let root = div()
+            .relative()
             .size_full()
             .bg(pal.bg)
             .text_color(pal.text)
@@ -5627,8 +5645,26 @@ impl SeikaApp {
                 )
                 .absolute()
                 .size_0(),
-            )
-            .child(body)
+            );
+        if !settings && let Some(tiling) = titlebar::client_frame(window) {
+            root.flex()
+                .flex_col()
+                .child(self.titlebar(pal, window, cx))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(body),
+                )
+                .when(window.is_resizable() && !window.is_maximized(), |root| {
+                    titlebar::resize_handles(root, tiling)
+                })
+        } else {
+            root.child(body)
+        }
     }
 }
 

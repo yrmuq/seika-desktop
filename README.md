@@ -27,7 +27,8 @@ Seika Desktop is a native Linux client built in Rust with GPUI (`gpui` + `gpui_p
 - **Hardware-Accelerated Screen Sharing:** Four quality/FPS presets (`Low`, `Medium`, `High`, `Original`) backed by Wayland XDG Portal + PipeWire DMA-BUF zero-copy and X11 capture with AMD/Intel VA-API, NVIDIA NVENC, and Intel QSV encoders (AV1, HEVC, H.264).
 - **Studio-Grade Audio:** 48 kHz stereo Opus up to 510 kbps over PipeWire with optional noise suppression.
 - **Domain-Agnostic Server Connection:** Point the client at a new `SEIKA_DOMAIN` at any time without losing server history, bots, or TOTP 2FA.
-- **Full Seika Protocol Support:** Mandatory TOTP authentication, invite-only or open registration, owner-managed and communist voting groups, interactive bot buttons, and live Light/Dark/System themes with English and Russian localization.
+- **Full Seika Protocol Support:** Mandatory TOTP authentication, invite-only or open registration, owner-managed and communist voting groups, interactive bot buttons, and English and Russian localization.
+- **Appearance:** Choose Light, graphite Dark, System, Rose White or Rose Black. The title bar follows the active palette on desktops that support app-drawn window frames. Switching back from a Rose theme restores your previous Material You or manual colors.
 
 ---
 
