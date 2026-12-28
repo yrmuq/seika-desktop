@@ -450,7 +450,6 @@ impl SeikaApp {
                 include_bytes!("../../../assets/icons/shapes.svg"),
             ));
         }
-        let mut title = String::new();
         let mut tabs = div()
             .id("settings-tabs")
             .flex_1()
@@ -488,9 +487,6 @@ impl SeikaApp {
             } else {
                 self.i18n.t(key).to_string()
             };
-            if selected {
-                title = name.clone();
-            }
             if page == Notifications {
                 tabs = tabs.child(div().my(px(11.)).h(px(1.)).bg(pal.divider));
             }
@@ -606,23 +602,7 @@ impl SeikaApp {
                         app.handle_settings_wheel(ev, cx);
                         cx.stop_propagation();
                     }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .max_w(px(798.))
-                            .child(
-                                div()
-                                    .h(px(85.))
-                                    .pr(px(48.))
-                                    .truncate()
-                                    .pt(px(31.))
-                                    .text_size(px(27.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(title),
-                            )
-                            .child(body),
-                    ),
+                    .child(div().flex_1().min_w_0().max_w(px(798.)).child(body)),
             );
         div()
             .flex()
@@ -630,85 +610,25 @@ impl SeikaApp {
             .min_h_0()
             .text_color(pal.text)
             .child(nav)
-            .child(page)
-    }
-
-    pub(super) fn appearance_preview(&self, pal: Palette) -> Div {
-        let wide = self.settings_content_width() > 460.;
-        let time = |text: &str, color: Rgba| {
-            div()
-                .text_size(px(11.))
-                .text_color(color)
-                .child(text.to_owned())
-        };
-        div()
-            .relative()
-            .w_full()
-            .rounded(px(11.))
-            .overflow_hidden()
-            .bg(pal.soft)
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(16.))
-            .mb(px(16.))
-            .text_size(px(14.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(landscape(pal))
             .child(
-                div().flex().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .p(px(10.))
-                        .rounded(px(12.))
-                        .bg(pal.bubble_in)
-                        .text_color(pal.bubble_in_text)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .h(px(49.))
-                                .px(px(10.))
-                                .rounded(px(8.))
-                                .bg(pal.attachment_bg)
-                                .child(chat_icon!("file", 19., pal.attachment_text))
-                                .child(
-                                    div()
-                                        .text_color(pal.attachment_text)
-                                        .child(self.i18n.t(421).to_owned())
-                                        .child(time(self.i18n.t(424), pal.attachment_muted)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(self.i18n.t(422).to_owned())
-                                .when(wide, |d| d.child(time("16:32", pal.bubble_in_muted))),
-                        ),
-                ),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .px(px(14.))
-                        .min_h(px(40.))
-                        .rounded(px(12.))
-                        .bg(pal.bubble_out)
-                        .text_color(pal.bubble_out_text)
-                        .child(self.i18n.t(423).to_owned())
-                        .when(wide, |d| {
-                            d.child(time("16:33", pal.bubble_out_text))
-                                .child(chat_icon!("check-check", 15., pal.bubble_out_text))
-                        }),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(62.))
+                            .flex_shrink_0()
+                            .cursor_move()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, ev: &MouseDownEvent, _, _| {
+                                    app.prefs.drag = Some(ev.position)
+                                }),
+                            ),
+                    )
+                    .child(page),
             )
     }
 
@@ -726,19 +646,12 @@ impl SeikaApp {
         } else {
             3
         };
-        let mut cards = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .py(px(8.))
-            .border_t_1()
-            .border_color(pal.divider)
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.i18n.t(47).to_string()),
-            );
+        let mut cards = div().flex().flex_col().gap(px(8.)).pb(px(12.)).child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.i18n.t(47).to_string()),
+        );
         let dark = Palette::resolve(Dark, true, CustomColors::default());
         for row in options.chunks(columns) {
             let mut line = div().flex().gap(px(9.));

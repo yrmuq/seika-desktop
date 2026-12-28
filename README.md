@@ -45,6 +45,7 @@ Seika Desktop is a native Linux client built in Rust with GPUI (`gpui` + `gpui_p
 | Voice waveform | Click or drag to seek. Toggle pause with the play button or select 1×, 1.5× or 2× playback. |
 | My Account → Settings | Open a separate window. Close it with the top-right button or `Escape`. |
 | Appearance → Reset colors | Restore the four manual colors without changing the theme. |
+| Mute a conversation | Move it below the other chats in its category. Muted chats stay ordered by latest message. |
 | Right-click a conversation | Open its chat menu. |
 | Paperclip | Toggle the menu for files and available groups or bots. |
 | `Ctrl+K` | Focus the search field above the chat list. |

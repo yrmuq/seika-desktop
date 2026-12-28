@@ -27,6 +27,18 @@ use crate::theme::{Palette, avatar_color_for, hsv_to_rgb_u32, on_fill, readable_
 
 const FEED_WIDTH: f32 = 945.;
 
+fn sort_chats(chats: &mut [&ChatSummary], now: i64) {
+    use std::cmp::Reverse;
+    chats.sort_by_key(|chat| {
+        let muted = chat.muted_at(now);
+        (
+            muted,
+            !muted && !chat.has_unread(),
+            Reverse(chat.last_message_at),
+        )
+    });
+}
+
 macro_rules! chat_icon {
     ($name:literal, $side:expr, $color:expr) => {
         gpui::svg()
@@ -40,6 +52,10 @@ macro_rules! chat_icon {
             .text_color($color)
     };
 }
+
+#[path = "feed.rs"]
+mod feed;
+use feed::ReadingPosition;
 
 #[path = "appearance.rs"]
 mod appearance;
@@ -108,9 +124,15 @@ impl SeikaApp {
         }
     }
 
-    fn blur_chat(&self) -> bool {
+    fn settings_in_front(&self) -> bool {
+        self.prefs.open && (self.prefs.focused || !self.main_window_active)
+    }
+
+    pub(crate) fn blur_chat(&self) -> bool {
         // Keep live video and incoming call controls current instead of freezing a call frame.
-        (self.fold.directory_open || self.active_modal == Some(ActiveModal::Profile))
+        (self.fold.directory_open
+            || self.active_modal == Some(ActiveModal::Profile)
+            || self.settings_in_front())
             && self.active_call.is_none()
             && self.incoming_call.is_none()
     }
@@ -298,6 +320,15 @@ impl SeikaApp {
         }
         if self.chat.gallery.is_some() {
             root = root.child(self.gallery_overlay(cx).rounded_b(px(pal.window_radius)));
+        }
+        if self.settings_in_front() && self.active_modal.is_none() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_b(px(pal.window_radius))
+                    .bg(pal.modal_backdrop.opacity(self.prefs.popup.frame().1)),
+            );
         }
         if let Some(modal) = self.active_modal
             && modal != ActiveModal::PeerProfile
@@ -606,6 +637,7 @@ impl SeikaApp {
                 cx.stop_propagation();
             }));
 
+        let now = Utc::now().timestamp();
         if active_cat != "All" {
             list_inner = list_inner.pt(px(12.));
             let mut filtered: Vec<&ChatSummary> = self
@@ -613,45 +645,31 @@ impl SeikaApp {
                 .iter()
                 .filter(|c| crate::app::motion::chat_category(c) == active_cat && matches_query(c))
                 .collect();
-            filtered.sort_by_key(|c| {
-                (
-                    std::cmp::Reverse(c.has_unread()),
-                    std::cmp::Reverse(c.last_message_at),
-                )
-            });
+            sort_chats(&mut filtered, now);
             for chat in filtered {
                 list_inner = list_inner.child(self.render_chat_row(chat, pal, cx));
             }
         } else {
-            let sort_chats = |list: &mut Vec<&ChatSummary>| {
-                list.sort_by_key(|c| {
-                    (
-                        std::cmp::Reverse(c.has_unread()),
-                        std::cmp::Reverse(c.last_message_at),
-                    )
-                });
-            };
-
             let mut groups: Vec<&ChatSummary> = self
                 .chats
                 .iter()
                 .filter(|c| c.kind == "group" && matches_query(c))
                 .collect();
-            sort_chats(&mut groups);
+            sort_chats(&mut groups, now);
 
             let mut people: Vec<&ChatSummary> = self
                 .chats
                 .iter()
                 .filter(|c| c.kind == "direct" && !c.is_bot_dm && matches_query(c))
                 .collect();
-            sort_chats(&mut people);
+            sort_chats(&mut people, now);
 
             let mut bots: Vec<&ChatSummary> = self
                 .chats
                 .iter()
                 .filter(|c| c.is_bot_dm && matches_query(c))
                 .collect();
-            sort_chats(&mut bots);
+            sort_chats(&mut bots, now);
 
             if !groups.is_empty() {
                 let total_unread: i64 = groups.iter().map(|c| c.unread_total()).sum();
@@ -2895,10 +2913,20 @@ impl SeikaApp {
         let my_id = self.session.as_ref().map(|s| s.user.id);
         let is_group = chat.kind == "group";
 
+        let scroll = &self.messages_scroll_handle;
+        let blur = self.blur_chat();
+        // Background samples have slightly different bounds. Never write those into the live feed.
+        let handle = if blur {
+            let copy = gpui::ScrollHandle::new();
+            copy.set_offset(scroll.offset());
+            copy
+        } else {
+            scroll.clone()
+        };
         let mut feed = div()
             .id("messages-scroll-feed")
             .font_family("Inter")
-            .track_scroll(&self.messages_scroll_handle)
+            .track_scroll(&handle)
             .relative()
             .flex_1()
             .min_h_0()
@@ -2911,32 +2939,21 @@ impl SeikaApp {
                 this.handle_messages_wheel(ev, cx);
             }));
 
-        if let Some(drag) = self.sidebar_drag {
-            if let Some((row, offset)) = drag.top {
-                // Place the same partial row at the top in the new layout, before painting.
-                self.messages_scroll_handle.scroll_to_top_of_item(row);
-                feed = feed.mt(offset);
-            } else {
-                self.messages_scroll_handle.scroll_to_bottom();
-            }
-        }
-        if self.chat.restore && self.chat.last_position.is_none() {
-            feed = feed.opacity(0.0);
-        }
-
         if self.messages.is_empty() {
-            feed = feed.child(
-                div().flex_1().flex().items_center().justify_center().child(
-                    div()
-                        .px(px(16.0))
-                        .py(px(8.0))
-                        .rounded(px(16.0))
-                        .bg(pal.surface)
-                        .text_color(pal.muted)
-                        .text_size(px(pal.metrics.get(Metric::Empty)))
-                        .child(self.i18n.t(68).to_string()),
-                ),
-            );
+            feed = feed.when(!self.chat.loading, |f| {
+                f.child(
+                    div().flex_1().flex().items_center().justify_center().child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(8.0))
+                            .rounded(px(16.0))
+                            .bg(pal.surface)
+                            .text_color(pal.muted)
+                            .text_size(px(pal.metrics.get(Metric::Empty)))
+                            .child(self.i18n.t(68).to_string()),
+                    ),
+                )
+            });
             return div()
                 .flex_1()
                 .min_h_0()
@@ -2956,13 +2973,33 @@ impl SeikaApp {
         let mut previous_day = None;
         let side = pal.metrics.get(Metric::MessageAvatar);
         let available = self.chat_width().min(FEED_WIDTH) - 2. * self.feed_padding();
-        let show_face = available >= 360. + side;
+        let show_face = is_group && available >= 360. + side;
         let limit = (available - if show_face { side + 10. } else { 0. })
             .min(available * 0.86)
             .clamp(0., 620.);
         self.chat.rows.borrow_mut().clear();
-        let scroll = &self.messages_scroll_handle;
-        let visible = (self.blur_chat() && msg_query.is_empty() && !self.chat.restore)
+        let position = if let Some(drag) = self.sidebar_drag {
+            if let Some((row, offset)) = drag.top {
+                handle.scroll_to_top_of_item(row);
+                feed = feed.mt(offset);
+            } else {
+                handle.scroll_to_bottom();
+            }
+            None
+        } else if msg_query.is_empty()
+            && !self.chat.animating
+            && !self.fold.messages_bounce.active()
+        {
+            if let Some(anchor) = self.reading_position() {
+                Some(ReadingPosition::new(anchor))
+            } else {
+                handle.scroll_to_bottom();
+                None
+            }
+        } else {
+            None
+        };
+        let visible = (blur && msg_query.is_empty() && !self.chat.restore)
             .then(|| scroll.top_item().saturating_sub(1)..=scroll.bottom_item() + 1);
         for (index, msg) in self.messages.iter().enumerate() {
             if visible
@@ -3051,7 +3088,9 @@ impl SeikaApp {
                 } else if !history.active && !outgoing {
                     details.push_str(&format!(" · {} {}", self.i18n.t(247), duration(wait)));
                 }
-                feed = feed.child(
+                feed = feed.child(ReadingPosition::row(
+                    position.as_ref(),
+                    index,
                     row.child(
                         div().w_full().flex().justify_center().child(
                             div()
@@ -3088,7 +3127,7 @@ impl SeikaApp {
                                 ),
                         ),
                     ),
-                );
+                ));
                 continue;
             }
             let is_mine = msg.sender_user_id.is_some() && msg.sender_user_id == my_id;
@@ -3300,16 +3339,7 @@ impl SeikaApp {
             let legacy_caption = matches!(msg.attachments.as_slice(), [file]
                 if msg.body.strip_prefix("Uploaded ") == Some(file.filename.as_str()));
             let caption = !legacy_caption && !msg.body.trim().is_empty();
-            let image = msg
-                .image_file
-                .map(crate::preview::Source::File)
-                .or_else(|| {
-                    msg.image_url
-                        .as_deref()
-                        .map(str::trim)
-                        .and_then(crate::preview::web_url)
-                        .map(crate::preview::Source::External)
-                });
+            let image = crate::preview::poster(msg);
             let has_image = image.is_some();
             let title_only = title.is_some()
                 && !caption
@@ -3536,48 +3566,6 @@ impl SeikaApp {
                 stack = stack.child(col);
             }
 
-            let face = if is_mine {
-                self.my_avatar_image.as_ref()
-            } else {
-                msg.sender_user_id
-                    .and_then(|id| self.activity.avatars.get(&id))
-                    .or_else(|| msg.sender_bot_id.and_then(|id| self.bot_avatars.get(&id)))
-            };
-            let avatar = if let Some(avatar) = face {
-                img(avatar.for_size(side))
-                    .size(px(side))
-                    .rounded_full()
-                    .object_fit(ObjectFit::Cover)
-                    .flex_shrink_0()
-                    .into_any_element()
-            } else {
-                render_avatar_circle(sender, side, false, is_bot, pal).into_any_element()
-            };
-            let online = !is_mine
-                && !is_bot
-                && msg.sender_user_id.is_some_and(|id| {
-                    chat.members
-                        .iter()
-                        .any(|member| member.user_id == id && member.online)
-                });
-            let avatar = div()
-                .relative()
-                .flex_shrink_0()
-                .size(px(side))
-                .child(avatar)
-                .when(online, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .bottom(px(-1.))
-                            .right(px(-1.))
-                            .size(px(13.))
-                            .rounded_full()
-                            .bg(pal.success)
-                            .border_2()
-                            .border_color(pal.chat_bg),
-                    )
-                });
             let message = div()
                 .w_full()
                 .min_w_0()
@@ -3585,7 +3573,51 @@ impl SeikaApp {
                 .items_start()
                 .gap(px(10.))
                 .when(is_mine, |d| d.flex_row_reverse())
-                .when(show_face, |d| d.child(avatar))
+                .when(show_face, |d| {
+                    let face = if is_mine {
+                        self.my_avatar_image.as_ref()
+                    } else {
+                        msg.sender_user_id
+                            .and_then(|id| self.activity.avatars.get(&id))
+                            .or_else(|| msg.sender_bot_id.and_then(|id| self.bot_avatars.get(&id)))
+                    };
+                    let avatar = if let Some(avatar) = face {
+                        img(avatar.for_size(side))
+                            .size(px(side))
+                            .rounded_full()
+                            .object_fit(ObjectFit::Cover)
+                            .flex_shrink_0()
+                            .into_any_element()
+                    } else {
+                        render_avatar_circle(sender, side, false, is_bot, pal).into_any_element()
+                    };
+                    let online = !is_mine
+                        && !is_bot
+                        && msg.sender_user_id.is_some_and(|id| {
+                            chat.members
+                                .iter()
+                                .any(|member| member.user_id == id && member.online)
+                        });
+                    let avatar = div()
+                        .relative()
+                        .flex_shrink_0()
+                        .size(px(side))
+                        .child(avatar)
+                        .when(online, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(-1.))
+                                    .right(px(-1.))
+                                    .size(px(13.))
+                                    .rounded_full()
+                                    .bg(pal.success)
+                                    .border_2()
+                                    .border_color(pal.chat_bg),
+                            )
+                        });
+                    d.child(avatar)
+                })
                 .child(stack.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |app, e: &MouseDownEvent, _, cx| {
@@ -3598,7 +3630,11 @@ impl SeikaApp {
                         cx.notify();
                     }),
                 ));
-            feed = feed.child(row.child(message));
+            feed = feed.child(ReadingPosition::row(
+                position.as_ref(),
+                index,
+                row.child(message),
+            ));
         }
 
         div()
@@ -3608,6 +3644,7 @@ impl SeikaApp {
             .relative()
             .flex()
             .flex_col()
+            .when_some(position, |view, pos| view.child(pos.before_feed(handle)))
             .child(feed)
             .when(previous_day.is_none() && !msg_query.is_empty(), |view| {
                 view.child(
@@ -6924,7 +6961,6 @@ impl SeikaApp {
         let mut rows = div()
             .flex()
             .flex_col()
-            .child(self.appearance_preview(pal))
             .child(self.theme_choices(pal, cx))
             .child(self.preview_choices(pal, cx));
         if self.config.theme.is_rose() {
@@ -8565,6 +8601,36 @@ fn format_bytes(bytes: i64) -> String {
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+    #[test]
+    fn muted_chats_come_last_by_time_even_with_manual_unread() {
+        let chat = |hour, mute, unread, manual| {
+            serde_json::from_value::<ChatSummary>(serde_json::json!({
+                "id": uuid::Uuid::nil(), "kind":"direct","governance_mode":"owner",
+                "last_message_at": format!("2026-12-28T{hour:02}:00:00Z"),
+                "muted_until":mute, "unread_count":unread, "manual_unread":manual
+            }))
+            .unwrap()
+        };
+        let rows = [
+            chat(5, -1, 2, false),
+            chat(6, 101, 0, false),
+            chat(1, 0, 1, false),
+            chat(3, 100, 0, true),
+            chat(4, -1, 0, true),
+            chat(2, 0, 0, false),
+        ];
+        let mut list = rows.iter().collect::<Vec<_>>();
+        sort_chats(&mut list, 100);
+        let hours = |l: &[&ChatSummary]| {
+            l.iter()
+                .map(|c| c.last_message_at.unwrap().format("%H").to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hours(&list), ["03", "01", "02", "06", "05", "04"]);
+        sort_chats(&mut list, 101);
+        assert_eq!(hours(&list), ["03", "01", "06", "02", "05", "04"]);
+    }
+
     #[test]
     fn keeps_file_suffix_and_whole_graphemes() {
         for name in [

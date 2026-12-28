@@ -6,6 +6,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, div, img, px,
 };
 use seika_core::client::SeikaClient;
+use seika_core::models::ChatMessage;
 use tokio::sync::oneshot;
 use url::Url;
 use uuid::Uuid;
@@ -86,13 +87,82 @@ pub(crate) async fn external(mut url: Url) -> Option<reqwest::Response> {
     None
 }
 
-async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
-    const MAX: usize = 16 * 1024 * 1024;
-    let cache_slot = match &source {
+fn cache_slot(source: &Source) -> Option<(&'static str, String)> {
+    match source {
         Source::File(id) => Some(("files", id.to_string())),
         Source::External(url) => Some(("external", url.as_str().to_owned())),
         Source::Local(_) => None,
-    };
+    }
+}
+
+fn display_size(w: u32, h: u32) -> (f32, f32) {
+    let scale = (w as f32 / 440.).max(h as f32 / 300.).max(1.);
+    (w as f32 / scale, h as f32 / scale)
+}
+
+pub(crate) fn poster(msg: &ChatMessage) -> Option<Source> {
+    msg.image_file.map(Source::File).or_else(|| {
+        msg.image_url
+            .as_deref()
+            .and_then(|url| web_url(url.trim()))
+            .map(Source::External)
+    })
+}
+
+pub(crate) async fn initial_sizes(
+    rows: &[ChatMessage],
+    anchor: Option<Uuid>,
+    external: bool,
+) -> HashMap<Source, (f32, f32)> {
+    // Limit disk work to the vicinity of the restored viewport, even with a long history.
+    const VISIBLE_ROWS: usize = 18;
+    const MAX_HEADERS: usize = 24;
+    let start = anchor.map_or_else(
+        || rows.len().saturating_sub(VISIBLE_ROWS),
+        |id| rows.partition_point(|m| m.id < id).saturating_sub(1),
+    );
+    let sources = rows
+        .iter()
+        .skip(start)
+        .take(VISIBLE_ROWS)
+        .flat_map(|msg| {
+            let poster = poster(msg).filter(|s| external || !matches!(s, Source::External(_)));
+            poster.into_iter().chain(
+                msg.attachments
+                    .iter()
+                    .filter(|file| {
+                        file.content_type.starts_with("image/")
+                            || crate::app::chat::is_photo(&file.filename)
+                    })
+                    .map(|file| Source::File(file.id)),
+            )
+        })
+        .take(MAX_HEADERS)
+        .collect::<Vec<_>>();
+    if sources.is_empty() {
+        return HashMap::new();
+    }
+    tokio::task::spawn_blocking(move || cached_sizes(sources))
+        .await
+        .unwrap_or_default()
+}
+
+fn cached_sizes(sources: Vec<Source>) -> HashMap<Source, (f32, f32)> {
+    sources
+        .into_iter()
+        .filter_map(|source| {
+            let (bucket, key) = cache_slot(&source)?;
+            let (w @ 1..=8192, h @ 1..=8192) = crate::cache::image_dimensions(bucket, &key)? else {
+                return None;
+            };
+            Some((source, display_size(w, h)))
+        })
+        .collect()
+}
+
+async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
+    const MAX: usize = 16 * 1024 * 1024;
+    let cache_slot = cache_slot(&source);
     if let Some((bucket, key)) = &cache_slot {
         let bucket = *bucket;
         let key = key.clone();
@@ -158,16 +228,10 @@ pub(crate) fn decode_image(bytes: Vec<u8>, full: bool, icon: bool) -> Option<Pre
     limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits);
     let picture = reader.decode().ok()?;
-    let scale = (picture.width() as f32 / 440.)
-        .max(picture.height() as f32 / 300.)
-        .max(1.);
-    let (w, h) = (
-        picture.width() as f32 / scale,
-        picture.height() as f32 / scale,
-    );
+    let (w, h) = display_size(picture.width(), picture.height());
     let mut rgba = if icon {
         picture.thumbnail(48, 48).to_rgba8()
-    } else if !full && scale > 1. {
+    } else if !full && (picture.width() > 440 || picture.height() > 300) {
         picture.thumbnail(660, 450).to_rgba8()
     } else {
         picture.into_rgba8()
@@ -251,12 +315,42 @@ impl SeikaApp {
         });
     }
 
+    pub(crate) fn image_loading(&self, source: &Source) -> bool {
+        matches!(
+            self.previews.images.borrow().get(source),
+            Some(State::Loading(_))
+        )
+    }
+
     pub(crate) fn image_ready(&self, source: Source) -> Option<Preview> {
         self.fetch_preview(source.clone());
         match self.previews.images.borrow().get(&source) {
             Some(State::Ready(data)) => Some(data.clone()),
             _ => None,
         }
+    }
+
+    pub(crate) fn reserved_preview(&self, source: &Source, attachment: bool) -> Option<Div> {
+        let &(w, h) = self.chat.preview_sizes.get(source)?;
+        let (w, h, _) = self.preview_frame(w, h);
+        let (w, h) = if attachment {
+            (w.max(126.), h.max(56.))
+        } else {
+            (w, h)
+        };
+        Some(
+            div()
+                .w(px(w))
+                .max_w_full()
+                .max_h(px(h))
+                .aspect_ratio(w / h)
+                .rounded(px(14.))
+                .bg(rgba(0x8080801c))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child("…"),
+        )
     }
 
     pub(crate) fn preview_frame(&self, width: f32, height: f32) -> (f32, f32, ObjectFit) {
@@ -310,7 +404,9 @@ impl SeikaApp {
                         }),
                     )
             }
-            Some(State::Loading(_)) => div().child("…"),
+            Some(State::Loading(_)) => self
+                .reserved_preview(&key, false)
+                .unwrap_or_else(|| div().child("…")),
             None if !automatic && cache.len() < 128 => div().child(
                 div()
                     .id(SharedString::from(id))
@@ -521,6 +617,13 @@ impl SeikaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reserve_the_decoded_photo_size_without_upscaling() {
+        assert_eq!(display_size(64, 32), (64., 32.));
+        assert_eq!(display_size(880, 480), (440., 240.));
+        assert_eq!(display_size(320, 600), (160., 300.));
+    }
+
     #[test]
     fn restrict_untrusted_sources() {
         for value in [

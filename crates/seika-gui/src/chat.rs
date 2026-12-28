@@ -281,7 +281,8 @@ pub(crate) struct ChatUi {
     pub last_position: Option<Pixels>,
     last_save: Option<Instant>,
     dirty: bool,
-    pub(super) loading: bool,
+    pub(crate) loading: bool,
+    pub(crate) preview_sizes: HashMap<Source, (f32, f32)>,
     changes: HistoryChanges,
     refresh_after_load: bool,
     retry_history: Option<Instant>,
@@ -888,10 +889,18 @@ impl SeikaApp {
         self.history_cancel = Some(cancel);
         self.chat.loading = true;
         self.chat.changes = HistoryChanges::default();
+        let initial = self.messages.is_empty();
+        let anchor = self.chat.anchor.map(|a| a.id);
+        let external = self.config.external_images;
         self.background(async move {
             let result = tokio::select! {
                 _ = rx => None,
                 res = history_window(client,id,before,target) => Some(res),
+            };
+            let sizes = if initial && let Some(Ok((rows, _))) = &result {
+                Some(crate::preview::initial_sizes(rows, anchor, external).await)
+            } else {
+                None
             };
             move |app: &mut Self| {
                 let Some(result) = result else { return };
@@ -916,8 +925,13 @@ impl SeikaApp {
                     rows.append(&mut app.messages);
                 }
                 changes.merge(&mut rows);
+                if let Some(sizes) = sizes {
+                    app.chat.preview_sizes = sizes;
+                }
                 app.messages = rows;
                 app.chat.more = more;
+                // Never use measurements from the old page to read or position the new one.
+                app.messages_scroll_handle = ScrollHandle::new();
                 app.chat.restore = !app.messages.is_empty();
                 app.fold.messages_bounce.reset();
                 app.chat.last_position = None;
@@ -925,9 +939,6 @@ impl SeikaApp {
                     app.highlight_message(to)
                 } else if before.is_none() {
                     app.chat.away = app.chat.anchor.is_some();
-                    if app.chat.anchor.is_none() {
-                        app.messages_scroll_handle.scroll_to_bottom()
-                    }
                 }
                 if refresh && let Some(client) = app.client.clone() {
                     app.reload_messages(&client, id);
@@ -974,9 +985,19 @@ impl SeikaApp {
         self.chat.restore = true;
         self.messages_scroll_handle.scroll_to_bottom();
     }
+    pub(crate) fn reading_position(&self) -> Option<(usize, Pixels)> {
+        let anchor = self.chat.anchor?;
+        let ix = self
+            .messages
+            .partition_point(|m| m.id < anchor.id)
+            .min(self.messages.len().checked_sub(1)?);
+        Some((ix, px(anchor.offset)))
+    }
+
     pub(super) fn visible_end(&self) -> Option<usize> {
         let h = &self.messages_scroll_handle;
         if self.chat.restore
+            || !self.fold.message_search.trim().is_empty()
             || self.chat.animating
             || self.chat.gallery.is_some()
             || h.bounds().size.height <= px(0.)
@@ -1018,7 +1039,10 @@ impl SeikaApp {
             self.chat.highlight = None;
             dirty = true;
         }
-        if self.sidebar_drag.is_some() {
+        if self.sidebar_drag.is_some()
+            || !self.fold.message_search.trim().is_empty()
+            || self.blur_chat()
+        {
             return dirty;
         }
         if self.selected_chat_id.is_none() || self.messages.is_empty() || self.call_fullscreen {
@@ -1029,8 +1053,7 @@ impl SeikaApp {
             return dirty;
         }
         let h = self.messages_scroll_handle.clone();
-        if h.bounds_for_item(self.messages.len() - 1).is_none() || h.bounds().size.height <= px(0.)
-        {
+        if h.children_count() != self.messages.len() || h.bounds().size.height <= px(0.) {
             return dirty;
         }
         let y = h.offset().y;
@@ -1077,27 +1100,7 @@ impl SeikaApp {
             .chat
             .last_position
             .is_some_and(|prev| (prev - y).abs() > px(0.5));
-        if self.chat.restore || !moved {
-            let dest = if let Some(anchor) = self.chat.anchor {
-                let ix = self
-                    .messages
-                    .partition_point(|m| m.id < anchor.id)
-                    .min(self.messages.len() - 1);
-                h.bounds_for_item(ix)
-                    .map_or(-max, |b| h.bounds().top() - b.top() + px(anchor.offset))
-            } else {
-                -max
-            };
-            let dest = dest.clamp(-max, px(0.));
-            if (y - dest).abs() > px(0.5) {
-                h.set_offset(point(px(0.), dest));
-                self.fold.messages_bounce.snap_to(dest.into());
-                self.chat.last_position = Some(dest);
-                return true;
-            }
-            dirty |= self.chat.restore;
-            self.chat.restore = false;
-        }
+        dirty |= std::mem::take(&mut self.chat.restore);
         self.chat.last_position = Some(y);
         self.chat.away = max + y > px(3.);
         let top = h.top_item().min(self.messages.len() - 1);

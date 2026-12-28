@@ -457,7 +457,13 @@ impl SeikaApp {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let key = Source::File(att.id);
-        let (image, width, height) = self.image_ready(key.clone())?;
+        let Some((image, width, height)) = self.image_ready(key.clone()) else {
+            return if self.image_loading(&key) {
+                self.reserved_preview(&key, true)
+            } else {
+                None
+            };
+        };
         let (width, height, fit) = self.preview_frame(width, height);
         let attachment = att.clone();
         let pending = self.downloading(att.id);

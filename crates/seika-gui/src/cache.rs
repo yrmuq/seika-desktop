@@ -133,6 +133,19 @@ pub(crate) fn read(bucket: &str, key: &str, max_bytes: usize) -> Option<Vec<u8>>
     read_from(&root, bucket, key, max_bytes)
 }
 
+/// Read only the header, never decode an image on the UI thread.
+pub(crate) fn image_dimensions(bucket: &str, key: &str) -> Option<(u32, u32)> {
+    use std::io::{Cursor, Read};
+    let file = std::fs::File::open(entry_path_in(&root_dir()?, bucket, key)).ok()?;
+    let mut header = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut header).ok()?;
+    image::ImageReader::new(Cursor::new(header))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 pub(crate) fn read_fresh(
     bucket: &str,
     key: &str,

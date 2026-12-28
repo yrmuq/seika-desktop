@@ -894,8 +894,7 @@ impl SeikaApp {
     }
 
     fn poll_live_state(&mut self) -> bool {
-        let media_loaded = self.previews.poll() | self.rich.poll();
-        let mut changed = media_loaded | self.poll_background();
+        let mut changed = self.previews.poll() | self.rich.poll() | self.poll_background();
         let dark = self.effective_dark(self.last_system_dark);
         let (mat_changed, uploaded_seed) =
             self.material
@@ -905,9 +904,6 @@ impl SeikaApp {
             let _ = self.config.save();
         }
         changed |= mat_changed;
-        if media_loaded && self.selected_chat_id.is_some() && !self.chat.away {
-            self.chat.restore = true;
-        }
         if let Some(start) = self.bot_pulse {
             changed = true;
             if start.elapsed().as_millis() >= 750 {
@@ -5178,17 +5174,21 @@ impl EntityInputHandler for SeikaApp {
 
 impl SeikaApp {
     pub(crate) fn any_animating(&self) -> bool {
-        let restoring = self.chat.restore && !self.messages.is_empty() && !self.call_fullscreen;
+        let moving_chat = (self.chat.restore || self.chat.animating)
+            && !self.messages.is_empty()
+            && !self.call_fullscreen
+            && !self.blur_chat()
+            && self.fold.message_search.trim().is_empty();
         self.fold.animating()
             || self.prefs.popup.animating()
             || self.account_motion.animating()
-            || self.chat.animating
-            || restoring
+            || moving_chat
             || self.rich.has_pending()
             || self.bot_pulse.is_some()
     }
 
     fn step_animations(&mut self, cx: &mut Context<Self>) -> bool {
+        let scrolling = self.fold.messages_bounce.scrolling();
         let mut dirty = self.fold.step_all(&self.messages_scroll_handle);
         if self.prefs.popup.animating() {
             if self.prefs.popup.finished_closing() {
@@ -5207,11 +5207,8 @@ impl SeikaApp {
         }
         if self.rich.has_pending() && self.rich.poll() {
             dirty = true;
-            if self.selected_chat_id.is_some() && !self.chat.away {
-                self.chat.restore = true;
-            }
         }
-        if self.chat.animating || self.chat.restore || self.fold.messages_bounce.scrolling() {
+        if self.chat.animating || self.chat.restore || scrolling {
             dirty |= self.tick_chat();
         }
         if let Some(start) = self.bot_pulse {

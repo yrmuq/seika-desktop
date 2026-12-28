@@ -112,7 +112,10 @@ pub struct ChatSummary {
 
 impl ChatSummary {
     pub fn muted(&self) -> bool {
-        self.muted_until == -1 || self.muted_until > Utc::now().timestamp()
+        self.muted_at(Utc::now().timestamp())
+    }
+    pub fn muted_at(&self, now: i64) -> bool {
+        self.muted_until == -1 || self.muted_until > now
     }
     pub fn unread_total(&self) -> i64 {
         self.unread_count.max(i64::from(self.manual_unread))

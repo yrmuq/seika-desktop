@@ -249,14 +249,14 @@ impl Palette {
                 .bubble_out
                 .and_then(parse_hex_rgb)
                 .unwrap_or(accent_hex);
-            let bubble_in_hex = colors.bubble_in.and_then(parse_hex_rgb).unwrap_or(0xffffff);
+            let bubble_in_hex = colors.bubble_in.and_then(parse_hex_rgb).unwrap_or(0xe7effb);
             let attachment_hex = colors
                 .attachment
                 .and_then(parse_hex_rgb)
                 .unwrap_or(0xedf2f8);
             let (accent_text, _) = contrast_text_for(accent_hex);
             let (bubble_out_text, _) = contrast_text_for(bubble_out_hex);
-            let bubble_in_text = if bubble_in_hex == 0xffffff {
+            let bubble_in_text = if matches!(bubble_in_hex, 0xe7effb | 0xffffff) {
                 rgb(0x162439)
             } else {
                 contrast_text_for(bubble_in_hex).0
@@ -445,6 +445,10 @@ mod tests {
                 rgb(if dark { 0x295ecb } else { 0x2463ee })
             );
             assert_eq!(defaults.bubble_out_text, rgb(0xffffff));
+            assert_ne!(defaults.bubble_in, defaults.chat_bg);
+            if !dark {
+                assert_ne!(defaults.bubble_in, defaults.attachment_bg);
+            }
             assert_ne!(defaults.soft, defaults.accent);
             assert_ne!(
                 defaults.selection(defaults.bubble_out).0,
