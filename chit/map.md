@@ -11,6 +11,7 @@
 - `crates/seika-gui/src/accounts.rs` — Account switching, inactive sessions, unread notices and incoming calls.
 - `crates/seika-gui/src/voice.rs` and `crates/seika-media/src/voice.rs` — Hold-to-record input, local draft staging, Ogg Opus, 40-bin peak envelopes, seekable playback via the call audio devices and WSOLA speed control.
 - `crates/seika-gui/src/metrics.rs` — Portable JSON import and export shared with the Android client.
+- `crates/seika-gui/src/auth_ui.rs` renders account selection, sign-in, registration and verification. Authentication requests stay in `app.rs`.
 - `crates/seika-gui/src/appearance.rs` renders the settings navigation, palette and preview controls, account summary and contact pane. `preferences.rs` handles embedding and detaching settings.
 - `crates/seika-gui/src/material.rs` and `crates/seika-gui/src/theme.rs` — Light, graphite and fixed Rose palette resolution (`attachment_bg` for embedded message widgets) and opt-in Material You OKLCH tonal palette derived from auto-detected desktop wallpapers or a user-picked wallpaper image (exports `host_command` with cleaned AppImage library paths).
 - `crates/seika-gui/src/notifications.rs` — Freedesktop desktop notifications via `gdbus call` (`org.freedesktop.Notifications.Notify`) honoring the Notifications settings tab and active-chat/mute suppression.

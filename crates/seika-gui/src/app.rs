@@ -243,6 +243,8 @@ enum CallConnectResult {
 mod accounts;
 #[path = "activity.rs"]
 pub(crate) mod activity;
+#[path = "auth_ui.rs"]
+mod auth_ui;
 #[path = "chat.rs"]
 pub(crate) mod chat;
 #[path = "voice.rs"]
@@ -336,6 +338,8 @@ pub struct SeikaApp {
     server_url_input: String,
     username_input: String,
     password_input: String,
+    password_visible: bool,
+    auth_background: RefCell<Option<auth_ui::AuthBackground>>,
     invite_input: String,
     registration_gender: Option<&'static str>,
     totp_input: String,
@@ -606,6 +610,8 @@ impl SeikaApp {
             server_url_input,
             username_input,
             password_input: String::new(),
+            password_visible: false,
+            auth_background: RefCell::default(),
             invite_input: String::new(),
             registration_gender: None,
             totp_input: String::new(),
@@ -3101,6 +3107,7 @@ impl SeikaApp {
     }
 
     fn submit_auth(&mut self) {
+        self.password_visible = false;
         if self.pending_auth_rx.is_some() {
             return;
         }
@@ -4629,6 +4636,7 @@ impl SeikaApp {
         self.profile_username_draft.clear();
         self.call_fullscreen = false;
         self.auth_step = AuthStep::Choose;
+        self.password_visible = false;
         self.active_field = ActiveField::None;
         if let Some(old) = self.totp_qr_image.take() {
             self.retired_images.push(old);
@@ -4996,387 +5004,6 @@ impl SeikaApp {
             .text_size(px(pal.metrics.get(Metric::Setting)))
             .flex_shrink_0()
     }
-
-    fn render_auth_view(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut card = div()
-            .w(px(480.0))
-            .max_w(gpui::relative(0.94))
-            .p(px(32.0))
-            .rounded(px(26.0))
-            .shadow_md()
-            .bg(pal.surface)
-            .border_1()
-            .border_color(pal.border)
-            .flex()
-            .flex_col()
-            .gap(px(16.0));
-
-        if let Some(ch) = &self.challenge {
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .id("btn-back-totp")
-                            .w(px(36.0))
-                            .h(px(36.0))
-                            .rounded(px(15.0))
-                            .bg(pal.surface_alt)
-                            .border_1()
-                            .border_color(pal.border)
-                            .text_color(pal.text)
-                            .text_size(px(pal.metrics.get(Metric::AuthBack)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pending_auth_rx = None;
-                                this.challenge = None;
-                                this.totp_input.clear();
-                                this.error_banner = None;
-                                this.status_banner = None;
-                                if let Some(old) = this.totp_qr_image.take() {
-                                    this.retired_images.push(old);
-                                }
-                                this.select_field_end(ActiveField::Password);
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            }))
-                            .child("←"),
-                    )
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_size(px(pal.metrics.get(Metric::AuthTitle)))
-                            .text_color(pal.text)
-                            .child(self.i18n.t(9).to_string()),
-                    ),
-            );
-
-            if let Some(err) = &self.error_banner {
-                card = card.child(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(15.0))
-                        .border_1()
-                        .border_color(pal.danger)
-                        .text_color(pal.danger)
-                        .text_size(px(pal.metrics.get(Metric::AuthText)))
-                        .child(err.clone()),
-                );
-            }
-
-            if let Some(qr_img) = &self.totp_qr_image {
-                card = card.child(
-                    div()
-                        .p(px(12.0))
-                        .rounded(px(10.0))
-                        .bg(gpui::rgb(0xffffff))
-                        .flex()
-                        .justify_center()
-                        .child(
-                            img(qr_img.clone())
-                                .w(px(210.0))
-                                .h(px(210.0))
-                                .object_fit(ObjectFit::Contain),
-                        ),
-                );
-            }
-            if let Some(secret) = &ch.totp_secret {
-                let secret_copy = secret.clone();
-                card = card.child(
-                    div()
-                        .id("copy-totp-secret")
-                        .p(px(10.0))
-                        .rounded(px(15.0))
-                        .bg(pal.surface_alt)
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(secret_copy.clone()));
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(pal.metrics.get(Metric::Hint)))
-                                .text_color(pal.muted)
-                                .child(self.i18n.t(11).to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(pal.metrics.get(Metric::AuthText)))
-                                .text_color(pal.text)
-                                .child(secret.clone()),
-                        ),
-                );
-            }
-            card = card
-                .child(self.render_input_box(
-                    "input-totp",
-                    self.i18n.t(9).to_string(),
-                    &self.totp_input,
-                    false,
-                    ActiveField::TotpCode,
-                    pal,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .id("btn-verify-totp")
-                        .w_full()
-                        .min_h(px(46.0))
-                        .py(px(6.))
-                        .flex_shrink_0()
-                        .rounded(px(15.0))
-                        .bg(pal.accent)
-                        .text_color(pal.accent_text)
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_size(px(pal.metrics.get(Metric::AuthAction)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.submit_totp();
-                            cx.notify();
-                        }))
-                        .child(self.i18n.t(10).to_string()),
-                );
-        } else if self.auth_step == AuthStep::Choose {
-            let mut header = div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(10.0))
-                .py(px(8.0));
-            if let Some(icon_img) = &self.app_icon_image {
-                header = header.child(
-                    img(icon_img.clone())
-                        .w(px(72.0))
-                        .h(px(72.0))
-                        .object_fit(ObjectFit::Contain),
-                );
-            }
-            header = header.child(
-                div()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_size(px(pal.metrics.get(Metric::Brand)))
-                    .text_color(pal.text)
-                    .child(seika_core::APP_NAME.to_string()),
-            );
-
-            card = card
-                .child(header)
-                .child(self.account_list(pal, cx, false))
-                .child(
-                    div()
-                        .id("btn-choose-login")
-                        .w_full()
-                        .min_h(px(48.0))
-                        .py(px(6.))
-                        .flex_shrink_0()
-                        .rounded(px(15.0))
-                        .bg(pal.accent)
-                        .text_color(pal.accent_text)
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_size(px(pal.metrics.get(Metric::AuthAction)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.auth_step = AuthStep::Login;
-                            this.error_banner = None;
-                            this.status_banner = None;
-                            let first = if this.server_url_input.trim().is_empty() {
-                                ActiveField::ServerUrl
-                            } else {
-                                ActiveField::Username
-                            };
-                            this.select_field_end(first);
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        }))
-                        .child(self.i18n.t(3).to_string()),
-                )
-                .child(
-                    div()
-                        .id("btn-choose-register")
-                        .w_full()
-                        .min_h(px(48.0))
-                        .py(px(6.))
-                        .flex_shrink_0()
-                        .rounded(px(15.0))
-                        .bg(pal.soft)
-                        .text_color(pal.tint)
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_size(px(pal.metrics.get(Metric::AuthAction)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.auth_step = AuthStep::Register;
-                            this.registration_gender = None;
-                            this.error_banner = None;
-                            this.status_banner = None;
-                            let first = if this.server_url_input.trim().is_empty() {
-                                ActiveField::ServerUrl
-                            } else {
-                                ActiveField::Username
-                            };
-                            this.select_field_end(first);
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        }))
-                        .child(self.i18n.t(4).to_string()),
-                );
-        } else {
-            let step_title = if self.auth_step == AuthStep::Login {
-                self.i18n.t(3).to_string()
-            } else {
-                self.i18n.t(4).to_string()
-            };
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .id("btn-back-auth")
-                            .w(px(36.0))
-                            .h(px(36.0))
-                            .rounded(px(15.0))
-                            .bg(pal.surface_alt)
-                            .border_1()
-                            .border_color(pal.border)
-                            .text_color(pal.text)
-                            .text_size(px(pal.metrics.get(Metric::AuthBack)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pending_auth_rx = None;
-                                this.auth_step = AuthStep::Choose;
-                                this.active_field = ActiveField::None;
-                                this.error_banner = None;
-                                this.status_banner = None;
-                                cx.notify();
-                            }))
-                            .child("←"),
-                    )
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_size(px(pal.metrics.get(Metric::AuthTitle)))
-                            .text_color(pal.text)
-                            .child(step_title),
-                    ),
-            );
-
-            if let Some(err) = &self.error_banner {
-                card = card.child(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(15.0))
-                        .border_1()
-                        .border_color(pal.danger)
-                        .text_color(pal.danger)
-                        .text_size(px(pal.metrics.get(Metric::AuthText)))
-                        .child(err.clone()),
-                );
-            }
-
-            card = card
-                .child(self.render_input_box(
-                    "input-server-url",
-                    self.i18n.t(2).to_string(),
-                    &self.server_url_input,
-                    false,
-                    ActiveField::ServerUrl,
-                    pal,
-                    cx,
-                ))
-                .child(self.render_input_box(
-                    "input-username",
-                    self.i18n.t(5).to_string(),
-                    &self.username_input,
-                    false,
-                    ActiveField::Username,
-                    pal,
-                    cx,
-                ))
-                .child(self.render_input_box(
-                    "input-password",
-                    self.i18n.t(7).to_string(),
-                    &self.password_input,
-                    true,
-                    ActiveField::Password,
-                    pal,
-                    cx,
-                ));
-
-            if self.auth_step == AuthStep::Register {
-                card = card.child(self.gender_picker(true, pal, cx));
-                card = card.child(self.render_input_box(
-                    "input-invite",
-                    self.i18n.t(8).to_string(),
-                    &self.invite_input,
-                    false,
-                    ActiveField::InviteCode,
-                    pal,
-                    cx,
-                ));
-            }
-
-            card = card.child(
-                div()
-                    .id("btn-submit-auth")
-                    .w_full()
-                    .min_h(px(46.0))
-                    .py(px(6.))
-                    .flex_shrink_0()
-                    .rounded(px(15.0))
-                    .bg(pal.accent)
-                    .text_color(pal.accent_text)
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_size(px(pal.metrics.get(Metric::AuthAction)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.submit_auth();
-                        cx.notify();
-                    }))
-                    .child(if self.auth_step == AuthStep::Login {
-                        self.i18n.t(3).to_string()
-                    } else {
-                        self.i18n.t(4).to_string()
-                    }),
-            );
-        }
-
-        div()
-            .id("auth-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .min_h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .py(px(12.))
-                    .child(card),
-            )
-    }
 }
 
 impl Focusable for SeikaApp {
@@ -5575,6 +5202,9 @@ impl Render for SeikaApp {
             self.prefs.offset.x = self.prefs.offset.x.clamp(-dx, dx);
             self.prefs.offset.y = self.prefs.offset.y.clamp(-dy, dy);
         }
+        if !window.is_window_active() || self.active_field != ActiveField::Password {
+            self.password_visible = false;
+        }
         if !window.is_window_active() {
             self.title_drag = None;
             self.resize_peer = false;
@@ -5617,7 +5247,7 @@ impl SeikaApp {
         } else if self.session.is_some() {
             self.render_workspace(pal, cx).into_any_element()
         } else {
-            self.render_auth_view(pal, cx).into_any_element()
+            self.render_auth_view(pal, window, cx).into_any_element()
         };
 
         let view = cx.entity();
