@@ -52,7 +52,7 @@ impl SeikaApp {
             .absolute()
             .map(|d| {
                 if compact {
-                    d.top(px(44.))
+                    d.top(px(50. + self.panel_presets_height()))
                 } else {
                     d.bottom(px(48.))
                 }

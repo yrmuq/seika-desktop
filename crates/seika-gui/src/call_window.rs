@@ -1,9 +1,10 @@
 use super::*;
 use crate::workspace::render_avatar_circle;
-use gpui::{TitlebarOptions, WeakEntity, WindowBounds, WindowOptions};
+use gpui::{WeakEntity, WindowBounds, WindowOptions};
 use seika_media::rtc::CallParticipantInfo;
 
 struct CallWindow {
+    frame: titlebar::WindowFrame,
     owner: WeakEntity<SeikaApp>,
     connection: Uuid,
     requested: gpui::Size<Pixels>,
@@ -47,7 +48,16 @@ impl SeikaApp {
         }
     }
 
-    fn panel_size(&self) -> gpui::Size<Pixels> {
+    // The local stream settings occupy a separate row below the button group.
+    pub(crate) fn panel_presets_height(&self) -> f32 {
+        if self.call_snapshot.screen_sharing {
+            46.
+        } else {
+            0.
+        }
+    }
+
+    fn panel_size(&self, client: bool) -> gpui::Size<Pixels> {
         let extra = if self.phone.panel_focused
             && (self.hardware.menu.is_some() || self.call_popover.is_some())
         {
@@ -55,20 +65,21 @@ impl SeikaApp {
         } else {
             0.
         };
-        let width: f32 = if self.call_snapshot.screen_sharing {
-            534.
-        } else {
-            358.
-        };
-        let width = self
-            .display_bounds
-            .map_or(width, |d| width.min(f32::from(d.size.width)));
-        let rows = if self.call_snapshot.screen_sharing && width < 505. {
-            1.
-        } else {
-            0.
-        };
-        size(px(width), px(122. + 44. * rows + extra))
+        let presets = self.panel_presets_height();
+        let mut requested =
+            titlebar::panel_size(size(px(404.), px(137. + presets + extra)), client);
+        if let Some(display) = self.display_bounds {
+            requested.width = requested.width.min(display.size.width);
+            let keys = 3
+                + usize::from(self.hardware.has_camera())
+                + 2 * usize::from(self.stop_target().is_some());
+            let minimum = 128. + 44. * keys as f32;
+            if requested.width < titlebar::panel_size(size(px(minimum), px(0.)), client).width {
+                requested.height += px(44.);
+            }
+            requested.height = requested.height.min(display.size.height);
+        }
+        requested
     }
 
     pub(super) fn open_call_window(&self, cx: &mut Context<Self>) {
@@ -76,7 +87,8 @@ impl SeikaApp {
             return;
         };
         let owner = cx.weak_entity();
-        let requested = self.panel_size();
+        let frame = titlebar::WindowFrame::new(titlebar::FrameStyle::Call);
+        let requested = self.panel_size(self.frame.client);
         let bounds = self
             .display_bounds
             .map(|area| {
@@ -89,21 +101,15 @@ impl SeikaApp {
                 Bounds::new(origin, requested)
             })
             .unwrap_or_else(|| Bounds::centered(None, requested, cx));
-        let icon = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
-            .ok()
-            .map(|img| Arc::new(img.to_rgba8()));
+        let icon = crate::load_app_icon();
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(format!("{} Call", seika_core::APP_NAME).into()),
-                    ..Default::default()
-                }),
                 app_id: Some(format!("{}.Call", seika_core::APP_ID)),
                 focus: false,
                 is_resizable: false,
                 icon,
-                ..Default::default()
+                ..frame.options()
             },
             move |window, cx| {
                 cx.new(|cx: &mut Context<CallWindow>| {
@@ -151,6 +157,7 @@ impl SeikaApp {
                     })
                     .detach();
                     CallWindow {
+                        frame,
                         owner,
                         connection,
                         requested,
@@ -184,7 +191,12 @@ impl SeikaApp {
         self.dragging_slider = None;
     }
 
-    fn speaker_header(&self, chat: Option<&ChatSummary>, pal: Palette) -> impl IntoElement {
+    fn speaker_header(
+        &self,
+        chat: Option<&ChatSummary>,
+        pal: Palette,
+        client: bool,
+    ) -> impl IntoElement {
         let speaker = self.phone.speaker.as_deref();
         let peer = self
             .call_snapshot
@@ -208,21 +220,21 @@ impl SeikaApp {
         };
         let (name, face) = if let Some((name, face)) = speaker_face {
             let image = match face {
-                Some(avatar) => img(avatar.for_size(34.))
-                    .size(px(34.))
+                Some(avatar) => img(avatar.for_size(37.))
+                    .size(px(37.))
                     .rounded_full()
                     .object_fit(ObjectFit::Cover)
                     .into_any_element(),
-                None => render_avatar_circle(&name, 34., false, false, pal).into_any_element(),
+                None => render_avatar_circle(&name, 37., false, false, pal).into_any_element(),
             };
             (name, image)
         } else if let Some(chat) = chat {
             let name = self.chat_display_title(chat);
-            let image = self.chat_avatar(chat, &name, 34., false, pal);
+            let image = self.chat_avatar(chat, &name, 37., false, pal);
             (name, image)
         } else {
             let name = self.i18n.t(244).to_string();
-            let image = render_avatar_circle(&name, 34., false, false, pal).into_any_element();
+            let image = render_avatar_circle(&name, 37., false, false, pal).into_any_element();
             (name, image)
         };
         let seconds = self.phone.joined.map_or(0, |time| time.elapsed().as_secs());
@@ -230,10 +242,12 @@ impl SeikaApp {
             .flex()
             .w_full()
             .items_center()
-            .gap(px(10.))
+            .gap(px(11.))
+            .flex_shrink_0()
+            .when(client, |d| d.pr(px(94.)))
             .child(
                 div()
-                    .size(px(40.))
+                    .size(px(44.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -249,25 +263,41 @@ impl SeikaApp {
             )
             .child(
                 div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(pal.surface_alt)
-                    .px(px(11.))
-                    .py(px(5.))
-                    .text_size(px(14.))
-                    .child(div().size(px(7.)).rounded_full().bg(pal.success))
-                    .child(elapsed(seconds)),
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .truncate()
+                            .line_height(px(20.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .text_color(pal.muted)
+                            .child(div().flex().items_center().gap(px(2.)).children(
+                                [6., 12., 16., 8.].map(|h| {
+                                    div()
+                                        .rounded_full()
+                                        .w(px(2.5))
+                                        .h(px(if speaker.is_some() { h } else { 3. }))
+                                        .bg(if speaker.is_some() {
+                                            pal.success
+                                        } else {
+                                            pal.muted
+                                        })
+                                }),
+                            ))
+                            .child(elapsed(seconds)),
+                    ),
             )
     }
 }
@@ -275,61 +305,68 @@ impl SeikaApp {
 impl Render for CallWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.last_draw = Instant::now();
+        self.frame.prepare(window);
         let Ok(Some(panel)) = self.owner.update(cx, |app, cx| {
             let call = app.active_call.as_ref()?;
             if app.phone.connection != Some(self.connection) {
                 return None;
             }
-            let requested = app.panel_size();
-            if requested != self.requested {
+            let requested = app.panel_size(self.frame.client);
+            if !window.is_maximized() && !window.is_fullscreen() && requested != self.requested {
                 self.requested = requested;
                 window.resize(requested);
             }
             let chat = app.chats.iter().find(|c| c.id == call.chat_id);
-            let pal = app.resolve_palette(app.last_system_dark);
-            Some(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .p(px(14.))
-                    .gap(px(14.))
-                    .bg(pal.surface)
-                    .text_color(pal.text)
-                    .font_family("Inter")
-                    .text_size(px(15.))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|app, _, _, cx| {
-                            app.hardware.menu = None;
-                            app.call_popover = None;
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _, cx| {
-                        if let Some(kind) = app.dragging_slider
-                            && app.phone.panel_focused
-                        {
-                            if ev.pressed_button == Some(MouseButton::Left) {
-                                app.update_slider_from_pos(kind, ev.position);
-                            } else {
-                                app.dragging_slider = None;
-                            }
+            let mut pal = app.resolve_palette(app.last_system_dark);
+            pal.window_radius = titlebar::window_radius(window);
+            let panel = div()
+                .size_full()
+                .rounded(px(pal.window_radius))
+                .flex()
+                .flex_col()
+                .px(px(16.))
+                .pt(px(15.))
+                .pb(px(16.))
+                .gap(px(14.))
+                .bg(pal.surface)
+                .text_color(pal.text)
+                .font_family("Inter")
+                .text_size(px(15.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|app, _, _, cx| {
+                        app.hardware.menu = None;
+                        app.call_popover = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _, cx| {
+                    if let Some(kind) = app.dragging_slider
+                        && app.phone.panel_focused
+                    {
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            app.update_slider_from_pos(kind, ev.position);
+                        } else {
+                            app.dragging_slider = None;
+                        }
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|app, ev: &MouseUpEvent, _, cx| {
+                        if let Some(kind) = app.dragging_slider.take() {
+                            app.update_slider_from_pos(kind, ev.position);
+                            let _ = app.config.save();
                             cx.notify();
                         }
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|app, ev: &MouseUpEvent, _, cx| {
-                            if let Some(kind) = app.dragging_slider.take() {
-                                app.update_slider_from_pos(kind, ev.position);
-                                let _ = app.config.save();
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(app.speaker_header(chat, pal))
-                    .child(app.call_controls(chat, true, pal, cx))
+                    }),
+                )
+                .child(app.speaker_header(chat, pal, titlebar::client_frame(window).is_some()))
+                .child(app.call_controls(chat, true, pal, cx));
+            Some(
+                self.frame
+                    .wrap(div().size_full(), panel, app, pal, window)
                     .into_any_element(),
             )
         }) else {

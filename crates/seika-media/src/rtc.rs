@@ -2130,9 +2130,7 @@ mod live {
                 if task_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if level.load(Ordering::Relaxed) == 0 {
-                    pcm.fill(0);
-                }
+                crate::audio_dsp::apply_share_volume(&mut pcm, level.load(Ordering::Relaxed));
                 let frame = AudioFrame {
                     data: Cow::Owned(pcm),
                     sample_rate: AUDIO_SAMPLE_RATE,

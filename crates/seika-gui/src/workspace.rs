@@ -2279,7 +2279,7 @@ impl SeikaApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let side = if compact { 38. } else { 48. };
+        let side = if compact { 40. } else { 48. };
         let owns_menu = compact == self.phone.panel_focused;
         let stop = self.stop_target().is_some();
         let mic_on = self.call_snapshot.mic_enabled;
@@ -2287,13 +2287,26 @@ impl SeikaApp {
         let screen_on = self.call_snapshot.screen_sharing;
         let call_vol = self.audio.call_volume_percent.min(200);
 
+        let mut presets = None;
         let mut controls = div()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_center()
-            .gap(px(if compact { 6. } else { 10. }))
-            .flex_shrink_0()
+            .map(|d| {
+                if compact {
+                    d.flex_1()
+                        .min_w_0()
+                        .justify_between()
+                        .gap(px(4.))
+                        .py(px(4.))
+                        .px(px(8.))
+                        .rounded(px(24.))
+                        .bg(pal.surface_alt)
+                } else {
+                    d.gap(px(10.)).flex_shrink_0()
+                }
+            })
             // 1. Microphone icon button (normal when on, red + top-left-to-bottom-right slash when off)
             .child(
                 div()
@@ -2620,7 +2633,18 @@ impl SeikaApp {
                 fps_anchor = fps_anchor.child(menu);
             }
 
-            controls = controls.child(res_anchor).child(fps_anchor);
+            if compact {
+                presets = Some(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .justify_center()
+                        .child(res_anchor)
+                        .child(fps_anchor),
+                );
+            } else {
+                controls = controls.child(res_anchor).child(fps_anchor);
+            }
         }
 
         // 5. Speaker icon + floating vertical volume slider popover (0%..200%)
@@ -2707,8 +2731,18 @@ impl SeikaApp {
                     .size(px(side))
                     .flex_shrink_0()
                     .rounded_full()
-                    .bg(rgb(0xcf3e50))
-                    .hover(|s| s.bg(rgb(0xb72d43)))
+                    .bg(if compact {
+                        pal.surface.blend(pal.danger.opacity(0.13))
+                    } else {
+                        rgb(0xcf3e50)
+                    })
+                    .hover(move |s| {
+                        s.bg(if compact {
+                            pal.surface.blend(pal.danger.opacity(0.25))
+                        } else {
+                            rgb(0xb72d43)
+                        })
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2750,46 +2784,73 @@ impl SeikaApp {
                             cx.notify();
                         }),
                     )
-                    .child(render_screen_icon(rgb(0xffffff)))
+                    .child(render_screen_icon(if compact {
+                        pal.danger
+                    } else {
+                        rgb(0xffffff)
+                    }))
                     .child(render_stop_ring(
+                        if compact { pal.danger } else { rgb(0xffffff) },
                         self.stop_hold
                             .as_ref()
                             .map_or(0., |(_, t)| t.elapsed().as_secs_f32() / 1.5),
                     )),
             );
         }
-        controls = controls.child(
-            div()
-                .id("stage-btn-hangup")
-                .aria_label(self.i18n.t(21).to_owned())
-                .w(px(if compact { 58. } else { 76. }))
-                .h(px(side))
-                .rounded_full()
-                .bg(rgb(0xcf3e50))
-                .hover(|s| s.bg(rgb(0xb72d43)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.leave_active_call();
-                    cx.notify();
-                }))
-                .child(render_hangup()),
-        );
+        let hangup = div()
+            .id("stage-btn-hangup")
+            .aria_label(self.i18n.t(21).to_owned())
+            .w(px(if compact { 74. } else { 76. }))
+            .h(px(48.))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgb(0xcf3e50))
+            .hover(|s| s.bg(rgb(0xb72d43)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.leave_active_call();
+                cx.notify();
+            }))
+            .child(render_hangup());
 
-        if let Some(chat) = chat
-            && chat.kind != "group"
-            && !self.phone.answered
-            && let Some(target) = self.absent_members(chat).first()
-            && self
-                .active_call
-                .as_ref()
-                .is_some_and(|c| c.started_by == self.session.as_ref().map(|s| s.user.id))
-        {
-            controls = controls.child(self.ring_button(target.user_id, false, cx));
+        let ring = chat
+            .filter(|chat| chat.kind != "group" && !self.phone.answered)
+            .filter(|_| {
+                self.active_call
+                    .as_ref()
+                    .is_some_and(|c| c.started_by == self.session.as_ref().map(|s| s.user.id))
+            })
+            .and_then(|chat| {
+                self.absent_members(chat)
+                    .first()
+                    .map(|target| target.user_id)
+            });
+        if !compact {
+            return controls.child(hangup).when_some(ring, |row, user| {
+                row.child(self.ring_button(user, false, cx))
+            });
         }
-        controls
+        let group = controls.when_some(ring, |group, user| {
+            group.child(self.ring_button(user, false, cx))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(group)
+                    .child(hangup),
+            )
+            .children(presets)
     }
 
     fn stream_button(
@@ -2864,7 +2925,7 @@ impl SeikaApp {
                 .absolute()
                 .map(|d| {
                     if compact {
-                        d.top(px(side + 6.))
+                        d.top(px(side + 10. + self.panel_presets_height()))
                     } else {
                         d.bottom(px(side + 6.))
                     }
@@ -8147,7 +8208,7 @@ pub(crate) fn render_monitor_icon(color: gpui::Rgba, speaker: Option<bool>) -> i
     .size(px(side))
 }
 
-pub(crate) fn render_stop_ring(progress: f32) -> impl IntoElement {
+pub(crate) fn render_stop_ring(color: gpui::Rgba, progress: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |b, _, window, _| {
@@ -8169,7 +8230,7 @@ pub(crate) fn render_stop_ring(progress: f32) -> impl IntoElement {
                 }
             }
             if let Ok(path) = stroke.build() {
-                window.paint_path(path, rgb(0xffffff));
+                window.paint_path(path, color);
             }
         },
     )

@@ -1,23 +1,40 @@
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::app::SeikaApp;
+use crate::app::{SeikaApp, titlebar};
+use crate::theme::Palette;
 use crate::workspace::{
     render_mic_icon, render_monitor_icon, render_speaker_icon, render_stop_ring,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AppContext, Bounds, Context, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    PathBuilder, Pixels, Render, RenderImage, StatefulInteractiveElement, Styled, StyledImage,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, img, point, px, rgb, size,
+    AppContext, Bounds, Context, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, PathBuilder, Pixels, Render, RenderImage, StatefulInteractiveElement, Styled,
+    StyledImage, Window, WindowBounds, WindowOptions, canvas, div, img, point, px, rgb, size,
 };
 use gpui::{WeakEntity, rgba};
 use uuid::Uuid;
 
-use crate::APP_ICON_PNG;
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Volume {
+    Voice,
+    Stream,
+}
+
+const RAIL: f32 = 96.;
+
+fn percent_at(offset: Pixels) -> u16 {
+    (f32::from(offset) / RAIL * 200.).round().clamp(0., 200.) as u16
+}
 
 pub(crate) struct PipWindowView {
+    frame: titlebar::WindowFrame,
+    volume: Option<Volume>,
+    dragging: bool,
+    rail_left: Rc<Cell<Pixels>>,
     owner: WeakEntity<SeikaApp>,
     connection: Uuid,
     open_flag: Arc<AtomicBool>,
@@ -34,25 +51,13 @@ impl Drop for PipWindowView {
 }
 
 impl PipWindowView {
-    fn new(
-        owner: WeakEntity<SeikaApp>,
-        connection: Uuid,
-        open_flag: Arc<AtomicBool>,
+    fn start(
+        &mut self,
         close_requested: Arc<AtomicBool>,
-        next_label: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Self {
-        let mut view = Self {
-            owner,
-            connection,
-            open_flag,
-            current_tile: None,
-            sources: vec![],
-            next_label,
-            retired: None,
-        };
-        view.refresh_frame(false, cx);
+    ) {
+        self.refresh_frame(false, cx);
 
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -81,8 +86,6 @@ impl PipWindowView {
             }
         })
         .detach();
-
-        view
     }
 
     fn refresh_frame(&mut self, cycle: bool, cx: &mut Context<Self>) -> bool {
@@ -125,6 +128,14 @@ impl PipWindowView {
         {
             return changed;
         }
+        if self
+            .current_tile
+            .as_ref()
+            .is_some_and(|(key, _, _)| key != id)
+        {
+            self.dragging = false;
+            self.volume = None;
+        }
         if self.retired.is_none() {
             self.retired = self.current_tile.take().map(|t| t.2);
         }
@@ -142,19 +153,193 @@ fn toggle_level(current: u16, saved: &mut Option<u16>) -> u16 {
     }
 }
 
-impl SeikaApp {
-    fn pip_controls(&self, sender: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+impl PipWindowView {
+    fn sender(&self) -> Option<&str> {
+        self.current_tile.as_ref()?.0.strip_suffix(":screen")
+    }
+
+    fn update_call(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut SeikaApp, &str)) {
+        let Some(sender) = self.sender() else { return };
+        let _ = self.owner.update(cx, |app, cx| {
+            if app.phone.connection == Some(self.connection) {
+                f(app, sender);
+                cx.notify();
+            }
+        });
+    }
+
+    fn adjust(&self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(volume) = self.volume else { return };
+        let level = percent_at(x - self.rail_left.get());
+        self.update_call(cx, |app, sender| match volume {
+            Volume::Voice => app.set_voice_level(level),
+            Volume::Stream => app.set_stream_level(sender, level),
+        });
+    }
+
+    fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.dragging) && self.volume == Some(Volume::Voice) {
+            self.update_call(cx, |app, _| {
+                let _ = app.config.save();
+            });
+        }
+    }
+
+    fn show_volume(&mut self, volume: Option<Volume>, cx: &mut Context<Self>) {
+        if !self.dragging && self.volume != volume {
+            self.volume = volume;
+            cx.notify();
+        }
+    }
+
+    fn slider(
+        &self,
+        volume: Volume,
+        level: u16,
+        label: String,
+        compact: bool,
+        pal: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let left = self.rail_left.clone();
+        let fill = RAIL * f32::from(level.min(200)) / 200.;
+        let icon = match volume {
+            Volume::Voice => render_speaker_icon(level == 0, pal.text).into_any_element(),
+            Volume::Stream => render_monitor_icon(pal.text, Some(level == 0)).into_any_element(),
+        };
+        div()
+            .id("pip-volume")
+            .aria_label(format!("{label} {level}%"))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.))
+            .rounded_full()
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.surface)
+            .text_color(pal.text)
+            .h(px(if compact { 32. } else { 38. }))
+            .w(px(190.))
+            .child(
+                div()
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon),
+            )
+            .child(
+                div()
+                    .id("pip-rail")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .w(px(RAIL + 12.))
+                    .h(px(if compact { 30. } else { 34. }))
+                    .px(px(6.))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, ev: &gpui::MouseDownEvent, _, cx| {
+                            view.dragging = true;
+                            view.adjust(ev.position.x, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(RAIL))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(pal.border)
+                            .child(
+                                canvas(
+                                    |_, _, _| {},
+                                    move |bounds, _, _, _| left.set(bounds.origin.x),
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .child(div().h_full().w(px(fill)).rounded_full().bg(pal.accent))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(fill - 6.))
+                                    .top(px(-4.))
+                                    .size(px(12.))
+                                    .rounded_full()
+                                    .bg(pal.accent),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(38.))
+                    .text_right()
+                    .text_size(px(12.))
+                    .child(format!("{level}%")),
+            )
+    }
+
+    fn next_button(&self, side: f32, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("next-screen")
+            .aria_label(self.next_label.clone())
+            .size(px(side))
+            .rounded_full()
+            .bg(rgb(0x25262c))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.refresh_frame(true, cx);
+                cx.notify();
+            }))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    |b, _, window, _| {
+                        let mut path = PathBuilder::stroke(px(2.));
+                        for (left, y, dir) in [(9., 14., 1.), (27., 22., -1.)] {
+                            let p = |x: f32, dy: f32| {
+                                b.center() + point(px(left + x * dir - 18.), px(y + dy - 18.))
+                            };
+                            path.move_to(p(18., 0.));
+                            path.line_to(p(0., 0.));
+                            path.move_to(p(5., -5.));
+                            path.line_to(p(0., 0.));
+                            path.line_to(p(5., 5.));
+                        }
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, rgb(0xffffff));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    fn pip_controls(
+        &self,
+        app: &SeikaApp,
+        sender: &str,
+        compact: bool,
+        pal: Palette,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
         let local = sender == "local";
-        let stream_available = !local || self.call_snapshot.screen_audio_enabled;
-        let mic = self.call_snapshot.mic_enabled;
-        let voice = self.audio.call_volume_percent;
-        let stream = self.stream_volumes.get(sender);
+        let stream_available = !local || app.call_snapshot.screen_audio_enabled;
+        let mic = app.call_snapshot.mic_enabled;
+        let voice = app.audio.call_volume_percent;
+        let stream = app.stream_volumes.get(sender);
         let tint = |muted| if muted { rgb(0xffa4ac) } else { rgb(0xffffff) };
+        let multiple = self.sources.len() > 1;
+        let side = if compact || multiple { 32. } else { 37. };
         let button = |id: &'static str, label| {
             div()
                 .id(id)
-                .aria_label(self.i18n.t(label).to_owned())
-                .size(px(35.))
+                .aria_label(app.i18n.t(label).to_owned())
+                .size(px(side))
                 .rounded_full()
                 .flex()
                 .items_center()
@@ -168,39 +353,41 @@ impl SeikaApp {
                     })
                 })
         };
-        let target = sender.to_owned();
-        let stop = sender.to_owned();
-        let stop_label = if local || self.in_direct_call() {
+        let stop_label = if local || app.in_direct_call() {
             122
         } else {
             460
         };
-        div()
+        let row = div()
             .flex()
             .items_center()
-            .gap(px(5.))
+            .gap(px(4.))
             .rounded_full()
-            .p(px(5.))
-            .border_1()
-            .border_color(rgba(0xffffff32))
-            .bg(rgba(0x15161be0))
+            .p(px(if compact { 3. } else { 5. }))
+            .bg(rgba(0x191c20c2))
+            .when(multiple, |row| row.child(self.next_button(side, cx)))
             .child(
                 button("pip-mic", if mic { 465 } else { 466 })
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.toggle_mic();
-                        cx.notify();
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.update_call(cx, |app, _| app.toggle_mic());
                     }))
                     .child(render_mic_icon(!mic, tint(!mic))),
             )
             .child(
                 button("pip-voice", if voice == 0 { 462 } else { 461 })
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        let level = toggle_level(
-                            app.audio.call_volume_percent,
-                            &mut app.phone.voice_before_mute,
-                        );
-                        app.apply_call_volume(level);
-                        cx.notify();
+                    .on_hover(cx.listener(|view, inside: &bool, _, cx| {
+                        if *inside {
+                            view.show_volume(Some(Volume::Voice), cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.update_call(cx, |app, _| {
+                            let level = toggle_level(
+                                app.audio.call_volume_percent,
+                                &mut app.phone.voice_before_mute,
+                            );
+                            app.apply_call_volume(level);
+                        });
                     }))
                     .child(render_speaker_icon(voice == 0, tint(voice == 0))),
             )
@@ -208,14 +395,23 @@ impl SeikaApp {
                 button("pip-stream", if stream == 0 { 464 } else { 463 })
                     .when(!stream_available, |d| d.opacity(0.45).cursor_default())
                     .when(stream_available, |d| {
-                        d.on_click(cx.listener(move |app, _, _, cx| {
-                            let mut saved = app.phone.streams_before_mute.remove(&target);
-                            let level = toggle_level(app.stream_volumes.get(&target), &mut saved);
-                            if let Some(level) = saved {
-                                app.phone.streams_before_mute.insert(target.clone(), level);
+                        d.on_hover(cx.listener(|view, inside: &bool, _, cx| {
+                            if *inside {
+                                view.show_volume(Some(Volume::Stream), cx);
                             }
-                            app.stream_volumes.set(&target, level);
-                            cx.notify();
+                        }))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.update_call(cx, |app, target| {
+                                let mut saved = app.phone.streams_before_mute.remove(target);
+                                let level =
+                                    toggle_level(app.stream_volumes.get(target), &mut saved);
+                                if let Some(level) = saved {
+                                    app.phone
+                                        .streams_before_mute
+                                        .insert(target.to_owned(), level);
+                                }
+                                app.stream_volumes.set(target, level);
+                            });
                         }))
                     })
                     .child(render_monitor_icon(
@@ -227,17 +423,41 @@ impl SeikaApp {
                 button("pip-stop", stop_label)
                     .relative()
                     .bg(rgb(0xcf3e50))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        if local {
-                            app.stop_screen_sharing_now();
-                        } else {
-                            app.stop_or_hide_remote_screen(stop.clone());
-                        }
-                        cx.notify();
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.update_call(cx, |app, sender| {
+                            if sender == "local" {
+                                app.stop_screen_sharing_now();
+                            } else {
+                                app.stop_or_hide_remote_screen(sender.to_owned());
+                            }
+                        });
                     }))
                     .child(render_monitor_icon(rgb(0xffffff), None))
-                    .child(render_stop_ring(0.)),
+                    .child(render_stop_ring(rgb(0xffffff), 0.)),
+            );
+        div()
+            .id("pip-tools")
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(if compact { 3. } else { 5. }))
+            .on_hover(cx.listener(|view, inside: &bool, _, cx| {
+                if !inside {
+                    view.show_volume(None, cx);
+                }
+            }))
+            .when_some(
+                self.volume
+                    .filter(|v| *v == Volume::Voice || stream_available),
+                |d, channel| {
+                    let (level, label) = match channel {
+                        Volume::Voice => (voice, 401),
+                        Volume::Stream => (stream, 402),
+                    };
+                    d.child(self.slider(channel, level, app.i18n.t(label).into(), compact, pal, cx))
+                },
             )
+            .child(row)
             .into_any_element()
     }
 }
@@ -247,29 +467,56 @@ impl Render for PipWindowView {
         if let Some(old) = self.retired.take() {
             let _ = window.drop_image(old);
         }
-        let controls = if window.is_window_hovered() {
-            self.current_tile.as_ref().and_then(|(id, _, _)| {
-                let sender = id.strip_suffix(":screen")?;
-                self.owner
-                    .update(cx, |app, cx| {
-                        (app.phone.connection == Some(self.connection))
-                            .then(|| app.pip_controls(sender, cx))
-                    })
-                    .ok()
-                    .flatten()
-            })
-        } else {
-            None
+        self.frame.prepare(window);
+        if !window.is_window_hovered() {
+            self.finish_drag(cx);
+            self.volume = None;
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            window.remove_window();
+            return div();
         };
-        div()
+        let app = owner.read(cx);
+        if app.phone.connection != Some(self.connection) {
+            window.remove_window();
+            return div();
+        }
+        let mut pal = app.resolve_palette(app.last_system_dark);
+        pal.window_radius = titlebar::window_radius(window);
+        let compact = titlebar::compact_pip(window);
+        let controls = self
+            .sender()
+            .filter(|_| window.is_window_hovered())
+            .map(|sender| self.pip_controls(app, sender, compact, pal, cx));
+        let content = div()
             .id("pip-content")
             .relative()
             .size_full()
             .overflow_hidden()
+            .rounded(px(pal.window_radius))
             .bg(rgb(0x0d0e11))
+            .on_mouse_move(cx.listener(|view, ev: &gpui::MouseMoveEvent, _, cx| {
+                if view.dragging {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        view.adjust(ev.position.x, cx);
+                    } else {
+                        view.finish_drag(cx);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|view, ev: &gpui::MouseUpEvent, _, cx| {
+                    if view.dragging {
+                        view.adjust(ev.position.x, cx);
+                        view.finish_drag(cx);
+                    }
+                }),
+            )
             .when_some(self.current_tile.as_ref(), |el, (_, _, image)| {
                 el.child(
                     img(image.clone())
+                        .rounded(px(pal.window_radius))
                         .absolute()
                         .inset_0()
                         .size_full()
@@ -280,60 +527,35 @@ impl Render for PipWindowView {
                 el.child(
                     div()
                         .absolute()
-                        .bottom(px(9.))
+                        .bottom(px(if compact { 5. } else { 12. }))
                         .left_0()
                         .right_0()
                         .flex()
                         .justify_center()
                         .child(buttons),
                 )
-            })
-            .when(self.sources.len() > 1, |el| {
-                el.child(
-                    div()
-                        .id("next-screen")
-                        .aria_label(self.next_label.clone())
-                        .absolute()
-                        .top(px(10.))
-                        .right(px(12.))
-                        .size(px(36.))
-                        .rounded_full()
-                        .bg(rgb(0x25262c))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_frame(true, cx);
-                            cx.notify();
-                        }))
-                        .child(
-                            canvas(
-                                |_, _, _| {},
-                                |b, _, window, _| {
-                                    let mut path = PathBuilder::stroke(px(2.));
-                                    for (left, y, dir) in [(9., 14., 1.), (27., 22., -1.)] {
-                                        let p = |x: f32, dy: f32| {
-                                            b.origin + point(px(left + x * dir), px(y + dy))
-                                        };
-                                        path.move_to(p(18., 0.));
-                                        path.line_to(p(0., 0.));
-                                        path.move_to(p(5., -5.));
-                                        path.line_to(p(0., 0.));
-                                        path.line_to(p(5., 5.));
-                                    }
-                                    if let Ok(path) = path.build() {
-                                        window.paint_path(path, rgb(0xffffff));
-                                    }
-                                },
-                            )
-                            .size_full(),
-                        ),
-                )
-            })
+            });
+        self.frame.wrap(
+            div().size_full().font_family("Inter"),
+            content,
+            app,
+            pal,
+            window,
+        )
     }
 }
 
-fn placement(display: Bounds<Pixels>, config: &seika_core::config::AppConfig) -> Bounds<Pixels> {
-    let w = px(config.pip_width as f32).min(display.size.width);
-    let h = px(config.pip_height as f32).min(display.size.height);
+fn placement(
+    display: Bounds<Pixels>,
+    config: &seika_core::config::AppConfig,
+    client: bool,
+) -> Bounds<Pixels> {
+    let outer = titlebar::panel_size(
+        size(px(config.pip_width as f32), px(config.pip_height as f32)),
+        client,
+    );
+    let w = outer.width.min(display.size.width);
+    let h = outer.height.min(display.size.height);
     let x = if config.pip_corner % 2 == 1 {
         px(0.)
     } else {
@@ -347,17 +569,42 @@ fn placement(display: Bounds<Pixels>, config: &seika_core::config::AppConfig) ->
     Bounds::new(display.origin + point(x, y), size(w, h))
 }
 
+// A server-drawn X11 border bypasses GPUI's client resize handles.
+fn lock_native_border(window: &Window) -> Result<(), Box<dyn std::error::Error>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::{properties::WmSizeHints, protocol::xproto::ConnectionExt};
+
+    if !matches!(window.window_decorations(), gpui::Decorations::Server) {
+        return Ok(());
+    }
+    let RawWindowHandle::Xcb(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
+        return Ok(());
+    };
+    let id = handle.window.get();
+    let (conn, _) = x11rb::connect(None)?;
+    let geometry = conn.get_geometry(id)?.reply()?;
+    let pixels = (i32::from(geometry.width), i32::from(geometry.height));
+    let mut hints = WmSizeHints::get_normal_hints(&conn, id)?
+        .reply()?
+        .unwrap_or_default();
+    hints.min_size = Some(pixels);
+    hints.max_size = Some(pixels);
+    hints.set_normal_hints(&conn, id)?.check()?;
+    Ok(())
+}
+
 /// Opens a dedicated GPUI PiP window with a separate title (`Seika PiP`) and Wayland `app_id`
 /// (`io.github.yrmuq.Seika.PiP`) so KDE Window Rules can target it independently.
 pub(crate) fn open_pip_window(
+    app: &SeikaApp,
     connection: Uuid,
-    open_flag: Arc<AtomicBool>,
     close_requested: Arc<AtomicBool>,
-    config: &seika_core::config::AppConfig,
     display: Option<Bounds<Pixels>>,
-    next_label: String,
-    cx: &mut Context<crate::app::SeikaApp>,
+    cx: &mut Context<SeikaApp>,
 ) {
+    let open_flag = app.pip_open.clone();
+    let config = &app.config;
+    let next_label = app.i18n.t(146).to_owned();
     if open_flag.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -365,46 +612,51 @@ pub(crate) fn open_pip_window(
     let flag = open_flag.clone();
     let bounds = display
         .or_else(|| cx.primary_display().map(|d| d.visible_bounds()))
-        .map(|b| placement(b, config))
+        .map(|b| placement(b, config, app.frame.client))
         .unwrap_or_else(|| {
             Bounds::centered(
                 None,
-                size(px(config.pip_width as f32), px(config.pip_height as f32)),
+                titlebar::panel_size(
+                    size(px(config.pip_width as f32), px(config.pip_height as f32)),
+                    app.frame.client,
+                ),
                 cx,
             )
         });
-    let icon = image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
-        .ok()
-        .map(|img| Arc::new(img.to_rgba8()));
-
+    let frame = titlebar::WindowFrame::new(titlebar::FrameStyle::Pip);
     let owner = cx.weak_entity();
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(format!("{} PiP", seika_core::APP_NAME).into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
-            icon,
+            icon: crate::load_app_icon(),
+            is_resizable: false,
             focus: false,
             app_id: Some(format!("{}.PiP", seika_core::APP_ID)),
-            ..Default::default()
+            ..frame.options()
         },
         move |window, cx| {
+            if let Err(error) = lock_native_border(window) {
+                tracing::warn!(%error, "Cannot lock the native PiP border");
+            }
             cx.new(|cx| {
                 if let Some(app) = owner.upgrade() {
                     cx.observe(&app, |_, _, cx| cx.notify()).detach();
                 }
-                PipWindowView::new(
+                let mut view = PipWindowView {
+                    frame,
                     owner,
                     connection,
                     open_flag,
-                    close_requested,
                     next_label,
-                    window,
-                    cx,
-                )
+                    sources: vec![],
+                    current_tile: None,
+                    retired: None,
+                    dragging: false,
+                    volume: None,
+                    rail_left: Default::default(),
+                };
+                view.start(close_requested, window, cx);
+                view
             })
         },
     );
@@ -424,6 +676,19 @@ pub(crate) fn open_pip_window(
 mod tests {
     use super::*;
     #[test]
+    fn slider_endpoints_and_drags_past_the_rail_are_clamped() {
+        for (x, level) in [
+            (-8., 0),
+            (0., 0),
+            (RAIL / 2., 100),
+            (RAIL, 200),
+            (RAIL + 10., 200),
+        ] {
+            assert_eq!(percent_at(px(x)), level);
+        }
+    }
+
+    #[test]
     fn mute_restores_the_original_level() {
         let mut saved = None;
         assert_eq!(toggle_level(168, &mut saved), 0);
@@ -440,10 +705,16 @@ mod tests {
             .enumerate()
         {
             cfg.pip_corner = i as u8;
-            assert_eq!(placement(display, &cfg).origin, point(px(x), px(y)));
+            assert_eq!(placement(display, &cfg, false).origin, point(px(x), px(y)));
         }
+        cfg.pip_corner = 0;
+        let pip = placement(display, &cfg, true);
+        assert_eq!(pip.right(), display.right());
+        assert_eq!(pip.bottom(), display.bottom());
+        assert_eq!(pip.size, size(px(676.), px(396.)));
         cfg.pip_width = 4000;
         cfg.pip_height = 3000;
-        assert_eq!(placement(display, &cfg), display);
+        assert_eq!(placement(display, &cfg, false), display);
+        assert_eq!(placement(display, &cfg, true), display);
     }
 }

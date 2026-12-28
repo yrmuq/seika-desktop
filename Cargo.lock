@@ -6226,6 +6226,7 @@ dependencies = [
  "image",
  "pulldown-cmark",
  "qrcode",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "scraper",
@@ -6242,6 +6243,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "uuid",
+ "x11rb",
 ]
 
 [[package]]

@@ -293,7 +293,7 @@ pub struct SeikaApp {
     pub(crate) window_height: f32,
     pub(crate) resize_peer: bool,
     pub(crate) editing_profile: bool,
-    title_drag: Option<Point<Pixels>>,
+    pub(crate) frame: titlebar::WindowFrame,
     background_jobs: Vec<oneshot::Receiver<Completion>>,
     pending_actions: HashSet<(&'static str, Uuid)>,
     workspace_pending: bool,
@@ -490,7 +490,12 @@ fn share_changes(old: &CallSnapshot, new: &CallSnapshot) -> (bool, bool) {
 }
 
 impl SeikaApp {
-    pub fn new(rt: Arc<Runtime>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        rt: Arc<Runtime>,
+        frame: titlebar::WindowFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         cx.observe_window_activation(window, |app, window, cx| {
@@ -607,7 +612,7 @@ impl SeikaApp {
             window_height: window.viewport_size().height.into(),
             resize_peer: false,
             editing_profile: false,
-            title_drag: None,
+            frame,
             fold: motion::FoldUi::default(),
             phone: Default::default(),
             activity: Default::default(),
@@ -1954,12 +1959,10 @@ impl SeikaApp {
             self.pip_close_req.store(true, Ordering::Relaxed);
         } else if let Some(connection) = self.phone.connection {
             crate::pip::open_pip_window(
+                self,
                 connection,
-                self.pip_open.clone(),
                 self.pip_close_req.clone(),
-                &self.config,
                 self.display_bounds,
-                self.i18n.t(146).to_string(),
                 cx,
             );
         }
@@ -1972,6 +1975,17 @@ impl SeikaApp {
         self.dragging_field = None;
         self.dragging_slider = None;
         self.call_popover = None;
+    }
+
+    pub(crate) fn set_voice_level(&mut self, percent: u16) {
+        self.phone.voice_before_mute = None;
+        self.config.call_volume = percent.min(200);
+        self.apply_call_volume(self.config.call_volume);
+    }
+
+    pub(crate) fn set_stream_level(&mut self, sender: &str, percent: u16) {
+        self.phone.streams_before_mute.remove(sender);
+        self.stream_volumes.set(sender, percent);
     }
 
     pub(crate) fn apply_call_volume(&mut self, percent: u16) {
@@ -2053,14 +2067,10 @@ impl SeikaApp {
             }
             SliderKind::Clicks => self.set_click_suppression((t * 100.).round() as u8),
             SliderKind::MicVolume => self.set_mic_volume((t * 200.).round() as u8),
-            SliderKind::CallVolume => {
-                self.phone.voice_before_mute = None;
-                self.config.call_volume = (t * 200.).round() as u16;
-                self.apply_call_volume(self.config.call_volume);
+            SliderKind::CallVolume => self.set_voice_level((t * 200.).round() as u16),
+            SliderKind::StreamVolume(id) => {
+                self.set_stream_level(&id.to_string(), (t * 200.).round() as u16)
             }
-            SliderKind::StreamVolume(id) => self
-                .stream_volumes
-                .set(&id.to_string(), (t * 200.).round() as u16),
             SliderKind::Delay => self.config.test_delay = (t * 300.).round() as u16 * 10,
         }
         if let Some(test) = &self.mic_test {
@@ -5290,10 +5300,7 @@ impl SeikaApp {
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.main_window_active = window.is_window_active();
-        let inset = titlebar::inset(window);
-        if window.client_inset() != Some(inset) {
-            window.set_client_inset(inset);
-        }
+        let inset = self.frame.prepare(window);
         self.window_height = (window.viewport_size().height - inset * 2.).into();
         self.window_width = (window.viewport_size().width - inset * 2.)
             .max(px(0.))
@@ -5314,7 +5321,7 @@ impl Render for SeikaApp {
             self.password_visible = false;
         }
         if !window.is_window_active() {
-            self.title_drag = None;
+            self.frame.end_drag();
             self.resize_peer = false;
             if !self.phone.panel_focused {
                 self.hardware.hold = None;
@@ -5384,14 +5391,7 @@ impl SeikaApp {
                 }
                 return;
             }
-            if !settings && let Some(start) = app.title_drag {
-                let delta = ev.position - start;
-                if ev.pressed_button != Some(MouseButton::Left) {
-                    app.title_drag = None;
-                } else if delta.x.abs() + delta.y.abs() >= px(3.) {
-                    app.title_drag = None;
-                    window.start_window_move();
-                }
+            if !settings && app.frame.dragging() {
                 return;
             }
             if app.prefs.drag.is_some() {
@@ -5401,7 +5401,6 @@ impl SeikaApp {
             app.handle_mouse_move(ev, cx)
         });
         let release = cx.listener(|app, ev: &MouseUpEvent, _, cx| {
-            app.title_drag = None;
             app.handle_mouse_up(ev, cx);
         });
 
@@ -5447,48 +5446,10 @@ impl SeikaApp {
                 .absolute()
                 .size_0(),
             );
-        if !settings && let Some(tiling) = titlebar::client_frame(window) {
-            let frame = div()
-                .relative()
-                .size_full()
-                .flex()
-                .flex_col()
-                .when(inset > px(0.), |d| {
-                    d.rounded(px(pal.window_radius))
-                        .shadow(vec![gpui::BoxShadow {
-                            color: gpui::rgba(0x0807114a).into(),
-                            offset: point(px(0.), px(4.)),
-                            blur_radius: px(10.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                })
-                .child(self.titlebar(pal, window, cx))
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(body),
-                )
-                .when(inset > px(0.), |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(px(pal.window_radius))
-                            .border_1()
-                            .border_color(pal.text.opacity(0.20)),
-                    )
-                })
-                .when(window.is_resizable() && !window.is_maximized(), |root| {
-                    titlebar::resize_handles(root, tiling)
-                });
-            root.p(inset).child(frame)
-        } else {
+        if settings {
             root.child(body)
+        } else {
+            self.frame.wrap(root, body, self, pal, window)
         }
     }
 }

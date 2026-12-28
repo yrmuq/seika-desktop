@@ -16,7 +16,7 @@ mod workspace;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use image::RgbaImage;
 use seika_media::probe_capabilities;
 use tracing_subscriber::EnvFilter;
@@ -170,22 +170,16 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
         let rt_clone = rt.clone();
         let icon_clone = window_icon.clone();
+        let frame = app::titlebar::WindowFrame::new(app::titlebar::FrameStyle::Main);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_decorations: Some(gpui::WindowDecorations::Client),
-                window_background: gpui::WindowBackgroundAppearance::Transparent,
-                titlebar: Some(TitlebarOptions {
-                    title: Some(APP_NAME.into()),
-                    appears_transparent: true,
-                    traffic_light_position: None,
-                }),
                 icon: icon_clone,
                 app_id: Some(APP_ID.to_string()),
-                ..Default::default()
+                ..frame.options()
             },
             move |window, cx| {
-                let view = cx.new(|cx| SeikaApp::new(rt_clone, window, cx));
+                let view = cx.new(|cx| SeikaApp::new(rt_clone, frame, window, cx));
                 cx.activate(true);
                 view
             },

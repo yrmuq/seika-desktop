@@ -42,6 +42,25 @@ pub fn playback_gain(percent: u16) -> f32 {
     f32::from(percent.min(200)) / 100.0
 }
 
+#[cfg(any(feature = "livekit-rtc", test))]
+pub(crate) fn apply_share_volume(samples: &mut [i16], percent: u16) {
+    match percent {
+        0 => samples.fill(0),
+        100 => {}
+        _ => {
+            let gain = playback_gain(percent);
+            for sample in samples {
+                let value = f32::from(*sample) * gain;
+                *sample = if gain > 1. {
+                    (soft_limit(value / 32768.) * 32768.).round() as i16
+                } else {
+                    value.round() as i16
+                };
+            }
+        }
+    }
+}
+
 /// Neural RNNoise denoiser (`nnnoiseless`) + impulsive mouse-click / keyboard-clack suppressor.
 ///
 /// Runs on 48 kHz 10 ms (`480`-sample) stereo frames BEFORE `StudioVoiceLeveler` so steady fan,
@@ -291,6 +310,22 @@ impl StudioVoiceLeveler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_audio_respects_mute_unity_and_boost_without_wrapping() {
+        let input = [i16::MIN, -600, 0, 800, i16::MAX];
+        let mut audio = input;
+        apply_share_volume(&mut audio, 100);
+        assert_eq!(audio, input);
+        apply_share_volume(&mut audio, 50);
+        assert_eq!(audio, [-16384, -300, 0, 400, 16384]);
+        audio = input;
+        apply_share_volume(&mut audio, 200);
+        assert_eq!(&audio[1..4], &[-1200, 0, 1600]);
+        assert!(audio[0] < -30000 && audio[4] > 30000);
+        apply_share_volume(&mut audio, 0);
+        assert_eq!(audio, [0; 5]);
+    }
 
     #[test]
     fn quiet_mic_is_boosted_to_broadcast_level() {

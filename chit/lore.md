@@ -2,7 +2,7 @@
 
 ## Required Behavior
 
-- Match the main title bar to the current palette. Keep the system frame when the window manager requires it, and hide the custom frame in system fullscreen. Round and outline all four corners of free-standing main windows with client decorations and reserve space for a soft shadow. Leave tiled and maximized edges flush. Keep the floating settings window independent.
+- Use compact window buttons, a thin outline and the same corner radius for all three windows. Show the app icon, name and dividing line only on the main window. Keep the system titles for window rules. Keep the system frame when the window manager requires it, and hide the custom frame in system fullscreen. Reserve space for a soft shadow on free-standing windows with client decorations. Leave tiled and maximized edges flush. Keep the floating settings window independent.
 - Isolate development shortcuts, settings, caches and sessions under io.github.yrmuq.Seika.Dev. Keep stable data in place.
 - Run network actions off the UI thread. Merge incoming messages, edits and deletions into pending history pages without restarting the load on each event.
 - Persist rotated sessions before fetching unread totals so a list failure cannot invalidate the saved login.
@@ -21,8 +21,8 @@
 - Display the actual host for plain links, preserve the original URL on copy, and leave authored Markdown/HTML link text intact. Only a single plain link may request a page preview. External image consent also covers page metadata and favicons.
 - In one-to-one calls a short press stops the other screen share, while a 1.5-second hold ends the call. Group viewers only hide a share locally.
 - Use the selected palette throughout pending and active call panels. Keep video backdrops black. Overlay the sender name on the video without reserving a footer. Keep a full participant row visible above the controls, including when controls wrap.
-- Open Seika Call or Seika dev Call once per confirmed join. Show the current speaker and elapsed time since the local join. Closing the window leaves the call running.
-- Hovering over PiP exposes separate microphone, voice, stream audio and stop or hide controls. Share the latest video frame between windows. Pace capture independently of preview work and discard stale raw frames. Play distinct start and stop sounds for local and remote shares, excluding local hide and resume.
+- Open Seika Call or Seika dev Call once per confirmed join. Place the timer below the current speaker’s name. Group media controls in one pill and keep Hang Up separate. Closing the window leaves the call running.
+- Use the full PiP area for video and disable edge resizing. Overlay both button groups only while hovered, even on a still frame. Hovering over the speaker or monitor shows the corresponding 0–200% slider. Clicking toggles mute and restores the previous level. On a local share, the monitor adjusts outgoing audio only if capture is already enabled. Share the latest video frame between windows. Pace capture independently of preview work and discard stale raw frames. Play distinct start and stop sounds for local and remote shares, excluding local hide and resume.
 - Show the packaged version in Settings → About. Display dev builds as dev.N.
 - The speaker controls voices. The monitor with a speaker immediately before Stop or Hide controls that sender’s screen audio (0–200%, local, reset on call end). Apply levels before mixing. Accept encrypted Android `seika-screen-opus-v1` packets (mono 48 kHz, 20 ms) only for visible shares without native screen audio.
 
