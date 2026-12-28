@@ -182,7 +182,7 @@ impl WindowFrame {
         let outside = self.drag.clone();
         let controls = window.window_controls();
         // Maximizing is independent of dragging a resize edge on fixed-size panels.
-        let zoom = controls.maximize;
+        let zoom = controls.maximize && self.style != FrameStyle::Call;
         let maximized = window.is_maximized();
         let main = self.style == FrameStyle::Main;
         let pip = self.style == FrameStyle::Pip;

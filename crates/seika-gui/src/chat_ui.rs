@@ -4,7 +4,38 @@ use crate::{
     preview::Source,
 };
 use gpui::{Div, rgba};
+use seika_core::models::ChatMessage;
 use uuid::Uuid;
+
+fn message_actions(
+    msg: &ChatMessage,
+    viewer: Option<Uuid>,
+    chat: Option<&ChatSummary>,
+) -> Vec<u32> {
+    let mut actions = vec![290, 291];
+    let Some(user) = viewer else { return actions };
+    if msg.call_history.is_some() {
+        return actions;
+    }
+    if msg.sender_user_id == Some(user) && msg.sender_bot_id.is_none() {
+        if Utc::now() - msg.created_at < chrono::Duration::hours(3) {
+            actions.push(292);
+        }
+        actions.push(89);
+    } else if msg.sender_user_id.is_none()
+        && let (Some(bot), Some(chat)) = (msg.sender_bot_id, chat)
+        && chat.id == msg.chat_id
+        && chat.kind == "direct"
+        && chat.is_bot_dm
+        && chat
+            .bots
+            .iter()
+            .any(|b| b.bot_id == bot && b.owner_id == user)
+    {
+        actions.push(89);
+    }
+    actions
+}
 
 impl SeikaApp {
     pub(super) fn chat_popup(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
@@ -51,16 +82,9 @@ impl SeikaApp {
                 let Some(msg) = self.messages.iter().find(|m| m.id == id) else {
                     return div();
                 };
-                let mut actions = vec![290, 291];
-                if msg.sender_user_id.is_some()
-                    && msg.sender_user_id == self.session.as_ref().map(|s| s.user.id)
-                    && msg.sender_bot_id.is_none()
-                {
-                    if Utc::now() - msg.created_at < chrono::Duration::hours(3) {
-                        actions.push(292);
-                    }
-                    actions.push(89);
-                }
+                let viewer = self.session.as_ref().map(|s| s.user.id);
+                let chat = self.chats.iter().find(|c| c.id == msg.chat_id);
+                let actions = message_actions(msg, viewer, chat);
                 (pos, id, actions)
             }
             Popup::Delete(id) => {
@@ -532,5 +556,51 @@ impl SeikaApp {
                 )
                 .child(download),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_bot_owner_in_own_direct_chat_can_delete_but_not_edit_bot_posts() {
+        let (owner, bot, dm) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let mut chat: ChatSummary = serde_json::from_value(json!({
+            "id": dm, "kind": "direct", "governance_mode": "direct", "is_bot_dm": true,
+            "bots": [{"bot_id": bot, "owner_id": owner, "name": "Weather"}]
+        }))
+        .unwrap();
+        let mut msg: ChatMessage = serde_json::from_value(json!({
+            "id": Uuid::now_v7(), "chat_id": dm, "sender_bot_id": bot, "created_at": Utc::now()
+        }))
+        .unwrap();
+        assert_eq!(
+            message_actions(&msg, Some(owner), Some(&chat)),
+            [290, 291, 89]
+        );
+        assert_eq!(
+            message_actions(&msg, Some(Uuid::now_v7()), Some(&chat)),
+            [290, 291]
+        );
+        assert_eq!(message_actions(&msg, None, Some(&chat)), [290, 291]);
+        assert_eq!(message_actions(&msg, Some(owner), None), [290, 291]);
+        chat.kind = "group".into();
+        assert_eq!(message_actions(&msg, Some(owner), Some(&chat)), [290, 291]);
+        chat.kind = "direct".into();
+        msg.sender_bot_id = Some(Uuid::now_v7());
+        assert_eq!(message_actions(&msg, Some(owner), Some(&chat)), [290, 291]);
+        msg.sender_bot_id = None;
+        msg.sender_user_id = Some(owner);
+        assert_eq!(
+            message_actions(&msg, Some(owner), Some(&chat)),
+            [290, 291, 292, 89]
+        );
+        msg.created_at -= chrono::Duration::hours(4);
+        assert_eq!(
+            message_actions(&msg, Some(owner), Some(&chat)),
+            [290, 291, 89]
+        );
     }
 }

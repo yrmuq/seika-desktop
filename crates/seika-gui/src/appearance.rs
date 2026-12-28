@@ -194,7 +194,7 @@ impl SeikaApp {
 
     pub(crate) fn peer_panel_width(&self) -> f32 {
         if self.active_modal != Some(ActiveModal::PeerProfile)
-            || self.call_fullscreen
+            || self.expanded_chat()
             || self.window_width <= 1150.
             || self.window_width - self.sidebar_width < 625.
         {

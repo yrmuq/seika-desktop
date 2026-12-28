@@ -190,7 +190,7 @@ fn default_sidebar_width() -> f32 {
     362.0
 }
 
-fn default_call_stage_height() -> f32 {
+pub const fn default_call_stage_height() -> f32 {
     340.0
 }
 

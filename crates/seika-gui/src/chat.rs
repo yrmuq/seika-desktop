@@ -1045,7 +1045,7 @@ impl SeikaApp {
         {
             return dirty;
         }
-        if self.selected_chat_id.is_none() || self.messages.is_empty() || self.call_fullscreen {
+        if self.selected_chat_id.is_none() || self.messages.is_empty() || self.expanded_chat() {
             if self.messages.is_empty() {
                 self.chat.restore = false;
                 self.chat.animating = false;

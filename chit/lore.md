@@ -10,6 +10,7 @@
 - Preserve unreadable draft files and save new text separately. Keep the current chat open if saving fails.
 
 - Show one bot token on creation or rotation. A missing token prefix means the owner needs to issue a token before using webhooks.
+- Offer Delete on bot posts only in the owner's direct chat with the sending bot. Keep Edit for the user's own messages.
 - Native Linux GUI built on GPUI (`gpui` + `gpui_platform` with `wayland` and `x11` backends) running natively on Wayland without XWayland and natively on X11 without a Wayland compositor.
 - Accepting `--window` opens the main GPUI window titled `Seika` (or `Seika dev` for development builds) cleanly for both normal launches and headless CI checks (`shared-ci/desktop/gui.sh`).
 - Server URL is stored only in user preferences (`XDG_DATA_HOME/io.github.yrmuq.Seika/config.json`) and never baked into data structures, allowing instant reconnection when a Seika server migrates to a new domain.
@@ -20,8 +21,11 @@
 - Keep external image requests separate from authenticated attachments to prevent message authors receiving Seika credentials. Disabling automatic external loading must leave attachment previews available.
 - Display the actual host for plain links, preserve the original URL on copy, and leave authored Markdown/HTML link text intact. Only a single plain link may request a page preview. External image consent also covers page metadata and favicons.
 - In one-to-one calls a short press stops the other screen share, while a 1.5-second hold ends the call. Group viewers only hide a share locally.
-- Use the selected palette throughout pending and active call panels. Keep video backdrops black. Overlay the sender name on the video without reserving a footer. Keep a full participant row visible above the controls, including when controls wrap.
+- Use the selected palette throughout pending and active call panels. Keep video backdrops black. Overlay the sender name on the video without reserving a footer. Keep a full participant row visible above the controls, including when controls wrap. In direct calls, keep the pair of cards centered on the call pane. Move them up into the header only if both sides have room. Preserve manual divider adjustments.
 - Open Seika Call or Seika dev Call once per confirmed join. Place the timer below the current speaker’s name. Group smaller media controls in one pill and keep Hang Up separate. Closing Call or PiP leaves the call running. Closing the main window leaves the call and exits Seika even if Call and PiP are open.
+- Keep Call compact with no maximize button or double-click zoom. Always show the voice and stream sliders horizontally in the Call header without resizing the window.
+- With automatic PiP off, expand the call in its chat once per new screen share. Respect manual collapse on later frames. With automatic PiP on, only incoming shares trigger PiP.
+- Keep the same dimmed backdrop while switching from My Account to Settings.
 - Use the full PiP area for video and disable edge resizing. Overlay both button groups only while hovered, even on a still frame. Hovering over the speaker or monitor shows the corresponding 0–200% slider. Clicking toggles mute and restores the previous level. On a local share, the monitor adjusts outgoing audio only if capture is already enabled. Share the latest video frame between windows. Pace capture independently of preview work and discard stale raw frames. Play distinct start and stop sounds for local and remote shares, excluding local hide and resume.
 - Show the packaged version in Settings → About. Display dev builds as dev.N.
 - The speaker controls voices. The monitor with a speaker immediately before Stop or Hide controls that sender’s screen audio (0–200%, local, reset on call end). Apply levels before mixing. Accept encrypted Android `seika-screen-opus-v1` packets (mono 48 kHz, 20 ms) only for visible shares without native screen audio.

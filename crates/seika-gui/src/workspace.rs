@@ -28,6 +28,21 @@ use crate::theme::{Palette, avatar_color_for, hsv_to_rgb_u32, on_fill, readable_
 
 const FEED_WIDTH: f32 = 945.;
 
+const CALL_PADDING: f32 = 16.;
+const HEADER_GAP: f32 = 8.;
+const CARD_GAP: f32 = 10.;
+
+fn call_pair_width(card: f32) -> f32 {
+    2. * card + CARD_GAP
+}
+
+fn fits_call_header(width: f32, identity: f32, card: f32, pip: bool) -> bool {
+    let actions = if pip { 82. } else { 38. };
+    // Equal side columns keep the pair centered on the call pane.
+    let side = CALL_PADDING + HEADER_GAP + identity.ceil().max(actions);
+    width >= call_pair_width(card) + 2. * side
+}
+
 fn sort_chats(chats: &mut [&ChatSummary], now: i64) {
     use std::cmp::Reverse;
     chats.sort_by_key(|chat| {
@@ -100,7 +115,7 @@ impl gpui::Render for ChatBackdrop {
                             .opacity(1. / (i + 1) as f32)
                             .child(app.render_sidebar(pal, cx))
                             .child(div().w(px(1.)).h_full().flex_shrink_0().bg(pal.border))
-                            .child(app.render_main_pane(pal, cx)),
+                            .child(app.render_main_pane(pal, window, cx)),
                     );
                 }
                 layer
@@ -126,7 +141,8 @@ impl SeikaApp {
     }
 
     fn settings_in_front(&self) -> bool {
-        self.prefs.open && (self.prefs.focused || !self.main_window_active)
+        self.prefs.open
+            && (self.prefs.focused || !self.main_window_active || self.prefs.popup.animating())
     }
 
     pub(crate) fn blur_chat(&self) -> bool {
@@ -141,6 +157,7 @@ impl SeikaApp {
     pub(crate) fn render_workspace(
         &self,
         pal: Palette,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let blur = self.blur_chat();
@@ -185,7 +202,7 @@ impl SeikaApp {
             .when(!blur, |root| {
                 root.child(self.render_sidebar(pal, cx))
                     .child(div().w(px(1.)).h_full().flex_shrink_0().bg(pal.border))
-                    .child(self.render_main_pane(pal, cx))
+                    .child(self.render_main_pane(pal, window, cx))
             })
             .child(
                 div()
@@ -210,7 +227,7 @@ impl SeikaApp {
                     ),
             )
             .when(
-                self.active_modal == Some(ActiveModal::PeerProfile) && !self.call_fullscreen,
+                self.active_modal == Some(ActiveModal::PeerProfile) && !self.expanded_chat(),
                 |root| root.child(self.peer_panel(pal, cx)),
             );
 
@@ -328,7 +345,7 @@ impl SeikaApp {
                     .absolute()
                     .inset_0()
                     .rounded_b(px(pal.window_radius))
-                    .bg(pal.modal_backdrop.opacity(self.prefs.popup.frame().1)),
+                    .bg(pal.modal_backdrop.opacity(self.prefs.backdrop_opacity())),
             );
         }
         if let Some(modal) = self.active_modal
@@ -1091,7 +1108,12 @@ impl SeikaApp {
             )
     }
 
-    fn render_main_pane(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_main_pane(
+        &self,
+        pal: Palette,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut container = div()
             .relative()
             .flex_1()
@@ -1389,7 +1411,7 @@ impl SeikaApp {
 
         // Call stage when in call in this chat
         if in_this_call {
-            pane = pane.child(self.render_call_stage(chat, pal, cx));
+            pane = pane.child(self.render_call_stage(chat, pal, window, cx));
             if !self.call_fullscreen {
                 pane = pane.child(
                     div()
@@ -1710,6 +1732,7 @@ impl SeikaApp {
         &self,
         chat: &ChatSummary,
         pal: Palette,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut tiles: Vec<&RenderedVideoTile> = self.video_tiles.values().collect();
@@ -1738,6 +1761,32 @@ impl SeikaApp {
             };
 
         let title = self.chat_display_title(chat);
+        let card_width = pal
+            .metrics
+            .get(Metric::CardWidth)
+            .max(pal.metrics.get(Metric::CallAvatar) + 24.);
+        let inline = chat.kind == "direct"
+            && cards
+            && self.pending_screen_rx.is_none()
+            && self.call_snapshot.participants.len() == 1
+            && self.call_snapshot.hidden_screen_senders.is_empty()
+            && {
+                let measure = |s: &str, metric, weight| {
+                    let mut run = window.text_style().to_run(s.len());
+                    run.font.weight = weight;
+                    f32::from(
+                        window
+                            .text_system()
+                            .layout_line(s, px(pal.metrics.get(metric)), &[run], None)
+                            .width,
+                    )
+                };
+                let name = measure(&title, Metric::Title, gpui::FontWeight::BOLD);
+                let status =
+                    measure(&status_label, Metric::CallStatus, gpui::FontWeight::NORMAL) + 14.;
+                let identity = pal.metrics.get(Metric::HeaderAvatar) + 10. + name.max(status);
+                fits_call_header(self.chat_width(), identity, card_width, has_screen_tile)
+            };
         let mut top_left = div()
             .flex()
             .min_w_0()
@@ -1811,7 +1860,7 @@ impl SeikaApp {
             );
         }
 
-        let mut top_right = div().flex().items_center().gap(px(6.0));
+        let mut top_right = div().flex().flex_shrink_0().items_center().gap(px(6.0));
         if has_screen_tile {
             top_right = top_right.child(
                 div()
@@ -1910,8 +1959,7 @@ impl SeikaApp {
                 .justify_center()
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.call_fullscreen = !this.call_fullscreen;
-                    this.call_popover = None;
+                    this.set_call_expanded(!this.call_fullscreen);
                     cx.notify();
                 }))
                 .child(render_expand_icon(
@@ -1928,10 +1976,9 @@ impl SeikaApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(HEADER_GAP))
             .flex_shrink_0()
-            .child(top_left)
-            .child(top_right);
+            .child(top_left.when(inline, |d| d.flex_1()));
 
         let mut video_area = div()
             .flex_1()
@@ -1941,7 +1988,7 @@ impl SeikaApp {
             .when(tiles.is_empty(), |el| el.flex_wrap())
             .items_center()
             .justify_center()
-            .gap(px(10.0));
+            .gap(px(CARD_GAP));
 
         if tiles.is_empty() {
             if show_list {
@@ -1959,7 +2006,6 @@ impl SeikaApp {
                     .map_or("You", |s| s.user.display_name.as_str());
                 let avatar = pal.metrics.get(Metric::CallAvatar);
                 let participant = pal.metrics.get(Metric::Participant);
-                let width = pal.metrics.get(Metric::CardWidth).max(avatar + 24.);
                 let card = |name: &str,
                             image: Option<&AvatarImage>,
                             speaking: bool,
@@ -1977,7 +2023,7 @@ impl SeikaApp {
                         }
                     };
                     div()
-                        .w(px(width))
+                        .w(px(card_width))
                         .min_h(px(pal.metrics.get(Metric::CardHeight)))
                         .flex_shrink_0()
                         .py(px(10.))
@@ -2205,7 +2251,12 @@ impl SeikaApp {
                 }
             }
         }
-        let video_area = if cards {
+        let video_area = if inline {
+            video_area
+                .flex_none()
+                .w(px(call_pair_width(card_width)))
+                .into_any_element()
+        } else if cards {
             div()
                 .id("call-people")
                 .flex_1()
@@ -2241,27 +2292,42 @@ impl SeikaApp {
         let min_stage = if cards { min_people } else { 112. };
         let mut wrapper = div()
             .bg(pal.surface)
-            .p(px(16.0))
+            .p(px(CALL_PADDING))
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(stage_top)
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(min_stage))
-                    .overflow_hidden()
-                    .child(video_area),
-            )
+            .map(|column| {
+                if inline {
+                    column
+                        .child(
+                            stage_top
+                                .items_start()
+                                .child(video_area)
+                                .child(top_right.flex_1().min_w_0().justify_end()),
+                        )
+                        .child(div().flex_1())
+                } else {
+                    column.child(stage_top.child(top_right)).child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h(px(min_stage))
+                            .overflow_hidden()
+                            .child(video_area),
+                    )
+                }
+            })
             .child(controls);
 
         if self.call_fullscreen {
             wrapper = wrapper.flex_1().min_h_0();
         } else {
             let height = self.phone.stage_height.clone();
+            let fit_people = inline
+                && !self.phone.stage_resized
+                && self.call_stage_height == seika_core::config::default_call_stage_height();
             wrapper = wrapper
-                .min_h(px(self.call_stage_height))
+                .when(!fit_people, |d| d.min_h(px(self.call_stage_height)))
                 .flex_shrink_0()
                 .on_children_prepainted(move |children, _, _| {
                     // Start the next drag at the visible divider, even if the controls wrapped.
@@ -2670,7 +2736,7 @@ impl SeikaApp {
             }
         }
 
-        // 5. Speaker icon + floating vertical volume slider popover (0%..200%)
+        // 5. Voice volume (0%..200%). Call displays its slider in the header.
         let vol_open = owns_menu && self.call_popover == Some(CallPopover::Volume);
         let mut speaker_anchor = div()
             .relative()
@@ -2731,12 +2797,11 @@ impl SeikaApp {
                     )),
             );
 
-        if vol_open {
+        if vol_open && !compact {
             speaker_anchor = speaker_anchor.child(self.volume_slider(
                 SliderKind::CallVolume,
                 call_vol,
                 side,
-                compact,
                 pal,
                 cx,
             ));
@@ -2904,15 +2969,8 @@ impl SeikaApp {
                         Some(volume == 0),
                     )),
             )
-            .when(open, |d| {
-                d.child(self.volume_slider(
-                    SliderKind::StreamVolume(id),
-                    volume,
-                    side,
-                    compact,
-                    pal,
-                    cx,
-                ))
+            .when(open && !compact, |d| {
+                d.child(self.volume_slider(SliderKind::StreamVolume(id), volume, side, pal, cx))
             })
     }
 
@@ -2921,7 +2979,6 @@ impl SeikaApp {
         kind: SliderKind,
         call_vol: u16,
         side: f32,
-        compact: bool,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2936,13 +2993,7 @@ impl SeikaApp {
             div()
                 .occlude()
                 .absolute()
-                .map(|d| {
-                    if compact {
-                        d.top(px(side + 10. + self.panel_presets_height()))
-                    } else {
-                        d.bottom(px(side + 6.))
-                    }
-                })
+                .bottom(px(side + 6.))
                 .left(px((side - width) / 2.))
                 .w(px(width))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -4339,6 +4390,11 @@ impl SeikaApp {
                 ),
             );
 
+        let dim = if account && self.prefs.open {
+            self.prefs.backdrop_opacity()
+        } else {
+            reveal
+        };
         let mut backdrop = div()
             .id(if settings {
                 "settings-backdrop"
@@ -4350,7 +4406,7 @@ impl SeikaApp {
             .when(settings, |d| d.p(px(16.)))
             .when(!settings, |d| {
                 d.rounded_b(px(pal.window_radius))
-                    .bg(pal.modal_backdrop.opacity(reveal))
+                    .bg(pal.modal_backdrop.opacity(dim))
                     .occlude()
             })
             .flex()
@@ -7698,11 +7754,6 @@ impl SeikaApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let ratio = ratio.clamp(0.0, 1.0);
-        let slider_bounds = self.slider_bounds.clone();
-        let track_color = pal.border;
-        let fill_color = pal.accent;
-        let surface_color = pal.surface;
         div()
             .flex()
             .flex_col()
@@ -7715,83 +7766,97 @@ impl SeikaApp {
                         .child(value_label),
                 ),
             )
+            .child(self.horizontal_rail(id, kind, ratio, pal, cx))
+    }
+
+    pub(crate) fn horizontal_rail(
+        &self,
+        id: &'static str,
+        kind: SliderKind,
+        ratio: f32,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ratio = ratio.clamp(0.0, 1.0);
+        let slider_bounds = self.slider_bounds.clone();
+        let track_color = pal.border;
+        let fill_color = pal.accent;
+        let surface_color = pal.surface;
+        div()
+            .id(id)
+            .w_full()
+            .h(px(28.0))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.handle_slider_mouse_down(kind, ev, cx);
+                }),
+            )
             .child(
-                div()
-                    .id(id)
-                    .w_full()
-                    .h(px(28.0))
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                            this.handle_slider_mouse_down(kind, ev, cx);
-                        }),
-                    )
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| {
-                                let thumb_r = 8.0f32;
-                                let left: f32 = bounds.origin.x.into();
-                                let top: f32 = bounds.origin.y.into();
-                                let full_w: f32 = bounds.size.width.into();
-                                let full_h: f32 = bounds.size.height.into();
-                                let track_left = left + thumb_r;
-                                let track_w = (full_w - thumb_r * 2.0).max(1.0);
-                                let center_y = top + full_h * 0.5;
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let thumb_r = 8.0f32;
+                        let left: f32 = bounds.origin.x.into();
+                        let top: f32 = bounds.origin.y.into();
+                        let full_w: f32 = bounds.size.width.into();
+                        let full_h: f32 = bounds.size.height.into();
+                        let track_left = left + thumb_r;
+                        let track_w = (full_w - thumb_r * 2.0).max(1.0);
+                        let center_y = top + full_h * 0.5;
 
-                                slider_bounds.borrow_mut().insert(
-                                    kind,
+                        slider_bounds.borrow_mut().insert(
+                            kind,
+                            Bounds::new(
+                                point(px(track_left), bounds.origin.y),
+                                size(px(track_w), bounds.size.height),
+                            ),
+                        );
+
+                        // Background rail
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(px(track_left), px(center_y - 2.0)),
+                                    size(px(track_w), px(4.0)),
+                                ),
+                                track_color,
+                            )
+                            .corner_radii(px(2.0)),
+                        );
+
+                        // Active fill
+                        let fill_w = (track_w * ratio).max(0.0);
+                        if fill_w > 0.5 {
+                            window.paint_quad(
+                                fill(
                                     Bounds::new(
-                                        point(px(track_left), bounds.origin.y),
-                                        size(px(track_w), bounds.size.height),
+                                        point(px(track_left), px(center_y - 2.0)),
+                                        size(px(fill_w), px(4.0)),
                                     ),
-                                );
-
-                                // Background rail
-                                window.paint_quad(
-                                    fill(
-                                        Bounds::new(
-                                            point(px(track_left), px(center_y - 2.0)),
-                                            size(px(track_w), px(4.0)),
-                                        ),
-                                        track_color,
-                                    )
-                                    .corner_radii(px(2.0)),
-                                );
-
-                                // Active fill
-                                let fill_w = (track_w * ratio).max(0.0);
-                                if fill_w > 0.5 {
-                                    window.paint_quad(
-                                        fill(
-                                            Bounds::new(
-                                                point(px(track_left), px(center_y - 2.0)),
-                                                size(px(fill_w), px(4.0)),
-                                            ),
-                                            fill_color,
-                                        )
-                                        .corner_radii(px(2.0)),
-                                    );
-                                }
-
-                                // Draggable circular thumb
-                                let thumb_cx = track_left + track_w * ratio;
-                                window.paint_quad(quad(
-                                    Bounds::new(
-                                        point(px(thumb_cx - thumb_r), px(center_y - thumb_r)),
-                                        size(px(thumb_r * 2.0), px(thumb_r * 2.0)),
-                                    ),
-                                    px(thumb_r),
                                     fill_color,
-                                    Edges::all(px(2.0)),
-                                    surface_color,
-                                    BorderStyle::Solid,
-                                ));
-                            },
-                        )
-                        .size_full(),
-                    ),
+                                )
+                                .corner_radii(px(2.0)),
+                            );
+                        }
+
+                        // Draggable circular thumb
+                        let thumb_cx = track_left + track_w * ratio;
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(px(thumb_cx - thumb_r), px(center_y - thumb_r)),
+                                size(px(thumb_r * 2.0), px(thumb_r * 2.0)),
+                            ),
+                            px(thumb_r),
+                            fill_color,
+                            Edges::all(px(2.0)),
+                            surface_color,
+                            BorderStyle::Solid,
+                        ));
+                    },
+                )
+                .size_full(),
             )
     }
 }
@@ -8824,6 +8889,23 @@ fn format_bytes(bytes: i64) -> String {
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+    #[test]
+    fn header_reserves_the_same_space_on_both_sides_of_the_pair() {
+        for pip in [false, true] {
+            assert!(fits_call_header(650., 160., 136., pip));
+            assert!(!fits_call_header(649., 160., 136., pip));
+            assert!(!fits_call_header(650., 160.5, 136., pip));
+            assert!(!fits_call_header(650., 160., 137., pip));
+        }
+    }
+
+    #[test]
+    fn header_also_keeps_room_for_actions_with_a_short_name() {
+        assert!(fits_call_header(450., 60., 136., false));
+        assert!(!fits_call_header(493., 60., 136., true));
+        assert!(fits_call_header(494., 60., 136., true));
+    }
+
     #[test]
     fn muted_chats_come_last_by_time_even_with_manual_unread() {
         let chat = |hour, mute, unread, manual| {

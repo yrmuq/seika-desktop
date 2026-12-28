@@ -81,8 +81,11 @@ impl SeikaApp {
 
     fn panel_size(&self, client: bool) -> gpui::Size<Pixels> {
         let extra = if self.phone.panel_focused
-            && (self.hardware.menu.is_some() || self.call_popover.is_some())
-        {
+            && (self.hardware.menu.is_some()
+                || matches!(
+                    self.call_popover,
+                    Some(CallPopover::Resolution | CallPopover::Fps)
+                )) {
             232.
         } else {
             0.
@@ -158,6 +161,10 @@ impl SeikaApp {
                         cx.observe_release(&app, |_, _, cx| cx.notify()).detach();
                     }
                     cx.observe_window_activation(window, |view, window, cx| {
+                        // A resize issued while minimized may have been ignored.
+                        if window.is_window_active() && window.viewport_size() != view.requested {
+                            view.requested = size(px(0.), px(0.));
+                        }
                         let _ = view.owner.update(cx, |app, cx| {
                             if app.phone.connection == Some(view.connection) {
                                 app.set_panel_focus(window.is_window_active());
@@ -220,6 +227,56 @@ impl SeikaApp {
         self.dragging_slider = None;
     }
 
+    fn inline_panel_volume(
+        &self,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.phone.panel_focused {
+            return None;
+        }
+        let (kind, level, label) = match self.call_popover? {
+            CallPopover::Volume => (
+                SliderKind::CallVolume,
+                self.audio.call_volume_percent.min(200),
+                401,
+            ),
+            CallPopover::StreamVolume(id) => (
+                SliderKind::StreamVolume(id),
+                self.stream_volumes.get(&id.to_string()),
+                402,
+            ),
+            _ => return None,
+        };
+        Some(
+            gpui::deferred(
+                div()
+                    .id("panel-volume")
+                    .aria_label(format!("{} {level}%", self.i18n.t(label)))
+                    // Let the panel receive moves and releases while dragging over the rail.
+                    .flex()
+                    .items_center()
+                    .px(px(8.))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(pal.surface_alt)
+                    .text_size(px(13.))
+                    .h(px(HEADER))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(div().min_w_0().flex_1().child(self.horizontal_rail(
+                        "panel-volume-rail",
+                        kind,
+                        f32::from(level) / 200.,
+                        pal,
+                        cx,
+                    )))
+                    .child(div().w(px(40.)).flex_shrink_0().child(format!("{level}%"))),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
     fn speaker_header(
         &self,
         chat: Option<&ChatSummary>,
@@ -273,7 +330,7 @@ impl SeikaApp {
             .items_center()
             .gap(px(8.))
             .flex_shrink_0()
-            .when(client, |d| d.pr(px(80.)))
+            .when(client, |d| d.pr(px(54.)))
             .child(
                 div()
                     .size(px(HEADER))
@@ -349,6 +406,17 @@ impl Render for CallWindow {
             let chat = app.chats.iter().find(|c| c.id == call.chat_id);
             let mut pal = app.resolve_palette(app.last_system_dark);
             pal.window_radius = titlebar::window_radius(window);
+            let client = titlebar::client_frame(window).is_some();
+            let header = if let Some(slider) = app.inline_panel_volume(pal, cx) {
+                div()
+                    .h(px(HEADER))
+                    .flex_shrink_0()
+                    .when(client, |d| d.pr(px(54.)))
+                    .child(slider)
+                    .into_any_element()
+            } else {
+                app.speaker_header(chat, pal, client).into_any_element()
+            };
             let panel = div()
                 .size_full()
                 .rounded(px(pal.window_radius))
@@ -392,7 +460,7 @@ impl Render for CallWindow {
                         }
                     }),
                 )
-                .child(app.speaker_header(chat, pal, titlebar::client_frame(window).is_some()))
+                .child(header)
                 .child(app.call_controls(chat, true, pal, cx));
             Some(
                 self.frame

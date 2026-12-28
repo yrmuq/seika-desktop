@@ -253,6 +253,7 @@ pub(crate) mod voice;
 #[derive(Default)]
 pub(crate) struct CallUi {
     pub stage_height: Rc<std::cell::Cell<f32>>,
+    pub stage_resized: bool,
     pub joined: Option<Instant>,
     pub panel_focused: bool,
     pub speaker: Option<String>,
@@ -487,6 +488,22 @@ fn share_changes(old: &CallSnapshot, new: &CallSnapshot) -> (bool, bool) {
             })
     };
     (added(new, old), added(old, new))
+}
+
+fn new_screen_share(
+    previous: &mut HashSet<String>,
+    tiles: &HashMap<String, RenderedVideoTile>,
+    auto_pip: bool,
+) -> bool {
+    previous.retain(|id| tiles.get(id).is_some_and(|tile| tile.is_screen));
+    let mut started = false;
+    for tile in tiles.values().filter(|tile| tile.is_screen) {
+        if !previous.contains(&tile.id) {
+            previous.insert(tile.id.clone());
+            started |= !auto_pip || !tile.id.starts_with("local:");
+        }
+    }
+    started
 }
 
 impl SeikaApp {
@@ -1854,6 +1871,19 @@ impl SeikaApp {
             .and_then(|t| t.id.strip_suffix(":screen"))
     }
 
+    pub(crate) fn set_call_expanded(&mut self, expanded: bool) {
+        self.call_fullscreen = expanded;
+        self.call_popover = None;
+    }
+
+    pub(crate) fn expanded_chat(&self) -> bool {
+        self.call_fullscreen
+            && self
+                .active_call
+                .as_ref()
+                .is_some_and(|call| Some(call.chat_id) == self.selected_chat_id)
+    }
+
     fn poll_screens(&mut self, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
         if let Some(rx) = self.stop_result.as_mut()
@@ -1888,21 +1918,17 @@ impl SeikaApp {
             self.pip_was_open = open;
             dirty = true;
         }
-        let mut added = false;
-        self.previous_screens
-            .retain(|id| self.video_tiles.contains_key(id));
-        for tile in self
-            .video_tiles
-            .values()
-            .filter(|t| t.is_screen && !t.id.starts_with("local:"))
-        {
-            if !self.previous_screens.contains(&tile.id) {
-                self.previous_screens.insert(tile.id.clone());
-                added = true;
+        let started = new_screen_share(
+            &mut self.previous_screens,
+            &self.video_tiles,
+            self.config.auto_pip,
+        );
+        if started && !open {
+            if self.config.auto_pip {
+                self.toggle_pip_window(cx);
+            } else if !self.call_fullscreen {
+                self.set_call_expanded(true);
             }
-        }
-        if added && self.config.auto_pip && !open {
-            self.toggle_pip_window(cx);
             dirty = true;
         }
         dirty
@@ -1992,7 +2018,12 @@ impl SeikaApp {
     pub(crate) fn start_call_stage_resize(&mut self, mouse_y: Pixels) {
         self.resizing_call_stage = true;
         self.call_stage_resize_start_y = mouse_y.into();
-        self.call_stage_resize_start_h = self.phone.stage_height.get().max(self.call_stage_height);
+        let visible = self.phone.stage_height.get();
+        self.call_stage_resize_start_h = if visible > 0. {
+            visible
+        } else {
+            self.call_stage_height
+        };
         self.dragging_field = None;
         self.dragging_slider = None;
         self.call_popover = None;
@@ -2061,7 +2092,9 @@ impl SeikaApp {
         let Some(b) = bounds else {
             return;
         };
-        let t = if matches!(kind, SliderKind::CallVolume | SliderKind::StreamVolume(_)) {
+        let t = if matches!(kind, SliderKind::CallVolume | SliderKind::StreamVolume(_))
+            && !self.phone.panel_focused
+        {
             1. - (pos.y - b.origin.y) / b.size.height.max(gpui::px(1.))
         } else {
             (pos.x - b.origin.x) / b.size.width.max(gpui::px(1.))
@@ -2125,7 +2158,6 @@ impl SeikaApp {
         self.bubble_out_hex_input = format_hex_rgb(pal.bubble_out_hex);
         self.bubble_in_hex_input = format_hex_rgb(pal.bubble_in_hex);
         self.attachment_hex_input = format_hex_rgb(pal.attachment_hex);
-        self.prefs.focused = true;
     }
 
     pub(crate) fn open_color_picker(&mut self, target: ColorTarget, current_hex: u32) {
@@ -2453,7 +2485,7 @@ impl SeikaApp {
             && self.chat_unobstructed()
             && !self.prefs.focused
             && self.fold.selected_chats.is_empty()
-            && !self.call_fullscreen
+            && !self.expanded_chat()
         {
             self.open_chat_search();
             cx.stop_propagation();
@@ -3072,6 +3104,7 @@ impl SeikaApp {
             let delta = y - self.call_stage_resize_start_y;
             let clamped = (self.call_stage_resize_start_h + delta).clamp(180.0, 720.0);
             if (clamped - self.call_stage_height).abs() > 0.5 {
+                self.phone.stage_resized = true;
                 self.call_stage_height = clamped;
                 self.config.call_stage_height = clamped;
                 cx.notify();
@@ -5248,7 +5281,7 @@ impl SeikaApp {
     pub(crate) fn any_animating(&self) -> bool {
         let moving_chat = (self.chat.restore || self.chat.animating)
             && !self.messages.is_empty()
-            && !self.call_fullscreen
+            && !self.expanded_chat()
             && !self.blur_chat()
             && self.fold.message_search.trim().is_empty();
         self.fold.animating()
@@ -5340,7 +5373,7 @@ impl Render for SeikaApp {
         if self.any_animating() && !self.fold.anim_loop_running {
             self.ensure_anim_loop(cx);
         }
-        if window.is_window_active() && self.chat_unobstructed() && !self.call_fullscreen {
+        if window.is_window_active() && self.chat_unobstructed() && !self.expanded_chat() {
             self.read_visible();
         }
         self.display_bounds = window.display(cx).map(|d| d.visible_bounds());
@@ -5395,7 +5428,7 @@ impl SeikaApp {
             self.render_modal_overlay(ActiveModal::Settings, pal, cx)
                 .into_any_element()
         } else if self.session.is_some() {
-            self.render_workspace(pal, cx).into_any_element()
+            self.render_workspace(pal, window, cx).into_any_element()
         } else {
             self.render_auth_view(pal, window, cx).into_any_element()
         };
@@ -5652,6 +5685,49 @@ fn next_word_boundary(s: &str, cur: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    fn tile(id: &str, is_screen: bool) -> RenderedVideoTile {
+        RenderedVideoTile {
+            id: id.into(),
+            label: String::new(),
+            is_screen,
+            seq: 1,
+            image: Arc::new(RenderImage::new(smallvec![Frame::new(RgbaImage::new(
+                1, 1
+            ))])),
+        }
+    }
+
+    #[test]
+    fn share_opens_once_per_start_even_if_the_viewer_collapses_it() {
+        let mut seen = HashSet::new();
+        let mut tiles = HashMap::from([("a:camera".to_owned(), tile("a:camera", false))]);
+        assert!(!new_screen_share(&mut seen, &tiles, false));
+        tiles.insert("a:screen".into(), tile("a:screen", true));
+        assert!(new_screen_share(&mut seen, &tiles, false));
+        tiles.get_mut("a:screen").unwrap().seq += 1;
+        assert!(!new_screen_share(&mut seen, &tiles, false));
+        tiles.clear();
+        assert!(!new_screen_share(&mut seen, &tiles, false));
+        tiles.insert("a:screen".into(), tile("a:screen", true));
+        assert!(new_screen_share(&mut seen, &tiles, false));
+    }
+
+    #[test]
+    fn local_preview_never_opens_auto_pip_and_changing_the_preference_is_not_a_start() {
+        let mut seen = HashSet::new();
+        let mut tiles = HashMap::from([("local:screen".to_owned(), tile("local:screen", true))]);
+        assert!(!new_screen_share(&mut seen, &tiles, true));
+        assert!(!new_screen_share(&mut seen, &tiles, false));
+        tiles.insert("b:screen".into(), tile("b:screen", true));
+        assert!(new_screen_share(&mut seen, &tiles, true));
+        assert!(!new_screen_share(&mut seen, &tiles, true));
+    }
 }
 
 #[cfg(test)]

@@ -95,6 +95,15 @@ impl PopupMotion {
 }
 
 impl Preferences {
+    // The account card hands off its existing backdrop to the settings window.
+    pub fn backdrop_opacity(&self) -> f32 {
+        if self.closing() {
+            self.popup.frame().1
+        } else {
+            1.
+        }
+    }
+
     pub fn closing(&self) -> bool {
         self.popup.closing()
     }
@@ -173,6 +182,7 @@ impl SeikaApp {
         self.open_settings_modal(pal);
         self.prefs = Preferences {
             open: true,
+            focused: true,
             ..Default::default()
         };
         self.float_settings(window, cx);
@@ -377,6 +387,19 @@ impl SeikaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_from_account_keeps_full_dimming_during_open() {
+        let mut prefs = Preferences::default();
+        prefs.popup.open();
+        assert_eq!(prefs.backdrop_opacity(), 1.);
+        prefs.popup.transition = Some(Transition {
+            start: Instant::now(),
+            from: 0.4,
+            closing: true,
+        });
+        assert!(prefs.backdrop_opacity() < 1.);
+    }
 
     #[test]
     fn popups_reverse_without_jumping_and_fade_before_dismissal() {
