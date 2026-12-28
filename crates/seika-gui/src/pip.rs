@@ -247,15 +247,22 @@ impl Render for PipWindowView {
         if let Some(old) = self.retired.take() {
             let _ = window.drop_image(old);
         }
-        let controls = self.current_tile.as_ref().and_then(|(id, _, _)| {
-            let sender = id.strip_suffix(":screen")?;
-            self.owner
-                .update(cx, |app, cx| app.pip_controls(sender, cx))
-                .ok()
-        });
+        let controls = if window.is_window_hovered() {
+            self.current_tile.as_ref().and_then(|(id, _, _)| {
+                let sender = id.strip_suffix(":screen")?;
+                self.owner
+                    .update(cx, |app, cx| {
+                        (app.phone.connection == Some(self.connection))
+                            .then(|| app.pip_controls(sender, cx))
+                    })
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
         div()
             .id("pip-content")
-            .group("pip")
             .relative()
             .size_full()
             .overflow_hidden()
@@ -278,8 +285,6 @@ impl Render for PipWindowView {
                         .right_0()
                         .flex()
                         .justify_center()
-                        .invisible()
-                        .group_hover("pip", |s| s.visible())
                         .child(buttons),
                 )
             })
