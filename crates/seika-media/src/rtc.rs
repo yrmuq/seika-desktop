@@ -104,6 +104,20 @@ pub struct VideoTileFrame {
     pub seq: u64,
 }
 
+impl VideoTileFrame {
+    /// Move the pixels to the renderer exactly once. Keep the track present between frames.
+    pub fn take_pending(&mut self) -> Option<Self> {
+        if self.bgra.is_empty() {
+            return None;
+        }
+        let bgra = std::mem::take(&mut self.bgra);
+        Some(Self {
+            bgra,
+            ..self.clone()
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CallParticipantInfo {
     pub identity: String,
@@ -167,8 +181,39 @@ pub enum CallConnectError {
     Connection,
 }
 
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn taking_a_frame_keeps_the_track_without_copying_pixels() {
+        let mut track = VideoTileFrame {
+            id: "alice:screen".into(),
+            label: "Alice".into(),
+            is_screen: true,
+            width: 1,
+            height: 1,
+            bgra: vec![0, 0, 0, 255],
+            seq: 42,
+        };
+        let pixels = track.bgra.as_ptr();
+        let frame = track.take_pending().unwrap();
+        assert_eq!(frame.bgra.as_ptr(), pixels);
+        assert_eq!(track.id, frame.id);
+        assert!(track.take_pending().is_none());
+        track.bgra = vec![1, 2, 3, 255];
+        track.seq += 1;
+        assert_eq!(track.take_pending().unwrap().seq, 43);
+    }
+}
+
+#[cfg(any(feature = "livekit-rtc", test))]
+#[path = "pacing.rs"]
+mod pacing;
+
 #[cfg(feature = "livekit-rtc")]
 mod live {
+    use super::pacing::FramePacer;
     use std::borrow::Cow;
     use std::collections::{HashMap, VecDeque};
     use std::process::Command;
@@ -603,6 +648,7 @@ mod live {
                 let mut videos = VideoTasks::default();
                 let mut screen_decoders = HashMap::new();
                 while let Some(event) = events.recv().await {
+                    let unpublished = matches!(&event, RoomEvent::TrackUnpublished { .. });
                     match event {
                         RoomEvent::Reconnected => relay.send_modify(|_| {}),
                         RoomEvent::ParticipantConnected(p) => {
@@ -850,11 +896,6 @@ mod live {
                                         "{pid}:{}",
                                         if is_screen { "screen" } else { "cam" }
                                     );
-                                    let label = if is_screen {
-                                        format!("{pname} (Screen)")
-                                    } else {
-                                        pname
-                                    };
                                     let mut stream =
                                         NativeVideoStream::new(video_track.rtc_track());
                                     let frames_ref = ev_frames.clone();
@@ -889,7 +930,7 @@ mod live {
                                                     key.clone(),
                                                     VideoTileFrame {
                                                         id: key.clone(),
-                                                        label: label.clone(),
+                                                        label: pname.clone(),
                                                         is_screen,
                                                         width: w,
                                                         height: h,
@@ -957,9 +998,18 @@ mod live {
                                     f.remove(&format!("{pid}:cam"));
                                 }
                             }
-                            if let Ok(mut s) = ev_snapshot.lock()
-                                && let Some(entry) =
-                                    s.participants.iter_mut().find(|x| x.identity == pid)
+                            let Ok(mut s) = ev_snapshot.lock() else {
+                                continue;
+                            };
+                            // Hiding a group share only unsubscribes this viewer.
+                            if source == TrackSource::Screenshare {
+                                if !unpublished {
+                                    continue;
+                                }
+                                s.hidden_screen_senders.retain(|id| id != &pid);
+                            }
+                            if let Some(entry) =
+                                s.participants.iter_mut().find(|x| x.identity == pid)
                             {
                                 match source {
                                     TrackSource::Screenshare => entry.has_screen = false,
@@ -1063,7 +1113,11 @@ mod live {
             self.frames
                 .lock()
                 .map(|m| {
-                    let mut list: Vec<VideoTileFrame> = m.values().cloned().collect();
+                    let mut list: Vec<VideoTileFrame> = m
+                        .values()
+                        .filter(|frame| !frame.bgra.is_empty())
+                        .cloned()
+                        .collect();
                     list.sort_by(|a, b| b.is_screen.cmp(&a.is_screen).then(a.id.cmp(&b.id)));
                     list
                 })
@@ -1269,8 +1323,10 @@ mod live {
             let mut audio_active = false;
             let mut audio_warning: Option<String> = None;
             if req.capture_audio {
+                self.stream_volumes.set("local", 100);
                 match start_screen_audio_publisher(
                     self.room.clone(),
+                    self.stream_volumes.level("local"),
                     &req,
                     detected_title.as_deref(),
                 )
@@ -1991,6 +2047,7 @@ mod live {
 
     async fn start_screen_audio_publisher(
         room: Arc<Room>,
+        level: super::StreamLevel,
         req: &ScreenShareRequest,
         detected_video_title: Option<&str>,
     ) -> Result<StopHandle, String> {
@@ -2069,9 +2126,12 @@ mod live {
         let task_stop = stop.clone();
         let task = tokio::spawn(async move {
             let samples_per_channel = AUDIO_SAMPLE_RATE / 100;
-            while let Some(pcm) = rx.recv().await {
+            while let Some(mut pcm) = rx.recv().await {
                 if task_stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if level.load(Ordering::Relaxed) == 0 {
+                    pcm.fill(0);
                 }
                 let frame = AudioFrame {
                     data: Cow::Owned(pcm),
@@ -2127,16 +2187,14 @@ mod live {
         stride: u32,
         data: &[u8],
         frames_for_cb: &SharedVideoFrames,
-        preset: ScreenQualityPreset,
-        encoder_tag: &str,
-        last_preview: &mut Instant,
+        captured_at: Instant,
+        last_preview: &mut FramePacer,
     ) {
         // Update local preview at ~30 FPS downscaled to max 1280x720 so 4K 120 FPS capture never
         // burns GPU texture upload bandwidth on the local preview tile.
-        if last_preview.elapsed() < Duration::from_millis(33) {
+        if !last_preview.accept(captured_at, 30) {
             return;
         }
-        *last_preview = Instant::now();
         let (pw, ph) = if w > 1280 || h > 720 {
             let scale = (1280.0 / f64::from(w)).min(720.0 / f64::from(h));
             (
@@ -2170,7 +2228,7 @@ mod live {
                 "local:screen".to_string(),
                 VideoTileFrame {
                     id: "local:screen".to_string(),
-                    label: format!("You (Screen · {} · {encoder_tag})", preset.id()),
+                    label: String::new(),
                     is_screen: true,
                     width: pw,
                     height: ph,
@@ -2186,7 +2244,7 @@ mod live {
         height: u32,
         stride: u32,
         bgra: Vec<u8>,
-        timestamp_us: i64,
+        captured_at: Instant,
     }
 
     type FrameSlot = Arc<(Mutex<Option<RawCapturedFrame>>, Condvar)>;
@@ -2196,7 +2254,6 @@ mod live {
         #[cfg(target_os = "linux")]
         PreEncoded {
             slot: FrameSlot,
-            tag: &'static str,
         },
         Vp9Software {
             source: NativeVideoSource,
@@ -2204,14 +2261,6 @@ mod live {
     }
 
     impl ScreenFrameSink {
-        fn encoder_tag(&self) -> &'static str {
-            match self {
-                #[cfg(target_os = "linux")]
-                Self::PreEncoded { tag, .. } => tag,
-                Self::Vp9Software { .. } => "VP9",
-            }
-        }
-
         #[allow(clippy::too_many_arguments)]
         fn push_bgra(
             &self,
@@ -2222,47 +2271,35 @@ mod live {
             frames_for_cb: &SharedVideoFrames,
             active_preset: &Arc<Mutex<ScreenQualityPreset>>,
             active_fps: &Arc<AtomicU32>,
-            capture_started: Instant,
-            last_sent: &mut Instant,
-            last_preview: &mut Instant,
+            last_sent: &mut FramePacer,
+            last_preview: &mut FramePacer,
         ) {
-            if w < 2 || h < 2 || stride < w * 4 {
+            let captured_at = Instant::now();
+            let fps = active_fps.load(Ordering::Relaxed).clamp(30, 144);
+            if w < 2
+                || h < 2
+                || stride < w.saturating_mul(4)
+                || data.len() < stride as usize * h as usize
+                || !last_sent.accept(captured_at, fps)
+            {
                 return;
             }
-            let preset = active_preset
-                .lock()
-                .map(|p| *p)
-                .unwrap_or(ScreenQualityPreset::High);
-
             update_local_screen_preview(
                 w,
                 h,
                 stride,
                 data,
                 frames_for_cb,
-                preset,
-                self.encoder_tag(),
+                captured_at,
                 last_preview,
             );
 
-            // Respect user-selected FPS ceiling (30 / 60 / 120 / 144 FPS).
-            let max_fps = active_fps.load(Ordering::Relaxed).clamp(30, 144);
-            let min_interval = Duration::from_micros(1_000_000 / u64::from(max_fps));
-            if last_sent.elapsed() + Duration::from_micros(500) < min_interval {
-                return;
-            }
-            *last_sent = Instant::now();
-
-            let ts_us = capture_started.elapsed().as_micros() as i64;
             match self {
                 #[cfg(target_os = "linux")]
-                Self::PreEncoded { slot, .. } => {
+                Self::PreEncoded { slot } => {
                     let row_bytes = (w as usize) * 4;
                     let total = row_bytes * (h as usize);
                     let stride_usize = stride as usize;
-                    if data.len() < stride_usize * (h as usize) {
-                        return;
-                    }
                     let packed = if stride_usize == row_bytes {
                         data[..total].to_vec()
                     } else {
@@ -2281,12 +2318,16 @@ mod live {
                             height: h,
                             stride: w * 4,
                             bgra: packed,
-                            timestamp_us: ts_us,
+                            captured_at,
                         });
                         cv.notify_one();
                     }
                 }
                 Self::Vp9Software { source } => {
+                    let preset = active_preset
+                        .lock()
+                        .map(|p| *p)
+                        .unwrap_or(ScreenQualityPreset::High);
                     let mut i420 = I420Buffer::new(w, h);
                     let (sy, su, sv) = i420.strides();
                     let (dy, du, dv) = i420.data_mut();
@@ -2372,7 +2413,10 @@ mod live {
 
                     // Refresh static Wayland desktops so WebRTC can forward late keyframe requests.
                     let frame_ts_us = if let Some(f) = incoming {
-                        let ts = f.timestamp_us;
+                        let ts = f
+                            .captured_at
+                            .saturating_duration_since(worker_started)
+                            .as_micros() as i64;
                         last_frame = Some(f);
                         Some(ts)
                     } else if kf_pending || last_encoded.elapsed() >= Duration::from_secs(1) {
@@ -2593,10 +2637,6 @@ mod live {
                 stop.clone(),
             );
 
-            let tag: &'static str = match cand.codec {
-                HwCodec::Av1 => "GPU AV1",
-                HwCodec::H264 => "GPU H.264",
-            };
             tracing::info!(
                 encoder = cand.element,
                 codec = cand.codec.name(),
@@ -2605,10 +2645,7 @@ mod live {
 
             return Ok(PublishedScreenTrack {
                 track_sid: pub_res.sid(),
-                sink: ScreenFrameSink::PreEncoded {
-                    slot: slot.clone(),
-                    tag,
-                },
+                sink: ScreenFrameSink::PreEncoded { slot: slot.clone() },
                 stop,
                 wake_slot: Some(slot),
                 enc_thread: Some(enc_thread),
@@ -2765,9 +2802,8 @@ mod live {
         let frames_for_cb = frames.clone();
         let preset_for_cb = active_preset.clone();
         let fps_for_cb = active_fps.clone();
-        let capture_started = Instant::now();
-        let mut last_sent = Instant::now() - Duration::from_secs(1);
-        let mut last_preview = Instant::now() - Duration::from_secs(1);
+        let mut last_sent = FramePacer::default();
+        let mut last_preview = FramePacer::default();
 
         // Request up to 144 FPS from PipeWire so live FPS changes (30/60/120/144) take effect
         // immediately without reopening the XDG Desktop Portal session.
@@ -2780,7 +2816,6 @@ mod live {
                 &frames_for_cb,
                 &preset_for_cb,
                 &fps_for_cb,
-                capture_started,
                 &mut last_sent,
                 &mut last_preview,
             );
@@ -2889,9 +2924,8 @@ mod live {
             let frames_for_cb = frames.clone();
             let preset_for_cb = active_preset.clone();
             let fps_for_cb = active_fps.clone();
-            let capture_started = Instant::now();
-            let mut last_sent = Instant::now() - Duration::from_secs(1);
-            let mut last_preview = Instant::now() - Duration::from_secs(1);
+            let mut last_sent = FramePacer::default();
+            let mut last_preview = FramePacer::default();
 
             capturer.start_capture(selected_source, move |res| {
                 let Ok(frame) = res else {
@@ -2910,7 +2944,6 @@ mod live {
                     &frames_for_cb,
                     &preset_for_cb,
                     &fps_for_cb,
-                    capture_started,
                     &mut last_sent,
                     &mut last_preview,
                 );

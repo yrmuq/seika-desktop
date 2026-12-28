@@ -27,6 +27,7 @@
 | `SEIKA-DESK-4010` | LiveKit disconnected an active call. |
 | `SEIKA-DESK-4011` | The server did not confirm the call connection. |
 | `SEIKA-DESK-4012` | The call encryption key was invalid. The client stopped before joining LiveKit. |
+| `SEIKA-DESK-4013` | Could not open the separate call window. The call stays active in the main window. |
 | `SEIKA-DESK-5001` | Failed to read or persist local application preferences (`config.json`). |
 | `SEIKA-DESK-5002` | Localization catalog missing, unreadable, or rejected by path safety check. |
 | `SEIKA-DESK-5003` | Failed to persist or reset numeric UI settings. |

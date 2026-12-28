@@ -339,7 +339,7 @@ impl SeikaApp {
         root
     }
 
-    fn chat_display_title(&self, chat: &ChatSummary) -> String {
+    pub(crate) fn chat_display_title(&self, chat: &ChatSummary) -> String {
         if let Some(name) = chat.name.as_deref().filter(|s| !s.trim().is_empty()) {
             return name.to_string();
         }
@@ -370,7 +370,7 @@ impl SeikaApp {
             .unwrap_or(false)
     }
 
-    fn chat_avatar(
+    pub(crate) fn chat_avatar(
         &self,
         chat: &ChatSummary,
         title: &str,
@@ -2065,11 +2065,11 @@ impl SeikaApp {
                     .px(px(10.0))
                     .py(px(4.0))
                     .flex_shrink_0()
-                    .bg(if tile.is_screen {
-                        pal.surface
-                    } else {
-                        gpui::rgba(0x101014b0)
-                    })
+                    .absolute()
+                    .bottom(px(4.))
+                    .left_0()
+                    .right_0()
+                    .when(!tile.is_screen, |d| d.bg(gpui::rgba(0x101014b0)).bottom_0())
                     .flex()
                     .items_center()
                     .when(tile.is_screen, |d| d.justify_between())
@@ -2077,14 +2077,23 @@ impl SeikaApp {
                     .child(
                         div()
                             .text_size(px(pal.metrics.get(Metric::Video)))
-                            .text_color(if tile.is_screen {
-                                pal.text
-                            } else {
-                                rgb(0xffffff)
+                            .text_color(rgb(0xffffff))
+                            .when(tile.is_screen, |d| {
+                                d.min_w_0()
+                                    .rounded(px(9.))
+                                    .px(px(9.))
+                                    .py(px(4.))
+                                    .bg(gpui::rgba(0x101014b8))
                             })
-                            .when(tile.is_screen, |d| d.flex_1().min_w_0())
                             .truncate()
-                            .child(tile.label.clone()),
+                            .child(if tile.id == "local:screen" {
+                                self.session
+                                    .as_ref()
+                                    .map(|s| s.user.display_name.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                tile.label.clone()
+                            }),
                     );
 
                 if !tile.is_screen && (mic || output) {
@@ -2097,8 +2106,9 @@ impl SeikaApp {
                         .strip_suffix(":screen")
                         .unwrap_or(&tile.id)
                         .to_string();
+                    footer = footer.child(div().flex_1());
                     if let Ok(id) = sender_id.parse() {
-                        footer = footer.child(self.stream_button(id, 34., pal, cx));
+                        footer = footer.child(self.stream_button(id, 34., false, pal, cx));
                     }
                     let btn_id = SharedString::from(format!("btn-stop-remote-screen-{sender_id}"));
                     footer = footer.child(
@@ -2106,6 +2116,7 @@ impl SeikaApp {
                             .id(btn_id)
                             .flex_shrink_0()
                             .size(px(34.))
+                            .bg(pal.surface_alt)
                             .rounded_full()
                             .hover(|s| s.bg(pal.item_hover))
                             .flex()
@@ -2137,9 +2148,7 @@ impl SeikaApp {
                                         .object_fit(ObjectFit::Contain),
                                 ),
                         )
-                        .child(footer.when(!tile.is_screen, |d| {
-                            d.absolute().bottom_0().left_0().right_0()
-                        })),
+                        .child(footer),
                 );
             }
         }
@@ -2224,6 +2233,55 @@ impl SeikaApp {
         } else {
             video_area.into_any_element()
         };
+        let controls = self.call_controls(Some(chat), false, pal, cx);
+        let min_people = pal.metrics.get(Metric::CardHeight).max(
+            pal.metrics.get(Metric::CallAvatar) + pal.metrics.get(Metric::Participant) * 1.5 + 65.,
+        );
+        let min_stage = if cards { min_people } else { 112. };
+        let mut wrapper = div()
+            .bg(pal.surface)
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(stage_top)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(min_stage))
+                    .overflow_hidden()
+                    .child(video_area),
+            )
+            .child(controls);
+
+        if self.call_fullscreen {
+            wrapper = wrapper.flex_1().min_h_0();
+        } else {
+            let height = self.phone.stage_height.clone();
+            wrapper = wrapper
+                .min_h(px(self.call_stage_height))
+                .flex_shrink_0()
+                .on_children_prepainted(move |children, _, _| {
+                    // Start the next drag at the visible divider, even if the controls wrapped.
+                    if let (Some(first), Some(last)) = (children.first(), children.last()) {
+                        height.set(f32::from(last.bottom() - first.top()) + 32.);
+                    }
+                });
+        }
+        wrapper
+    }
+
+    pub(crate) fn call_controls(
+        &self,
+        chat: Option<&ChatSummary>,
+        compact: bool,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let side = if compact { 38. } else { 48. };
+        let owns_menu = compact == self.phone.panel_focused;
+        let stop = self.stop_target().is_some();
         let mic_on = self.call_snapshot.mic_enabled;
         let cam_on = self.call_snapshot.cam_enabled;
         let screen_on = self.call_snapshot.screen_sharing;
@@ -2234,15 +2292,15 @@ impl SeikaApp {
             .flex_wrap()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
+            .gap(px(if compact { 6. } else { 10. }))
             .flex_shrink_0()
             // 1. Microphone icon button (normal when on, red + top-left-to-bottom-right slash when off)
             .child(
                 div()
                     .id("stage-btn-mic")
                     .aria_label(self.i18n.t(25).to_owned())
-                    .w(px(48.))
-                    .h(px(48.))
+                    .w(px(side))
+                    .h(px(side))
                     .rounded_full()
                     .bg(if mic_on {
                         pal.surface_alt
@@ -2279,7 +2337,9 @@ impl SeikaApp {
                         }),
                     )
                     .when(
-                        self.hardware.menu == Some(Kind::Input) && self.chat_unobstructed(),
+                        owns_menu
+                            && self.hardware.menu == Some(Kind::Input)
+                            && (compact || self.chat_unobstructed()),
                         |b| b.child(self.stage_devices(Kind::Input, pal, cx)),
                     )
                     .child(render_mic_icon(
@@ -2293,8 +2353,8 @@ impl SeikaApp {
                     div()
                         .id("stage-btn-cam")
                         .aria_label(self.i18n.t(261).to_owned())
-                        .w(px(48.))
-                        .h(px(48.))
+                        .w(px(side))
+                        .h(px(side))
                         .rounded_full()
                         .bg(if cam_on { pal.accent } else { pal.surface_alt })
                         .hover(|s| s.bg(if cam_on { pal.accent } else { pal.soft }))
@@ -2327,7 +2387,9 @@ impl SeikaApp {
                             }),
                         )
                         .when(
-                            self.hardware.menu == Some(Kind::Camera) && self.chat_unobstructed(),
+                            owns_menu
+                                && self.hardware.menu == Some(Kind::Camera)
+                                && (compact || self.chat_unobstructed()),
                             |b| b.child(self.stage_devices(Kind::Camera, pal, cx)),
                         )
                         .child(render_webcam_icon(if cam_on {
@@ -2342,8 +2404,8 @@ impl SeikaApp {
                 div()
                     .id("stage-btn-screen")
                     .aria_label(self.i18n.t(22).to_owned())
-                    .w(px(48.))
-                    .h(px(48.))
+                    .w(px(side))
+                    .h(px(side))
                     .rounded_full()
                     .bg(if screen_on {
                         pal.accent
@@ -2364,9 +2426,15 @@ impl SeikaApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         this.call_popover = None;
                         this.toggle_screen_share();
+                        if compact && this.active_modal == Some(ActiveModal::ScreenShare) {
+                            let main = this.main_window;
+                            cx.defer(move |cx| {
+                                let _ = main.update(cx, |_, w, _| w.activate_window());
+                            });
+                        }
                         cx.notify();
                     }))
                     .child(render_screen_icon(if screen_on {
@@ -2378,7 +2446,7 @@ impl SeikaApp {
 
         // 4. Resolution & FPS dropdown badges — visible ONLY to the streamer while streaming
         if screen_on {
-            let res_open = self.call_popover == Some(CallPopover::Resolution);
+            let res_open = owns_menu && self.call_popover == Some(CallPopover::Resolution);
             let res_label = self.screen_preset_short_label(self.screen_preset);
             let mut res_anchor = div()
                 .relative()
@@ -2420,7 +2488,13 @@ impl SeikaApp {
                 let mut menu = div()
                     .occlude()
                     .absolute()
-                    .bottom(px(42.0))
+                    .map(|d| {
+                        if compact {
+                            d.top(px(44.))
+                        } else {
+                            d.bottom(px(42.))
+                        }
+                    })
                     .left_0()
                     .min_w(px(96.0))
                     .p(px(4.0))
@@ -2461,7 +2535,7 @@ impl SeikaApp {
                 res_anchor = res_anchor.child(menu);
             }
 
-            let fps_open = self.call_popover == Some(CallPopover::Fps);
+            let fps_open = owns_menu && self.call_popover == Some(CallPopover::Fps);
             let fps_label = format!("{}", self.screen_fps);
             let mut fps_anchor = div()
                 .relative()
@@ -2503,7 +2577,13 @@ impl SeikaApp {
                 let mut menu = div()
                     .occlude()
                     .absolute()
-                    .bottom(px(42.0))
+                    .map(|d| {
+                        if compact {
+                            d.top(px(44.))
+                        } else {
+                            d.bottom(px(42.))
+                        }
+                    })
                     .left_0()
                     .min_w(px(64.0))
                     .p(px(4.0))
@@ -2544,7 +2624,7 @@ impl SeikaApp {
         }
 
         // 5. Speaker icon + floating vertical volume slider popover (0%..200%)
-        let vol_open = self.call_popover == Some(CallPopover::Volume);
+        let vol_open = owns_menu && self.call_popover == Some(CallPopover::Volume);
         let mut speaker_anchor = div()
             .relative()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2554,8 +2634,8 @@ impl SeikaApp {
                 div()
                     .id("stage-btn-speaker")
                     .aria_label(self.i18n.t(401).to_string())
-                    .w(px(48.))
-                    .h(px(48.))
+                    .w(px(side))
+                    .h(px(side))
                     .rounded_full()
                     .bg(if vol_open {
                         pal.accent
@@ -2592,7 +2672,9 @@ impl SeikaApp {
                         }),
                     )
                     .when(
-                        self.hardware.menu == Some(Kind::Output) && self.chat_unobstructed(),
+                        owns_menu
+                            && self.hardware.menu == Some(Kind::Output)
+                            && (compact || self.chat_unobstructed()),
                         |b| b.child(self.stage_devices(Kind::Output, pal, cx)),
                     )
                     .child(render_speaker_icon(
@@ -2605,14 +2687,15 @@ impl SeikaApp {
             speaker_anchor = speaker_anchor.child(self.volume_slider(
                 SliderKind::CallVolume,
                 call_vol,
-                48.,
+                side,
+                compact,
                 pal,
                 cx,
             ));
         }
         controls = controls.child(speaker_anchor);
         if let Some(id) = self.stop_target().and_then(|id| id.parse().ok()) {
-            controls = controls.child(self.stream_button(id, 48., pal, cx));
+            controls = controls.child(self.stream_button(id, side, compact, pal, cx));
         }
 
         if stop {
@@ -2621,7 +2704,7 @@ impl SeikaApp {
                     .id("stage-stop-screen")
                     .relative()
                     .aria_label(self.i18n.t(145).to_string())
-                    .size(px(48.))
+                    .size(px(side))
                     .flex_shrink_0()
                     .rounded_full()
                     .bg(rgb(0xcf3e50))
@@ -2679,8 +2762,8 @@ impl SeikaApp {
             div()
                 .id("stage-btn-hangup")
                 .aria_label(self.i18n.t(21).to_owned())
-                .w(px(76.))
-                .h(px(48.))
+                .w(px(if compact { 58. } else { 76. }))
+                .h(px(side))
                 .rounded_full()
                 .bg(rgb(0xcf3e50))
                 .hover(|s| s.bg(rgb(0xb72d43)))
@@ -2695,9 +2778,10 @@ impl SeikaApp {
                 .child(render_hangup()),
         );
 
-        if !group
+        if let Some(chat) = chat
+            && chat.kind != "group"
             && !self.phone.answered
-            && let Some(target) = absent.first()
+            && let Some(target) = self.absent_members(chat).first()
             && self
                 .active_call
                 .as_ref()
@@ -2705,34 +2789,20 @@ impl SeikaApp {
         {
             controls = controls.child(self.ring_button(target.user_id, false, cx));
         }
-        let mut wrapper = div()
-            .bg(pal.surface)
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(stage_top)
-            .child(video_area)
-            .child(controls);
-
-        if self.call_fullscreen {
-            wrapper = wrapper.flex_1().min_h_0();
-        } else {
-            wrapper = wrapper.h(px(self.call_stage_height)).flex_shrink_0();
-        }
-        wrapper
+        controls
     }
 
     fn stream_button(
         &self,
         id: uuid::Uuid,
         side: f32,
+        compact: bool,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let volume = self.stream_volumes.get(&id.to_string());
         let target = CallPopover::StreamVolume(id);
-        let open = self.call_popover == Some(target);
+        let open = compact == self.phone.panel_focused && self.call_popover == Some(target);
         div()
             .relative()
             .flex_shrink_0()
@@ -2761,7 +2831,14 @@ impl SeikaApp {
                     )),
             )
             .when(open, |d| {
-                d.child(self.volume_slider(SliderKind::StreamVolume(id), volume, side, pal, cx))
+                d.child(self.volume_slider(
+                    SliderKind::StreamVolume(id),
+                    volume,
+                    side,
+                    compact,
+                    pal,
+                    cx,
+                ))
             })
     }
 
@@ -2770,6 +2847,7 @@ impl SeikaApp {
         kind: SliderKind,
         call_vol: u16,
         side: f32,
+        compact: bool,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2784,10 +2862,37 @@ impl SeikaApp {
             div()
                 .occlude()
                 .absolute()
-                .bottom(px(side + 6.))
+                .map(|d| {
+                    if compact {
+                        d.top(px(side + 6.))
+                    } else {
+                        d.bottom(px(side + 6.))
+                    }
+                })
                 .left(px((side - width) / 2.))
                 .w(px(width))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_move(cx.listener(move |app, ev: &gpui::MouseMoveEvent, _, cx| {
+                    if app.dragging_slider == Some(kind)
+                        && ev.pressed_button == Some(MouseButton::Left)
+                    {
+                        app.update_slider_from_pos(kind, ev.position);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |app, ev: &gpui::MouseUpEvent, _, cx| {
+                        if app.dragging_slider == Some(kind) {
+                            app.dragging_slider = None;
+                            app.update_slider_from_pos(kind, ev.position);
+                            let _ = app.config.save();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }),
+                )
                 .py(px(10.0))
                 .px(px(6.0))
                 .rounded(px(17.0))
@@ -7225,6 +7330,22 @@ impl SeikaApp {
             .child(header)
             .child(div().h(px(1.0)).bg(pal.border))
             .child(render_settings_row(
+                self.i18n.t(458).to_string(),
+                div()
+                    .text_size(px(pal.metrics.get(Metric::License)))
+                    .text_color(pal.text)
+                    .child(
+                        env!("CARGO_PKG_VERSION")
+                            .strip_prefix("0.0.0-dev.")
+                            .map_or_else(
+                                || env!("CARGO_PKG_VERSION").to_string(),
+                                |n| format!("dev.{n}"),
+                            ),
+                    ),
+                pal,
+            ))
+            .child(div().h(px(1.0)).bg(pal.border))
+            .child(render_settings_row(
                 self.i18n.t(97).to_string(),
                 div()
                     .text_size(px(pal.metrics.get(Metric::License)))
@@ -7874,7 +7995,7 @@ fn audio_indicators(mic: bool, output: bool) -> impl IntoElement {
         .when(output, |d| d.child(render_speaker_icon(true, red)))
 }
 
-fn render_mic_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
+pub(crate) fn render_mic_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -7974,11 +8095,11 @@ fn render_webcam_icon(color: gpui::Rgba) -> impl IntoElement {
     .h(px(20.0))
 }
 
-fn render_screen_icon(color: gpui::Rgba) -> impl IntoElement {
+pub(crate) fn render_screen_icon(color: gpui::Rgba) -> impl IntoElement {
     render_monitor_icon(color, None)
 }
 
-fn render_monitor_icon(color: gpui::Rgba, speaker: Option<bool>) -> impl IntoElement {
+pub(crate) fn render_monitor_icon(color: gpui::Rgba, speaker: Option<bool>) -> impl IntoElement {
     let side = if speaker.is_some() { 24. } else { 20. };
     canvas(
         |_, _, _| {},
@@ -8026,11 +8147,17 @@ fn render_monitor_icon(color: gpui::Rgba, speaker: Option<bool>) -> impl IntoEle
     .size(px(side))
 }
 
-fn render_stop_ring(progress: f32) -> impl IntoElement {
+pub(crate) fn render_stop_ring(progress: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |b, _, window, _| {
-            let p = |x, y| b.origin + point(px(x + 4.), px(y + 4.));
+            let p = |x, y| {
+                b.origin
+                    + point(
+                        b.size.width * ((x + 4.) / 48.),
+                        b.size.height * ((y + 4.) / 48.),
+                    )
+            };
             let mut stroke = PathBuilder::stroke(px(2.1));
             stroke.move_to(p(12., 12.));
             stroke.line_to(p(28., 28.));
@@ -8149,7 +8276,7 @@ fn render_link_arrow_icon(color: gpui::Rgba) -> impl IntoElement {
     .size(px(10.0))
 }
 
-fn render_speaker_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
+pub(crate) fn render_speaker_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -8457,7 +8584,7 @@ fn render_section_header(
     row
 }
 
-fn render_avatar_circle(
+pub(crate) fn render_avatar_circle(
     name: &str,
     diameter: f32,
     online: bool,

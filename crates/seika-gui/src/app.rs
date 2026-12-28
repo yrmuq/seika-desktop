@@ -252,10 +252,16 @@ pub(crate) mod chat;
 pub(crate) mod voice;
 #[derive(Default)]
 pub(crate) struct CallUi {
+    pub stage_height: Rc<std::cell::Cell<f32>>,
+    pub joined: Option<Instant>,
+    pub panel_focused: bool,
+    pub speaker: Option<String>,
+    pub voice_before_mute: Option<u16>,
+    pub streams_before_mute: HashMap<String, u16>,
     pub pending: Option<Uuid>,
     expected: Option<Uuid>,
     pub failed: Option<(Uuid, Uuid)>,
-    connection: Option<Uuid>,
+    pub connection: Option<Uuid>,
     ping: Option<Instant>,
     ended: Option<oneshot::Receiver<bool>>,
     pub absent: bool,
@@ -264,6 +270,8 @@ pub(crate) struct CallUi {
     pub rings: HashMap<Uuid, Instant>,
     requests: Vec<oneshot::Receiver<bool>>,
 }
+#[path = "call_window.rs"]
+mod call_window;
 #[path = "hardware.rs"]
 pub(crate) mod hardware;
 #[path = "motion.rs"]
@@ -390,6 +398,7 @@ pub struct SeikaApp {
     pub(crate) color_picker_hue_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) dragging_color: Option<ColorDragMode>,
     pub(crate) chat_search: String,
+    pub(crate) main_window: gpui::AnyWindowHandle,
     pub(crate) main_window_active: bool,
     pub(crate) collapse_groups: bool,
     pub(crate) collapse_people: bool,
@@ -461,6 +470,23 @@ pub struct SeikaApp {
     pub(crate) audio_apps: Vec<AudioAppInfo>,
     pub(crate) pending_screen_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pending_sources_rx: Option<oneshot::Receiver<(Vec<CaptureSourceInfo>, Vec<AudioAppInfo>)>>,
+}
+
+fn share_changes(old: &CallSnapshot, new: &CallSnapshot) -> (bool, bool) {
+    if !new.connected {
+        return (false, false);
+    }
+    let added = |a: &CallSnapshot, b: &CallSnapshot| {
+        (a.screen_sharing && !b.screen_sharing)
+            || a.participants.iter().any(|p| {
+                p.has_screen
+                    && !b
+                        .participants
+                        .iter()
+                        .any(|q| q.identity == p.identity && q.has_screen)
+            })
+    };
+    (added(new, old), added(old, new))
 }
 
 impl SeikaApp {
@@ -553,7 +579,7 @@ impl SeikaApp {
                 };
                 cx.background_executor().timer(delay).await;
                 let ok = this.update(cx, |app, cx| {
-                    if app.poll_live_state()
+                    if app.poll_live_state(cx)
                         | app.poll_screens(cx)
                         | app.tick_chat()
                         | app.tick_accounts()
@@ -682,6 +708,7 @@ impl SeikaApp {
             color_picker_hue_bounds: Rc::new(RefCell::new(None)),
             dragging_color: None,
             chat_search: String::new(),
+            main_window: window.window_handle(),
             main_window_active: window.is_window_active(),
             collapse_groups: false,
             collapse_people: false,
@@ -893,7 +920,7 @@ impl SeikaApp {
         });
     }
 
-    fn poll_live_state(&mut self) -> bool {
+    fn poll_live_state(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = self.previews.poll() | self.rich.poll() | self.poll_background();
         let dark = self.effective_dark(self.last_system_dark);
         let (mat_changed, uploaded_seed) =
@@ -1059,6 +1086,8 @@ impl SeikaApp {
                             self.phone.pending = None;
                             self.phone.ping = Some(Instant::now());
                             self.active_call = Some(*call);
+                            self.phone.joined = Some(Instant::now());
+                            self.open_call_window(cx);
                             self.load_group_faces();
                             self.incoming_call = None;
                             self.ringtone = None;
@@ -1169,13 +1198,14 @@ impl SeikaApp {
                     Cue::StopCamera
                 });
             }
-            if snap.screen_sharing != self.call_snapshot.screen_sharing {
-                sound_cues::play(if snap.screen_sharing {
-                    Cue::Share
-                } else {
-                    Cue::StopShare
-                });
+            let (started, stopped) = share_changes(&self.call_snapshot, &snap);
+            if stopped {
+                sound_cues::play(Cue::StopShare);
             }
+            if started {
+                sound_cues::play(Cue::Share);
+            }
+            self.update_speaker(&snap);
             if snap.participants.len() > self.call_snapshot.participants.len() {
                 sound_cues::play(Cue::Joined);
             }
@@ -1247,23 +1277,17 @@ impl SeikaApp {
             self.solo_call_since = None;
         }
         if let Some(frames_arc) = &self.call_frames_shared {
-            let (active_ids, latest) = frames_arc
-                .lock()
-                .map(|m| {
-                    let ids: HashSet<_> = m.keys().cloned().collect();
-                    let changed: Vec<_> = m
-                        .values()
-                        .filter(|f| {
-                            self.video_tiles.get(&f.id).is_none_or(|t| {
-                                t.seq != f.seq
-                                    && !(f.is_screen && self.pip_open.load(Ordering::Relaxed))
-                            })
-                        })
-                        .cloned()
-                        .collect();
-                    (ids, changed)
-                })
-                .unwrap_or_default();
+            let (active_ids, latest) = {
+                let Ok(mut frames) = frames_arc.try_lock() else {
+                    return changed;
+                };
+                let ids: HashSet<_> = frames.keys().cloned().collect();
+                let latest: Vec<_> = frames
+                    .values_mut()
+                    .filter_map(|f| f.take_pending())
+                    .collect();
+                (ids, latest)
+            };
             let stale_keys: Vec<String> = self
                 .video_tiles
                 .keys()
@@ -1282,6 +1306,9 @@ impl SeikaApp {
             for frame in latest {
                 if let Some(rgba) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra) {
                     let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
+                    let show = !frame.is_screen
+                        || !self.pip_open.load(Ordering::Relaxed)
+                        || !self.video_tiles.contains_key(&frame.id);
                     if let Some(old) = self.video_tiles.insert(
                         frame.id.clone(),
                         RenderedVideoTile {
@@ -1295,7 +1322,7 @@ impl SeikaApp {
                     {
                         self.retired_images.push(old.image);
                     }
-                    changed = true;
+                    changed |= show;
                 }
             }
         }
@@ -1783,7 +1810,7 @@ impl SeikaApp {
         }
     }
 
-    fn in_direct_call(&self) -> bool {
+    pub(crate) fn in_direct_call(&self) -> bool {
         self.active_call.as_ref().is_some_and(|call| {
             self.chats
                 .iter()
@@ -1925,9 +1952,9 @@ impl SeikaApp {
     pub(crate) fn toggle_pip_window(&mut self, cx: &mut Context<Self>) {
         if self.pip_open.load(Ordering::Relaxed) {
             self.pip_close_req.store(true, Ordering::Relaxed);
-        } else if let Some(frames) = self.call_frames_shared.clone() {
+        } else if let Some(connection) = self.phone.connection {
             crate::pip::open_pip_window(
-                frames,
+                connection,
                 self.pip_open.clone(),
                 self.pip_close_req.clone(),
                 &self.config,
@@ -1941,15 +1968,14 @@ impl SeikaApp {
     pub(crate) fn start_call_stage_resize(&mut self, mouse_y: Pixels) {
         self.resizing_call_stage = true;
         self.call_stage_resize_start_y = mouse_y.into();
-        self.call_stage_resize_start_h = self.call_stage_height;
+        self.call_stage_resize_start_h = self.phone.stage_height.get().max(self.call_stage_height);
         self.dragging_field = None;
         self.dragging_slider = None;
         self.call_popover = None;
     }
 
-    pub(crate) fn set_call_volume(&mut self, percent: u16) {
+    pub(crate) fn apply_call_volume(&mut self, percent: u16) {
         let clamped = percent.min(200);
-        self.config.call_volume = clamped;
         self.audio.call_volume_percent = clamped;
         if let Some(session_arc) = self.live_session.clone() {
             // Slider updates can acquire the session lock out of order.
@@ -2027,7 +2053,11 @@ impl SeikaApp {
             }
             SliderKind::Clicks => self.set_click_suppression((t * 100.).round() as u8),
             SliderKind::MicVolume => self.set_mic_volume((t * 200.).round() as u8),
-            SliderKind::CallVolume => self.set_call_volume((t * 200.).round() as u16),
+            SliderKind::CallVolume => {
+                self.phone.voice_before_mute = None;
+                self.config.call_volume = (t * 200.).round() as u16;
+                self.apply_call_volume(self.config.call_volume);
+            }
             SliderKind::StreamVolume(id) => self
                 .stream_volumes
                 .set(&id.to_string(), (t * 200.).round() as u16),
@@ -4478,6 +4508,9 @@ impl SeikaApp {
             .take()
             .map(|c| c.chat_id)
             .or(self.phone.pending);
+        if self.phone.voice_before_mute.is_some() {
+            self.audio.call_volume_percent = self.config.call_volume;
+        }
         self.phone = Default::default();
         self.stop_hold = None;
         self.rendered_tiles.clear();
@@ -4502,6 +4535,8 @@ impl SeikaApp {
         self.call_popover = None;
         self.call_fullscreen = false;
         self.pip_close_req.store(true, Ordering::Relaxed);
+        self.pip_close_req = Arc::new(AtomicBool::new(false));
+        self.pip_open = Arc::new(AtomicBool::new(false));
         if let Some(session_arc) = self.live_session.take() {
             self.rt.spawn(async move {
                 let mut guard = session_arc.lock().await;
@@ -5281,11 +5316,19 @@ impl Render for SeikaApp {
         if !window.is_window_active() {
             self.title_drag = None;
             self.resize_peer = false;
-            self.hardware.hold = None;
-            self.stop_hold = None;
+            if !self.phone.panel_focused {
+                self.hardware.hold = None;
+                self.stop_hold = None;
+            }
         }
-        self.rendered_tiles.clear();
-        self.rendered_tiles.extend(self.video_tiles.keys().cloned());
+        // Keep track of images already drawn here until replaced, even after moving to PiP.
+        let pip = self.pip_open.load(Ordering::Relaxed);
+        self.rendered_tiles.extend(
+            self.video_tiles
+                .values()
+                .filter(|t| !pip || !t.is_screen)
+                .map(|t| t.id.clone()),
+        );
         // Release GPU textures for replaced video frames to keep VRAM usage flat
         for old in self.retired_images.drain(..) {
             let _ = window.drop_image(old);

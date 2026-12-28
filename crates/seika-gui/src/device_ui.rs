@@ -47,20 +47,37 @@ impl SeikaApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div().absolute().bottom(px(48.)).left(px(-116.)).child(
-            gpui::deferred(
-                gpui::anchored().anchor(gpui::Anchor::BottomLeft).child(
-                    div()
-                        .id("stage-devices")
-                        .occlude()
-                        .w(px(272.))
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .child(self.device_list(kind, pal, cx)),
-                ),
+        let compact = self.phone.panel_focused;
+        div()
+            .absolute()
+            .map(|d| {
+                if compact {
+                    d.top(px(44.))
+                } else {
+                    d.bottom(px(48.))
+                }
+            })
+            .left(px(-116.))
+            .child(
+                gpui::deferred(
+                    gpui::anchored()
+                        .anchor(if compact {
+                            gpui::Anchor::TopLeft
+                        } else {
+                            gpui::Anchor::BottomLeft
+                        })
+                        .child(
+                            div()
+                                .id("stage-devices")
+                                .occlude()
+                                .w(px(272.))
+                                .max_h(px(220.))
+                                .overflow_y_scroll()
+                                .child(self.device_list(kind, pal, cx)),
+                        ),
+                )
+                .with_priority(2),
             )
-            .with_priority(2),
-        )
     }
     pub(super) fn device_picker(
         &self,

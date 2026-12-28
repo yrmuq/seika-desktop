@@ -481,7 +481,7 @@ mod linux_gst {
         };
 
         format!(
-            "appsrc name=src is-live=true format=time do-timestamp=true block=false max-buffers=2 caps=\"video/x-raw,format=BGRx,width={src_w},height={src_h},framerate={fps}/1\" ! {convert_scale} ! {enc_and_tail} ! appsink name=sink sync=false drop=false max-buffers=4"
+            "appsrc name=src is-live=true format=time do-timestamp=true block=false leaky-type=downstream max-buffers=1 max-bytes=0 caps=\"video/x-raw,format=BGRx,width={src_w},height={src_h},framerate={fps}/1\" ! {convert_scale} ! {enc_and_tail} ! appsink name=sink sync=false drop=false max-buffers=4"
         )
     }
 

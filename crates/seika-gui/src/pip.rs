@@ -2,20 +2,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::app::SeikaApp;
+use crate::workspace::{
+    render_mic_icon, render_monitor_icon, render_speaker_icon, render_stop_ring,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Bounds, Context, InteractiveElement, IntoElement, ObjectFit, ParentElement,
     PathBuilder, Pixels, Render, RenderImage, StatefulInteractiveElement, Styled, StyledImage,
     TitlebarOptions, Window, WindowBounds, WindowOptions, canvas, div, img, point, px, rgb, size,
 };
-use image::{Frame, RgbaImage};
-use seika_media::rtc::SharedVideoFrames;
-use smallvec::smallvec;
+use gpui::{WeakEntity, rgba};
+use uuid::Uuid;
 
 use crate::APP_ICON_PNG;
 
 pub(crate) struct PipWindowView {
-    frames: SharedVideoFrames,
+    owner: WeakEntity<SeikaApp>,
+    connection: Uuid,
     open_flag: Arc<AtomicBool>,
     sources: Vec<String>,
     next_label: String,
@@ -30,8 +34,9 @@ impl Drop for PipWindowView {
 }
 
 impl PipWindowView {
-    pub(crate) fn new(
-        frames: SharedVideoFrames,
+    fn new(
+        owner: WeakEntity<SeikaApp>,
+        connection: Uuid,
         open_flag: Arc<AtomicBool>,
         close_requested: Arc<AtomicBool>,
         next_label: String,
@@ -39,14 +44,15 @@ impl PipWindowView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self {
-            frames,
+            owner,
+            connection,
             open_flag,
             current_tile: None,
             sources: vec![],
             next_label,
             retired: None,
         };
-        view.refresh_frame(false);
+        view.refresh_frame(false, cx);
 
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -60,7 +66,7 @@ impl PipWindowView {
                     break;
                 }
                 let keep_going = this.update(cx, |view, cx| {
-                    if view.refresh_frame(false) {
+                    if view.refresh_frame(false, cx) {
                         cx.notify();
                     }
                     view.sources.is_empty()
@@ -79,21 +85,28 @@ impl PipWindowView {
         view
     }
 
-    fn refresh_frame(&mut self, cycle: bool) -> bool {
-        let Ok(map) = self.frames.lock() else {
-            return false;
+    fn refresh_frame(&mut self, cycle: bool, cx: &mut Context<Self>) -> bool {
+        let Some(owner) = self.owner.upgrade() else {
+            self.sources.clear();
+            return true;
         };
-        let mut sources: Vec<_> = map
+        let app = owner.read(cx);
+        if app.phone.connection != Some(self.connection) {
+            self.sources.clear();
+            return true;
+        }
+        let mut sources: Vec<_> = app
+            .video_tiles
             .values()
-            .filter(|f| f.is_screen)
-            .map(|f| f.id.clone())
+            .filter(|t| t.is_screen)
+            .map(|t| t.id.clone())
             .collect();
         sources.sort_by(|a, b| {
             a.starts_with("local:")
                 .cmp(&b.starts_with("local:"))
                 .then(a.cmp(b))
         });
-        let changed = sources != self.sources;
+        let changed = self.sources != sources;
         self.sources = sources;
         if self.sources.is_empty() {
             return changed;
@@ -104,9 +117,7 @@ impl PipWindowView {
             .and_then(|(id, _, _)| self.sources.iter().position(|k| k == id))
             .unwrap_or(0);
         let id = &self.sources[(idx + usize::from(cycle)) % self.sources.len()];
-        let Some(frame) = map.get(id) else {
-            return changed;
-        };
+        let frame = &app.video_tiles[id];
         if self
             .current_tile
             .as_ref()
@@ -114,17 +125,120 @@ impl PipWindowView {
         {
             return changed;
         }
-        let frame = frame.clone();
-        drop(map);
-        let Some(rgba) = RgbaImage::from_raw(frame.width, frame.height, frame.bgra) else {
-            return false;
-        };
-        let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
         if self.retired.is_none() {
             self.retired = self.current_tile.take().map(|t| t.2);
         }
-        self.current_tile = Some((frame.id, frame.seq, render_img));
+        self.current_tile = Some((frame.id.clone(), frame.seq, frame.image.clone()));
         true
+    }
+}
+
+fn toggle_level(current: u16, saved: &mut Option<u16>) -> u16 {
+    if current == 0 {
+        saved.take().unwrap_or(100)
+    } else {
+        *saved = Some(current);
+        0
+    }
+}
+
+impl SeikaApp {
+    fn pip_controls(&self, sender: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let local = sender == "local";
+        let stream_available = !local || self.call_snapshot.screen_audio_enabled;
+        let mic = self.call_snapshot.mic_enabled;
+        let voice = self.audio.call_volume_percent;
+        let stream = self.stream_volumes.get(sender);
+        let tint = |muted| if muted { rgb(0xffa4ac) } else { rgb(0xffffff) };
+        let button = |id: &'static str, label| {
+            div()
+                .id(id)
+                .aria_label(self.i18n.t(label).to_owned())
+                .size(px(35.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |d| {
+                    d.bg(if id == "pip-stop" {
+                        rgba(0xb72d43ff)
+                    } else {
+                        rgba(0xffffff32)
+                    })
+                })
+        };
+        let target = sender.to_owned();
+        let stop = sender.to_owned();
+        let stop_label = if local || self.in_direct_call() {
+            122
+        } else {
+            460
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded_full()
+            .p(px(5.))
+            .border_1()
+            .border_color(rgba(0xffffff32))
+            .bg(rgba(0x15161be0))
+            .child(
+                button("pip-mic", if mic { 465 } else { 466 })
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.toggle_mic();
+                        cx.notify();
+                    }))
+                    .child(render_mic_icon(!mic, tint(!mic))),
+            )
+            .child(
+                button("pip-voice", if voice == 0 { 462 } else { 461 })
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        let level = toggle_level(
+                            app.audio.call_volume_percent,
+                            &mut app.phone.voice_before_mute,
+                        );
+                        app.apply_call_volume(level);
+                        cx.notify();
+                    }))
+                    .child(render_speaker_icon(voice == 0, tint(voice == 0))),
+            )
+            .child(
+                button("pip-stream", if stream == 0 { 464 } else { 463 })
+                    .when(!stream_available, |d| d.opacity(0.45).cursor_default())
+                    .when(stream_available, |d| {
+                        d.on_click(cx.listener(move |app, _, _, cx| {
+                            let mut saved = app.phone.streams_before_mute.remove(&target);
+                            let level = toggle_level(app.stream_volumes.get(&target), &mut saved);
+                            if let Some(level) = saved {
+                                app.phone.streams_before_mute.insert(target.clone(), level);
+                            }
+                            app.stream_volumes.set(&target, level);
+                            cx.notify();
+                        }))
+                    })
+                    .child(render_monitor_icon(
+                        tint(stream == 0),
+                        Some(!stream_available || stream == 0),
+                    )),
+            )
+            .child(
+                button("pip-stop", stop_label)
+                    .relative()
+                    .bg(rgb(0xcf3e50))
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        if local {
+                            app.stop_screen_sharing_now();
+                        } else {
+                            app.stop_or_hide_remote_screen(stop.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(render_monitor_icon(rgb(0xffffff), None))
+                    .child(render_stop_ring(0.)),
+            )
+            .into_any_element()
     }
 }
 
@@ -133,7 +247,15 @@ impl Render for PipWindowView {
         if let Some(old) = self.retired.take() {
             let _ = window.drop_image(old);
         }
+        let controls = self.current_tile.as_ref().and_then(|(id, _, _)| {
+            let sender = id.strip_suffix(":screen")?;
+            self.owner
+                .update(cx, |app, cx| app.pip_controls(sender, cx))
+                .ok()
+        });
         div()
+            .id("pip-content")
+            .group("pip")
             .relative()
             .size_full()
             .overflow_hidden()
@@ -147,20 +269,34 @@ impl Render for PipWindowView {
                         .object_fit(ObjectFit::Contain),
                 )
             })
+            .when_some(controls, |el, buttons| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(9.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .invisible()
+                        .group_hover("pip", |s| s.visible())
+                        .child(buttons),
+                )
+            })
             .when(self.sources.len() > 1, |el| {
                 el.child(
                     div()
                         .id("next-screen")
                         .aria_label(self.next_label.clone())
                         .absolute()
-                        .bottom(px(12.))
+                        .top(px(10.))
                         .right(px(12.))
                         .size(px(36.))
                         .rounded_full()
                         .bg(rgb(0x25262c))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.refresh_frame(true);
+                            this.refresh_frame(true, cx);
                             cx.notify();
                         }))
                         .child(
@@ -209,7 +345,7 @@ fn placement(display: Bounds<Pixels>, config: &seika_core::config::AppConfig) ->
 /// Opens a dedicated GPUI PiP window with a separate title (`Seika PiP`) and Wayland `app_id`
 /// (`io.github.yrmuq.Seika.PiP`) so KDE Window Rules can target it independently.
 pub(crate) fn open_pip_window(
-    frames: SharedVideoFrames,
+    connection: Uuid,
     open_flag: Arc<AtomicBool>,
     close_requested: Arc<AtomicBool>,
     config: &seika_core::config::AppConfig,
@@ -236,6 +372,7 @@ pub(crate) fn open_pip_window(
         .ok()
         .map(|img| Arc::new(img.to_rgba8()));
 
+    let owner = cx.weak_entity();
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -251,7 +388,18 @@ pub(crate) fn open_pip_window(
         },
         move |window, cx| {
             cx.new(|cx| {
-                PipWindowView::new(frames, open_flag, close_requested, next_label, window, cx)
+                if let Some(app) = owner.upgrade() {
+                    cx.observe(&app, |_, _, cx| cx.notify()).detach();
+                }
+                PipWindowView::new(
+                    owner,
+                    connection,
+                    open_flag,
+                    close_requested,
+                    next_label,
+                    window,
+                    cx,
+                )
             })
         },
     );
@@ -270,6 +418,14 @@ pub(crate) fn open_pip_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mute_restores_the_original_level() {
+        let mut saved = None;
+        assert_eq!(toggle_level(168, &mut saved), 0);
+        assert_eq!(toggle_level(0, &mut saved), 168);
+        assert_eq!(toggle_level(0, &mut saved), 100);
+    }
+
     #[test]
     fn corners_use_display_origin_and_fit_small_monitors() {
         let mut cfg = seika_core::config::AppConfig::default();

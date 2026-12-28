@@ -39,11 +39,15 @@ Seika Desktop is a native Linux client built in Rust with GPUI (`gpui` + `gpui_p
 |---|---|
 | `Enter` | Submit the active form field or send the current chat message. |
 | Retry after a dropped call | Rejoin the same call if it is still active. To start another one, use the call button. |
+| Seika Call | See who is speaking and how long you have been connected. Closing the window keeps the call active. Use the red phone to hang up. |
+| Hover over picture-in-picture video | Toggle the microphone, voices and stream audio separately. Stop your share or the other person's share in a direct call. In a group, hide another person's share just for yourself. |
+| Divider below the call | Drag to resize the call area. The controls stay below the participants. |
 | Speaker in a call | Adjust voice playback from 0% to 200%. Hold to choose the output device. |
 | Monitor with a speaker beside Stop or Hide | Adjust only that participant's screen audio from 0% to 200% for this call. Update both clients when sharing sound from Android. |
 | Hold Send | Record a voice note, release to attach it, or press Escape to cancel. |
 | Voice waveform | Click or drag to seek. Toggle pause with the play button or select 1×, 1.5× or 2× playback. |
 | My Account → Settings | Open a separate window. Close it with the top-right button or `Escape`. |
+| Settings → About | Check the installed version, including the build number for development versions. |
 | Appearance → Reset colors | Restore the four manual colors without changing the theme. |
 | Mute a conversation | Move it below the other chats in its category. Muted chats stay ordered by latest message. |
 | Right-click a conversation | Open its chat menu. |

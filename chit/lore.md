@@ -20,7 +20,10 @@
 - Keep external image requests separate from authenticated attachments to prevent message authors receiving Seika credentials. Disabling automatic external loading must leave attachment previews available.
 - Display the actual host for plain links, preserve the original URL on copy, and leave authored Markdown/HTML link text intact. Only a single plain link may request a page preview. External image consent also covers page metadata and favicons.
 - In one-to-one calls a short press stops the other screen share, while a 1.5-second hold ends the call. Group viewers only hide a share locally.
-- Use the selected palette throughout pending and active call panels. Keep video backdrops black and preserve contrast on overlays.
+- Use the selected palette throughout pending and active call panels. Keep video backdrops black. Overlay the sender name on the video without reserving a footer. Keep a full participant row visible above the controls, including when controls wrap.
+- Open Seika Call or Seika dev Call once per confirmed join. Show the current speaker and elapsed time since the local join. Closing the window leaves the call running.
+- Hovering over PiP exposes separate microphone, voice, stream audio and stop or hide controls. Share the latest video frame between windows. Pace capture independently of preview work and discard stale raw frames. Play distinct start and stop sounds for local and remote shares, excluding local hide and resume.
+- Show the packaged version in Settings → About. Display dev builds as dev.N.
 - The speaker controls voices. The monitor with a speaker immediately before Stop or Hide controls that sender’s screen audio (0–200%, local, reset on call end). Apply levels before mixing. Accept encrypted Android `seika-screen-opus-v1` packets (mono 48 kHz, 20 ms) only for visible shares without native screen audio.
 
 - Send typing actions without draft content to keep unsent text private.
