@@ -405,6 +405,12 @@ impl SeikaApp {
             .map(|m| m.user_id)
             .collect();
         self.load_faces(faces);
+        self.load_group_avatars(
+            list.iter()
+                .filter(|chat| chat.kind == "group" && chat.avatar_url.is_some())
+                .map(|chat| chat.id)
+                .collect(),
+        );
         self.chats = list;
     }
 

@@ -115,6 +115,10 @@ pub struct AppConfig {
     pub call_volume: u16,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    #[serde(default)]
+    pub peer_width: Option<f32>,
+    #[serde(default)]
+    pub settings_nav_width: Option<f32>,
     #[serde(default = "default_call_stage_height")]
     pub call_stage_height: f32,
     #[serde(default)]
@@ -225,6 +229,8 @@ impl Default for AppConfig {
             mic_volume: default_mic_volume(),
             call_volume: default_call_volume(),
             sidebar_width: default_sidebar_width(),
+            peer_width: None,
+            settings_nav_width: None,
             call_stage_height: default_call_stage_height(),
             accent_color: None,
             bubble_out_color: None,
@@ -243,6 +249,18 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn sidebar_for_window(&self, width: f32) -> f32 {
+        // Older versions saved the factory width even when the divider was never moved.
+        let preferred = if self.sidebar_width != default_sidebar_width() {
+            self.sidebar_width.clamp(220., 520.)
+        } else if width <= 865. {
+            (width * 0.37).clamp(282., 315.)
+        } else {
+            (width * 0.28).clamp(312., 500.)
+        };
+        preferred.min((width * 0.45).max(220.)).round()
+    }
+
     pub fn uses_material_you(&self) -> bool {
         self.material_you && !self.theme.is_rose()
     }
@@ -319,6 +337,16 @@ fn default_cue_volume() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sidebar_adapts_without_overwriting_a_manual_width() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.sidebar_for_window(1344.), 376.);
+        assert_eq!(cfg.sidebar_for_window(1500.), 420.);
+        assert_eq!(cfg.sidebar_for_window(760.), 282.);
+        cfg.sidebar_width = 480.;
+        assert_eq!(cfg.sidebar_for_window(760.), 342.);
+        assert_eq!(cfg.sidebar_for_window(1344.), 480.);
+    }
     #[test]
     fn legacy_session_survives_adding_another_account() {
         let mut cfg: AppConfig = serde_json::from_value(

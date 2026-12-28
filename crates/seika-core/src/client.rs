@@ -253,11 +253,18 @@ impl SeikaClient {
     }
 
     pub async fn fetch_user_avatar(&self, user_id: Uuid) -> ClientResult<Vec<u8>> {
+        self.fetch_avatar(&format!("/api/v1/users/{user_id}/avatar"))
+            .await
+    }
+
+    pub async fn fetch_chat_avatar(&self, chat_id: Uuid) -> ClientResult<Vec<u8>> {
+        self.fetch_avatar(&format!("/api/v1/chats/{chat_id}/avatar"))
+            .await
+    }
+
+    async fn fetch_avatar(&self, path: &str) -> ClientResult<Vec<u8>> {
         let resp = self
-            .auth_header(
-                self.http
-                    .get(self.url(&format!("/api/v1/users/{user_id}/avatar"))),
-            )
+            .auth_header(self.http.get(self.url(path)))
             .send()
             .await
             .map_err(|e| ClientError::new("SEIKA-DESK-2001", e.to_string()))?;

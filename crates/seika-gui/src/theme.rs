@@ -8,6 +8,7 @@ pub struct Palette {
     pub chat_bg: Rgba,
     pub sidebar: Rgba,
     pub surface: Rgba,
+    pub titlebar: Rgba,
     pub surface_alt: Rgba,
     pub tabs: Rgba,
     pub tabs_border: Rgba,
@@ -80,6 +81,7 @@ impl Palette {
             chat_bg: bg,
             sidebar: rgb(sidebar),
             surface: rgb(pair(0xfee9e8, 0x211716)),
+            titlebar: rgb(pair(0xfee9e8, 0x211716)),
             surface_alt: rgb(attachment),
             tabs,
             tabs_border: tabs.blend(border.opacity(0.5)),
@@ -132,6 +134,7 @@ impl Palette {
                 tabs: rgb(m.surface_alt),
                 tabs_border: rgb(m.divider),
                 surface: rgb(m.surface),
+                titlebar: rgb(m.surface),
                 surface_alt: rgb(m.surface_alt),
                 item_hover: rgb(m.item_hover),
                 item_active: rgb(m.accent),
@@ -198,6 +201,7 @@ impl Palette {
                 tabs: rgb(0x2c2d31),
                 tabs_border: rgb(0x3a3b40),
                 surface: rgb(0x242528),
+                titlebar: rgb(0x242528),
                 surface_alt: rgb(0x2c2d31),
                 item_hover: rgb(0x2c2d31),
                 item_active: rgb(accent_hex),
@@ -225,7 +229,7 @@ impl Palette {
                 attachment_bg: rgb(attachment_hex),
                 attachment_text,
                 attachment_muted,
-                success: rgb(0x48d6a1),
+                success: rgb(0x13b877),
                 danger: rgb(0xff7f8e),
                 badge_bg: rgb(0x333943),
                 bot_badge: rgb(0x8b73e5),
@@ -236,7 +240,7 @@ impl Palette {
                 attachment_hex,
             }
         } else {
-            let accent_hex = colors.accent.and_then(parse_hex_rgb).unwrap_or(0x2864ee);
+            let accent_hex = colors.accent.and_then(parse_hex_rgb).unwrap_or(0x2463ee);
             let bubble_out_hex = colors
                 .bubble_out
                 .and_then(parse_hex_rgb)
@@ -245,11 +249,11 @@ impl Palette {
             let attachment_hex = colors
                 .attachment
                 .and_then(parse_hex_rgb)
-                .unwrap_or(0xf1f4f8);
+                .unwrap_or(0xedf2f8);
             let (accent_text, _) = contrast_text_for(accent_hex);
             let (bubble_out_text, _) = contrast_text_for(bubble_out_hex);
             let bubble_in_text = if bubble_in_hex == 0xffffff {
-                rgb(0x152238)
+                rgb(0x162439)
             } else {
                 contrast_text_for(bubble_in_hex).0
             };
@@ -257,44 +261,45 @@ impl Palette {
 
             Self {
                 metrics: Default::default(),
-                bg: rgb(0xedf2f9),
+                bg: rgb(0xf4f7fb),
                 chat_bg: rgb(0xffffff),
-                sidebar: rgb(0xffffff),
+                sidebar: rgb(0xf4f7fb),
                 tabs: rgb(0xe3ebf6),
                 tabs_border: rgb(0xcfdced),
                 surface: rgb(0xffffff),
-                surface_alt: rgb(0xf1f4f8),
-                item_hover: rgb(0xf1f4f8),
+                titlebar: rgb(0xe8effb),
+                surface_alt: rgb(0xedf2f8),
+                item_hover: rgb(0xedf2f8),
                 item_active: rgb(accent_hex),
-                soft: if accent_hex == 0x2864ee {
-                    rgb(0xe6efff)
+                soft: if accent_hex == 0x2463ee {
+                    rgb(0xe2edff)
                 } else {
                     rgb(0xffffff).blend(rgb(accent_hex).opacity(0.12))
                 },
-                tint: if accent_hex == 0x2864ee {
-                    rgb(0x1756d6)
+                tint: if accent_hex == 0x2463ee {
+                    rgb(0x1853bc)
                 } else {
-                    readable_tint(rgb(accent_hex), rgb(0xffffff), rgb(0x152238))
+                    readable_tint(rgb(accent_hex), rgb(0xffffff), rgb(0x162439))
                 },
-                border: rgb(0xe4e9f1),
-                divider: rgb(0xcdd6e3),
-                text: rgb(0x152238),
-                muted: rgb(0x667489),
+                border: rgb(0xdce5f1),
+                divider: rgb(0xdce5f1),
+                text: rgb(0x162439),
+                muted: rgb(0x5e6f84),
                 accent: rgb(accent_hex),
                 accent_text,
                 bubble_out: rgb(bubble_out_hex),
                 bubble_out_text,
                 bubble_in: rgb(bubble_in_hex),
                 bubble_in_text,
-                bubble_in_muted: readable_tint(rgb(0x667489), rgb(bubble_in_hex), bubble_in_text),
+                bubble_in_muted: readable_tint(rgb(0x5e6f84), rgb(bubble_in_hex), bubble_in_text),
                 attachment_bg: rgb(attachment_hex),
                 attachment_text,
                 attachment_muted,
-                success: rgb(0x108462),
+                success: rgb(0x00a367),
                 danger: rgb(0xcf3e50),
-                badge_bg: rgb(0xe6efff),
+                badge_bg: rgb(0xe2edff),
                 bot_badge: rgb(0x7058c7),
-                modal_backdrop: gpui::rgba(0x00000066),
+                modal_backdrop: gpui::rgba(0x07183152),
                 accent_hex,
                 bubble_out_hex,
                 bubble_in_hex,
@@ -355,7 +360,7 @@ pub fn contrast_text_for(hex: u32) -> (Rgba, Rgba) {
     let normal = if light {
         strong
     } else {
-        readable_tint(rgb(0x152238), bg, strong)
+        readable_tint(rgb(0x162439), bg, strong)
     };
     let muted = readable_tint(
         if light { rgb(0xb6c4d9) } else { rgb(0x607089) },
@@ -432,7 +437,7 @@ mod tests {
             let defaults = Palette::resolve(ThemePref::System, dark, CustomColors::default());
             assert_eq!(
                 defaults.bubble_out,
-                rgb(if dark { 0x295ecb } else { 0x2864ee })
+                rgb(if dark { 0x295ecb } else { 0x2463ee })
             );
             assert_eq!(defaults.bubble_out_text, rgb(0xffffff));
             assert_ne!(defaults.soft, defaults.accent);

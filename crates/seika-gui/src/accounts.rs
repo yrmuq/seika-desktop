@@ -257,8 +257,22 @@ impl SeikaApp {
                 div()
                     .id("add-account")
                     .p(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .min_h(px(50.))
+                    .rounded(px(10.))
+                    .hover(move |d| d.bg(pal.item_hover))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(15.))
                     .cursor_pointer()
-                    .text_color(pal.tint)
+                    .text_color(pal.text)
+                    .child(
+                        gpui::svg()
+                            .data(include_bytes!("../../../assets/icons/user-plus.svg"))
+                            .size(px(19.))
+                            .text_color(pal.muted),
+                    )
                     .child(self.i18n.t(321).to_string())
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.switch_to(None);

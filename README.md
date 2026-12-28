@@ -85,7 +85,9 @@ Licensed under [GNU GPLv3](LICENSE).
 
 | Component | Upstream | License | Integration Details |
 |---|---|---|---|
-| Manrope | [googlefonts/manrope](https://github.com/googlefonts/manrope) | OFL-1.1 | Bundled typeface for the desktop interface. |
+| Inter | [rsms/inter](https://github.com/rsms/inter) | OFL-1.1 | Conversation and settings text. |
+| Lucide | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | ISC and MIT | Interface icons. |
+| Manrope | [googlefonts/manrope](https://github.com/googlefonts/manrope) | OFL-1.1 | Window title and category tabs. |
 | GPUI | [zed-industries/gpui](https://github.com/zed-industries/gpui) | Apache-2.0 | Native GPU-accelerated Linux Wayland/X11 UI framework (`gpui` + `gpui_platform`). |
 | LiveKit Rust SDK | [livekit/rust-sdks](https://github.com/livekit/rust-sdks) | Apache-2.0 | Real-time WebRTC voice, video, screen capture, and E2EE room transport. |
 | WSOLA | [jhheider/pdcst](https://github.com/jhheider/pdcst) | MIT | Time stretching for voice notes. |

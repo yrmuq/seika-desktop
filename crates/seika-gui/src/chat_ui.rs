@@ -165,12 +165,14 @@ impl SeikaApp {
             .w_full()
             .rounded(px(16.))
             .border_1()
-            .border_color(if self.active_field == ActiveField::MessageDraft {
-                pal.tint
-            } else {
-                pal.divider
-            })
-            .bg(pal.surface_alt);
+            .border_color(pal.border.blend(pal.muted.opacity(0.32)))
+            .bg(
+                if self.config.theme.is_rose() || self.effective_dark(self.last_system_dark) {
+                    pal.surface_alt
+                } else {
+                    pal.surface
+                },
+            );
         if self.chat.away {
             let mut arrow = div()
                 .id("jump-latest")
@@ -437,12 +439,12 @@ impl SeikaApp {
             .flex()
             .flex_shrink_0()
             .justify_center()
-            .pb(px(16.))
+            .pb(px(if self.chat_width() < 600. { 13. } else { 23. }))
             .child(
                 div()
                     .w_full()
                     .max_w(px(FEED_WIDTH))
-                    .px(px(20.))
+                    .px(px(self.feed_padding()))
                     .child(panel.child(self.render_composer(pal, cx))),
             )
     }
@@ -455,6 +457,7 @@ impl SeikaApp {
     ) -> Option<Div> {
         let key = Source::File(att.id);
         let (image, width, height) = self.image_ready(key.clone())?;
+        let (width, height, fit) = self.preview_frame(width, height);
         let attachment = att.clone();
         let pending = self.downloading(att.id);
         let download = div()
@@ -488,9 +491,10 @@ impl SeikaApp {
                 .relative()
                 .rounded(px(14.))
                 .overflow_hidden()
-                .w(px(width.max(126.)))
-                .max_w_full()
-                .h(px(height.max(56.)))
+                .w_full()
+                .max_w(px(width.max(126.)))
+                .max_h(px(height.max(56.)))
+                .aspect_ratio(width.max(126.) / height.max(56.))
                 .child(
                     div()
                         .id(SharedString::from(token))
@@ -501,7 +505,8 @@ impl SeikaApp {
                                 .absolute()
                                 .inset_0()
                                 .size_full()
-                                .object_fit(ObjectFit::Contain),
+                                .rounded(px(14.))
+                                .object_fit(fit),
                         )
                         .on_click(cx.listener(move |app, _, _, cx| {
                             let items = app

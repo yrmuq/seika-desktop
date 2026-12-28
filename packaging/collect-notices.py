@@ -4,9 +4,14 @@ import json
 import sys
 from pathlib import Path
 
-font_license = Path(__file__).resolve().parents[1] / "assets/fonts/OFL.txt"
-print("## Manrope (OFL-1.1)\n")
-print(font_license.read_text(encoding="utf-8"))
+assets = Path(__file__).resolve().parents[1] / "assets"
+for title, notice in [
+    ("Manrope (OFL-1.1)", "fonts/OFL.txt"),
+    ("Inter (OFL-1.1)", "fonts/OFL-Inter.txt"),
+    ("Lucide", "Lucide-LICENSE.txt"),
+]:
+    print(f"## {title}\n")
+    print((assets / notice).read_text(encoding="utf-8"))
 
 metadata = json.load(sys.stdin)
 packages = {package["id"]: package for package in metadata["packages"]}

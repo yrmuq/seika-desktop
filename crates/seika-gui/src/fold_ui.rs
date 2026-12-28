@@ -41,10 +41,18 @@ impl SeikaApp {
     }
 
     pub(crate) fn open_directory(&mut self) {
+        if self.active_modal == Some(ActiveModal::PeerProfile) {
+            self.close_modal();
+        }
         self.plus_menu_open = false;
         self.fold.selected_chats.clear();
         self.fold.chat_context_menu = None;
         self.fold.directory_open = true;
+        self.fold.directory_tab = 0;
+        self.fold.directory_scroll.set_offset(point(px(0.), px(0.)));
+        self.fold.emoji_picker = false;
+        self.fold.composer_plus_menu = false;
+        self.active_field = ActiveField::None;
         self.fold.directory_search.clear();
         self.fold.search_pull.reset();
         self.fold.dir_pill.snap(self.fold.directory_tab as f32);
@@ -56,10 +64,13 @@ impl SeikaApp {
     pub(crate) fn close_directory(&mut self) {
         self.fold.directory_open = false;
         self.fold.directory_search.clear();
+        self.back_to_directory();
+    }
+
+    pub(crate) fn back_to_directory(&mut self) {
         self.fold.right_create = None;
-        if self.active_field == ActiveField::DirectorySearch {
-            self.active_field = ActiveField::None;
-        }
+        self.active_field = ActiveField::None;
+        self.dragging_field = None;
     }
 
     pub(crate) fn refresh_directory(&mut self) {
@@ -512,6 +523,18 @@ impl SeikaApp {
         {
             label_size = 12.;
         }
+        let self_width = self.sidebar_width;
+        let cell = move |index: usize| {
+            if count == 4 && self_width >= 285. {
+                let edges = [0., 1., 2.3, 3.45, 4.45];
+                (
+                    edges[index] / 4.45,
+                    (edges[index + 1] - edges[index]) / 4.45,
+                )
+            } else {
+                (index as f32 / count as f32, 1. / count as f32)
+            }
+        };
         let pill_color = pal.accent;
         let inactive = readable_tint(pal.muted, pal.tabs, pal.text);
         let pos_clamped = position.clamp(0.0, (count - 1) as f32);
@@ -523,7 +546,7 @@ impl SeikaApp {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("{id_prefix}-{i}")))
-                    .flex_1()
+                    .w(gpui::relative(cell(i).1))
                     .min_w_0()
                     .px(px(2.))
                     .h_full()
@@ -531,6 +554,7 @@ impl SeikaApp {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
+                    .font_family("Manrope")
                     .text_size(px(label_size))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(if active { pal.accent_text } else { inactive })
@@ -558,8 +582,13 @@ impl SeikaApp {
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, _| {
-                                let w = bounds.size.width / count as f32;
-                                let x = bounds.origin.x + w * pos_clamped;
+                                let index = pos_clamped.floor() as usize;
+                                let (start, width) = cell(index);
+                                let (next, target) = cell((index + 1).min(count - 1));
+                                let t = pos_clamped.fract();
+                                let w = bounds.size.width * (width + (target - width) * t);
+                                let x = bounds.origin.x
+                                    + bounds.size.width * (start + (next - start) * t);
                                 let r = bounds.size.height * 0.5;
                                 window.paint_quad(quad(
                                     Bounds::new(
@@ -730,337 +759,438 @@ impl SeikaApp {
         header
     }
 
-    pub(super) fn render_directory_sidebar(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
-        let tab = self.fold.directory_tab;
-        let query = self.fold.directory_search.trim().to_ascii_lowercase();
-        let my_id = self.session.as_ref().map(|s| s.user.id);
-        let labels = vec![
-            self.i18n.t(79).to_string(),
-            self.i18n.t(80).to_string(),
-            self.i18n.t(81).to_string(),
-        ];
+    pub(super) fn render_directory(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let pane = self.fold.right_create;
+        let (width, height, label) = match pane {
+            Some(CreatePane::Bot) => (436., 425., 443),
+            Some(CreatePane::Group) => (462., 740., 14),
+            None => (462., 740., 363),
+        };
+        let header = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(if pane.is_some() { 16. } else { 23. }))
+            .pr(px(17.))
+            .pt(px(17.))
+            .pb(px(15.))
+            .when(pane.is_some(), |b| {
+                b.child(
+                    div()
+                        .id("dir-back")
+                        .size(px(44.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.item_hover))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.back_to_directory();
+                            cx.notify();
+                        }))
+                        .child(chat_icon!("arrow-left", 21., pal.text)),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(pal.text)
+                    .text_size(px(pal.metrics.get(Metric::Dialog) + 1.))
+                    .child(self.i18n.t(label).to_owned()),
+            )
+            .child(
+                div()
+                    .id("dir-close")
+                    .size(px(44.))
+                    .rounded_full()
+                    .bg(pal.surface_alt)
+                    .hover(|s| s.bg(pal.item_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_directory();
+                        cx.notify();
+                    }))
+                    .child(chat_icon!("x", 20., pal.text)),
+            );
+        let body = match pane {
+            Some(CreatePane::Bot) => div()
+                .flex_1()
+                .min_h_0()
+                .px(px(23.))
+                .pb(px(23.))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("create-bot-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.render_modal_bots(pal, cx)),
+                ),
+            Some(CreatePane::Group) => self.render_create_group(pal, cx),
+            None => self.directory_list(pal, cx),
+        };
+        let panel = div()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .w(px(width))
+            .h(px(height))
+            .max_h(gpui::relative(0.94))
+            .max_w(gpui::relative(0.94))
+            .bg(pal.surface)
+            .rounded(px(18.))
+            .shadow_xl()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .when_some(self.error_banner.as_ref(), |el, err| {
+                el.child(
+                    div()
+                        .mx(px(23.))
+                        .mb(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(pal.danger)
+                                .text_size(px(pal.metrics.get(Metric::Error)))
+                                .child(err.clone()),
+                        )
+                        .child(render_close_cross_btn(
+                            "dir-close-error",
+                            pal,
+                            cx.listener(|this, _, _, cx| {
+                                this.error_banner = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
+            .child(body);
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(pal.modal_backdrop)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_directory();
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(panel)
+    }
 
+    fn directory_entry(
+        &self,
+        title: &str,
+        subtitle: String,
+        photo: Option<&AvatarImage>,
+        online: bool,
+        selected: Option<bool>,
+        pal: Palette,
+    ) -> Div {
+        let side = pal.metrics.get(Metric::PeopleAvatar);
+        let face = div()
+            .flex_shrink_0()
+            .relative()
+            .size(px(side))
+            .child(if let Some(photo) = photo {
+                img(photo.for_size(side))
+                    .size_full()
+                    .rounded_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                render_avatar_circle(title, side, false, false, pal).into_any_element()
+            })
+            .when(online, |f| {
+                f.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .size(px(12.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(pal.surface)
+                        .bg(pal.success),
+                )
+            });
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .py(px(9.))
+            .pr(px(6.))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.item_hover))
+            .child(face)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_size(px(pal.metrics.get(Metric::People)))
+                            .text_color(pal.text)
+                            .child(title.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(pal.metrics.get(Metric::FieldLabel)))
+                            .text_color(pal.muted)
+                            .child(subtitle),
+                    ),
+            )
+            .when_some(selected, |row, checked| {
+                row.child(
+                    div()
+                        .size(px(23.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(if checked { pal.accent } else { pal.border })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(checked, |c| {
+                            c.bg(pal.accent)
+                                .child(chat_icon!("check", 16., pal.accent_text))
+                        }),
+                )
+            })
+    }
+
+    fn directory_list(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let tab = self.fold.directory_tab;
+        let query = self
+            .fold
+            .directory_search
+            .trim()
+            .trim_start_matches('@')
+            .to_lowercase();
+        let my_id = self.session.as_ref().map(|s| s.user.id);
+        let labels = [79, 80, 81].map(|key| self.i18n.t(key).to_owned());
         let mut list = div()
             .w_full()
             .min_h_full()
-            .px(px(10.0))
-            .pb(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .pb(px(12.))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 this.handle_directory_wheel(ev, cx);
                 cx.stop_propagation();
             }));
-
-        if tab == 1 {
+        if tab != 0 {
+            let group = tab == 1;
             list = list.child(
                 div()
-                    .id("dir-btn-create-group")
-                    .w_full()
-                    .min_h(px(38.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .mb(px(4.0))
-                    .rounded(px(10.0))
-                    .bg(pal.accent)
-                    .text_color(pal.accent_text)
-                    .text_size(px(pal.metrics.get(Metric::GroupAction)))
+                    .id("dir-create")
+                    .min_h(px(48.))
+                    .mb(px(5.))
+                    .rounded(px(12.))
+                    .bg(pal.soft)
+                    .text_color(pal.tint)
+                    .hover(|s| s.bg(pal.item_hover))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_right_create_group();
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_size(px(pal.metrics.get(if group {
+                        Metric::GroupAction
+                    } else {
+                        Metric::BotAction
+                    })))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if group {
+                            this.open_right_create_group()
+                        } else {
+                            this.open_right_create_bot()
+                        }
                         window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }))
-                    .child(self.i18n.t(14).to_string()),
+                    .child(chat_icon!("plus", 21., pal.tint))
+                    .child(self.i18n.t(if group { 442 } else { 43 }).to_owned()),
             );
-            for g in &self.fold.discover_groups {
-                let title = g
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| self.i18n.t(80).to_string());
-                if !query.is_empty() && !title.to_ascii_lowercase().contains(&query) {
-                    continue;
-                }
-                let gid = g.id;
-                let sub = format!(
-                    "{} {} · {}",
-                    g.member_count,
-                    self.i18n.t(76),
-                    self.i18n.t(if g.is_private { 349 } else { 350 })
-                );
-                let is_member = g.is_member || self.chats.iter().any(|c| c.id == gid);
-                list = list.child(
-                    div()
+        }
+        let mut found = false;
+        match tab {
+            1 => {
+                for group in &self.fold.discover_groups {
+                    let title = group.name.as_deref().unwrap_or_else(|| self.i18n.t(80));
+                    if !title.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    let gid = group.id;
+                    let sub = format!(
+                        "{} {} · {}",
+                        group.member_count,
+                        self.i18n.t(76),
+                        self.i18n.t(if group.is_private { 349 } else { 350 })
+                    );
+                    let joined = group.is_member || self.chats.iter().any(|c| c.id == gid);
+                    found = true;
+                    list = list.child(
+                        self.directory_entry(
+                            title,
+                            sub,
+                            self.activity.group_avatars.get(&gid),
+                            false,
+                            None,
+                            pal,
+                        )
                         .id(SharedString::from(format!("dir-grp-{gid}")))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(10.0))
-                        .hover(|s| s.bg(pal.item_hover))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.join_or_open_group(gid, None);
-                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
-                        .child(render_avatar_circle(
-                            &title,
-                            pal.metrics.get(Metric::PeopleAvatar),
-                            false,
-                            false,
-                            pal,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(pal.metrics.get(Metric::People)))
-                                        .text_color(pal.text)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(pal.metrics.get(Metric::Preview)))
-                                        .text_color(pal.muted)
-                                        .child(sub),
-                                ),
-                        )
-                        .when(!is_member, |el| {
-                            el.child(
+                        .when(joined, |row| {
+                            row.child(chat_icon!("chevron-right", 17., pal.muted))
+                        })
+                        .when(!joined, |row| {
+                            row.child(
                                 div()
                                     .text_size(px(pal.metrics.get(Metric::SmallButton)))
                                     .text_color(pal.tint)
-                                    .child(self.i18n.t(353).to_string()),
+                                    .child(self.i18n.t(353).to_owned()),
                             )
                         }),
-                );
-            }
-        } else if tab == 2 {
-            list = list.child(
-                div()
-                    .id("dir-btn-create-bot")
-                    .w_full()
-                    .min_h(px(38.0))
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .mb(px(4.0))
-                    .rounded(px(10.0))
-                    .bg(pal.accent)
-                    .text_color(pal.accent_text)
-                    .text_size(px(pal.metrics.get(Metric::BotAction)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_right_create_bot();
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }))
-                    .child(self.i18n.t(43).to_string()),
-            );
-            for b in &self.fold.discover_bots {
-                if !query.is_empty()
-                    && !b.name.to_ascii_lowercase().contains(&query)
-                    && !b.username.to_ascii_lowercase().contains(&query)
-                {
-                    continue;
+                    );
                 }
-                let bid = b.id;
-                list = list.child(
-                    div()
+            }
+            2 => {
+                for bot in &self.fold.discover_bots {
+                    if !bot.name.to_lowercase().contains(&query)
+                        && !bot.username.to_lowercase().contains(&query)
+                    {
+                        continue;
+                    }
+                    let bid = bot.id;
+                    found = true;
+                    list = list.child(
+                        self.directory_entry(
+                            &bot.name,
+                            format!("@{}", bot.username),
+                            self.bot_avatars.get(&bid),
+                            false,
+                            None,
+                            pal,
+                        )
                         .id(SharedString::from(format!("dir-bot-{bid}")))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(10.0))
-                        .hover(|s| s.bg(pal.item_hover))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_bot_dm(bid, None);
-                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
-                        .child(render_avatar_circle(
-                            &b.name,
-                            pal.metrics.get(Metric::PeopleAvatar),
-                            false,
-                            true,
-                            pal,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(pal.metrics.get(Metric::People)))
-                                        .text_color(pal.text)
-                                        .child(b.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(pal.metrics.get(Metric::Preview)))
-                                        .text_color(pal.muted)
-                                        .child(format!("@{}", b.username)),
-                                ),
-                        ),
-                );
+                        .child(chat_icon!("chevron-right", 17., pal.muted)),
+                    );
+                }
             }
-        } else {
-            for u in &self.users {
-                if Some(u.id) == my_id || u.is_root {
-                    continue;
-                }
-                if !query.is_empty()
-                    && !u.display_name.to_ascii_lowercase().contains(&query)
-                    && !u.username.to_ascii_lowercase().contains(&query)
-                {
-                    continue;
-                }
-                let uid = u.id;
-                list = list.child(
-                    div()
+            _ => {
+                for user in &self.users {
+                    if Some(user.id) == my_id
+                        || user.is_root
+                        || (!user.display_name.to_lowercase().contains(&query)
+                            && !user.username.to_lowercase().contains(&query))
+                    {
+                        continue;
+                    }
+                    let uid = user.id;
+                    found = true;
+                    list = list.child(
+                        self.directory_entry(
+                            &user.display_name,
+                            format!("@{}", user.username),
+                            self.activity.avatars.get(&uid),
+                            user.online,
+                            None,
+                            pal,
+                        )
                         .id(SharedString::from(format!("dir-usr-{uid}")))
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(px(10.0))
-                        .hover(|s| s.bg(pal.item_hover))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.fold.directory_open = false;
-                            this.fold.right_create = None;
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_directory();
                             this.open_or_create_dm(uid);
-                            window.focus(&this.focus_handle, cx);
                             cx.notify();
                         }))
-                        .child(render_avatar_circle(
-                            &u.display_name,
-                            pal.metrics.get(Metric::PeopleAvatar),
-                            u.online,
-                            false,
-                            pal,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(pal.metrics.get(Metric::People)))
-                                        .text_color(pal.text)
-                                        .child(u.display_name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(pal.metrics.get(Metric::Preview)))
-                                        .text_color(pal.muted)
-                                        .child(format!("@{}", u.username)),
-                                ),
-                        ),
-                );
+                        .child(chat_icon!("chevron-right", 17., pal.muted)),
+                    );
+                }
             }
         }
-
+        if !found && !query.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(14.))
+                    .text_center()
+                    .text_color(pal.muted)
+                    .text_size(px(pal.metrics.get(Metric::Preview)))
+                    .child(self.i18n.t(449).to_owned()),
+            );
+        }
+        let bounce = self.fold.directory_bounce.offset();
+        let shift = self.fold.dir_x.value;
         div()
-            .w(px(self.sidebar_width))
-            .h_full()
-            .flex_shrink_0()
-            .bg(pal.sidebar)
+            .flex_1()
+            .min_h_0()
+            .px(px(23.))
             .flex()
             .flex_col()
+            .gap(px(13.))
             .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(10.0))
-                    .border_b_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("dir-back")
-                            .size(px(30.0))
-                            .rounded(px(8.0))
-                            .hover(|s| s.bg(pal.item_hover))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(pal.text)
-                            .text_size(px(18.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.close_directory();
-                                cx.notify();
-                            }))
-                            .child("←"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(pal.metrics.get(Metric::Title)))
-                            .text_color(pal.text)
-                            .child(self.i18n.t(363).to_string()),
-                    ),
+                self.render_pill_search(
+                    "input-dir-search",
+                    self.i18n.t(438 + tab as u32),
+                    &self.fold.directory_search,
+                    ActiveField::DirectorySearch,
+                    pal,
+                    cx,
+                )
+                .rounded(px(14.))
+                .flex_shrink_0(),
             )
             .child(
-                div()
-                    .px(px(10.0))
-                    .pt(px(8.0))
-                    .child(self.render_pill_search(
-                        "input-dir-search",
-                        self.i18n.t(61),
-                        &self.fold.directory_search,
-                        ActiveField::DirectorySearch,
-                        pal,
-                        cx,
-                    )),
+                self.render_segmented_pill(
+                    "dir-tab",
+                    &labels,
+                    (tab, self.fold.dir_pill.value),
+                    pal,
+                    |this, i, cx| {
+                        this.fold.select_directory_tab(i);
+                        this.fold.directory_search.clear();
+                        this.ensure_anim_loop(cx);
+                    },
+                    cx,
+                )
+                .flex_shrink_0(),
             )
             .child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .child(self.render_segmented_pill(
-                        "dir-tab",
-                        &labels,
-                        (tab, self.fold.dir_pill.value),
-                        pal,
-                        |this, i, cx| {
-                            this.fold.select_directory_tab(i);
-                            this.fold.directory_search.clear();
-                            this.ensure_anim_loop(cx);
-                        },
-                        cx,
-                    )),
-            )
-            .child({
-                let dir_bounce = self.fold.directory_bounce.offset();
-                let dir_x = self.fold.dir_x.value;
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1072,344 +1202,268 @@ impl SeikaApp {
                             .id("dir-scroll")
                             .track_scroll(&self.fold.directory_scroll)
                             .relative()
-                            .when(dir_bounce.abs() > 0.1, |el| el.top(px(dir_bounce)))
-                            .when(dir_x.abs() > 0.1, |el| el.left(px(dir_x)))
+                            .when(bounce.abs() > 0.1, |el| el.top(px(bounce)))
+                            .when(shift.abs() > 0.1, |el| el.left(px(shift)))
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                             .overflow_x_hidden()
                             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                this.handle_directory_wheel(ev, cx);
+                                this.handle_directory_wheel(ev, cx)
                             }))
                             .child(list),
-                    )
+                    ),
+            )
+    }
+
+    pub(super) fn creation_toggle(&self, label: u32, checked: bool, pal: Palette) -> Div {
+        div()
+            .min_h(px(50.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor_pointer()
+            .child(if label == 16 {
+                chat_icon!("users", 19., pal.muted)
+            } else {
+                chat_icon!("lock", 19., pal.muted)
             })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(pal.text)
+                    .text_size(px(pal.metrics.get(Metric::Setting)))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(self.i18n.t(label).to_owned()),
+            )
+            .child(
+                div()
+                    .w(px(42.))
+                    .h(px(25.))
+                    .rounded_full()
+                    .p(px(3.))
+                    .flex()
+                    .items_center()
+                    .when(checked, |s| s.justify_end())
+                    .bg(if checked { pal.accent } else { pal.muted })
+                    .child(div().size(px(19.)).rounded_full().bg(if checked {
+                        pal.accent_text
+                    } else {
+                        on_fill(pal.muted)
+                    })),
+            )
     }
 
-    pub(super) fn render_right_create_group(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
-        let is_owner = self.new_group_mode == "owner";
-        let my_id = self.session.as_ref().map(|s| s.user.id);
-        let q = self.fold.group_member_search.trim().to_ascii_lowercase();
-        let mut picker = div().flex().flex_col().gap(px(4.0));
-        for u in &self.users {
-            if Some(u.id) == my_id || u.is_root {
-                continue;
-            }
-            if !q.is_empty()
-                && !u.display_name.to_ascii_lowercase().contains(&q)
-                && !u.username.to_ascii_lowercase().contains(&q)
-            {
-                continue;
-            }
-            let uid = u.id;
-            let checked = self.fold.new_group_members.contains(&uid);
-            picker = picker.child(
-                div()
-                    .id(SharedString::from(format!("cg-u-{uid}")))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
-                    .bg(if checked {
-                        pal.item_hover
-                    } else {
-                        pal.surface_alt
-                    })
-                    .hover(|s| s.bg(pal.item_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.fold.new_group_members.iter().position(|x| *x == uid)
-                        {
-                            this.fold.new_group_members.remove(p);
-                        } else {
-                            this.fold.new_group_members.push(uid);
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(render_avatar_circle(
-                                &u.display_name,
-                                32.,
-                                u.online,
-                                false,
-                                pal,
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(pal.metrics.get(Metric::People)))
-                                    .text_color(pal.text)
-                                    .child(format!("{} (@{})", u.display_name, u.username)),
-                            ),
-                    )
-                    .child(render_checkbox(checked, pal)),
-            );
-        }
-        for b in &self.fold.discover_bots {
-            if !q.is_empty()
-                && !b.name.to_ascii_lowercase().contains(&q)
-                && !b.username.to_ascii_lowercase().contains(&q)
-            {
-                continue;
-            }
-            let bid = b.id;
-            let checked = self.fold.new_group_bots.contains(&bid);
-            picker = picker.child(
-                div()
-                    .id(SharedString::from(format!("cg-b-{bid}")))
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
-                    .bg(if checked {
-                        pal.item_hover
-                    } else {
-                        pal.surface_alt
-                    })
-                    .hover(|s| s.bg(pal.item_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.fold.new_group_bots.iter().position(|x| *x == bid) {
-                            this.fold.new_group_bots.remove(p);
-                        } else {
-                            this.fold.new_group_bots.push(bid);
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(render_avatar_circle(&b.name, 32., false, true, pal))
-                            .child(
-                                div()
-                                    .text_size(px(pal.metrics.get(Metric::People)))
-                                    .text_color(pal.text)
-                                    .child(format!("{} (@{})", b.name, b.username)),
-                            ),
-                    )
-                    .child(render_checkbox(checked, pal)),
-            );
-        }
+    pub(super) fn create_button(
+        &self,
+        group: bool,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(if group {
+                "btn-create-group"
+            } else {
+                "modal-btn-create-bot"
+            })
+            .w_full()
+            .min_h(px(49.))
+            .flex_shrink_0()
+            .rounded(px(9.))
+            .bg(pal.accent)
+            .text_color(pal.accent_text)
+            .text_size(px(pal.metrics.get(if group {
+                Metric::GroupAction
+            } else {
+                Metric::BotAction
+            })))
+            .font_weight(gpui::FontWeight::BOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if group {
+                    this.create_new_group()
+                } else {
+                    this.create_new_bot()
+                }
+                cx.notify();
+            }))
+            .child(chat_icon!("plus", 19., pal.accent_text))
+            .child(self.i18n.t(if group { 442 } else { 43 }).to_owned())
+    }
 
+    fn render_create_group(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let own = self.session.as_ref().map(|s| s.user.id);
+        let q = self
+            .fold
+            .group_member_search
+            .trim()
+            .trim_start_matches('@')
+            .to_lowercase();
+        let show = |title: &str, username: &str| {
+            title.to_lowercase().contains(&q) || username.to_lowercase().contains(&q)
+        };
+        let mut picker = div().flex().flex_col().pt(px(12.));
+        for user in &self.users {
+            if Some(user.id) == own || user.is_root || !show(&user.display_name, &user.username) {
+                continue;
+            }
+            let uid = user.id;
+            let selected = self.fold.new_group_members.contains(&uid);
+            picker = picker.child(
+                self.directory_entry(
+                    &user.display_name,
+                    format!("@{}", user.username),
+                    self.activity.avatars.get(&uid),
+                    user.online,
+                    Some(selected),
+                    pal,
+                )
+                .id(SharedString::from(format!("cg-u-{uid}")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(pos) = this.fold.new_group_members.iter().position(|v| *v == uid) {
+                        this.fold.new_group_members.remove(pos);
+                    } else {
+                        this.fold.new_group_members.push(uid);
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        for bot in &self.fold.discover_bots {
+            if !show(&bot.name, &bot.username) {
+                continue;
+            }
+            let bid = bot.id;
+            let selected = self.fold.new_group_bots.contains(&bid);
+            picker = picker.child(
+                self.directory_entry(
+                    &bot.name,
+                    format!("@{}", bot.username),
+                    self.bot_avatars.get(&bid),
+                    false,
+                    Some(selected),
+                    pal,
+                )
+                .id(SharedString::from(format!("cg-b-{bid}")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(pos) = this.fold.new_group_bots.iter().position(|v| *v == bid) {
+                        this.fold.new_group_bots.remove(pos);
+                    } else {
+                        this.fold.new_group_bots.push(bid);
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        let side = pal.metrics.get(Metric::CreateAvatar);
+        let name = div()
+            .flex()
+            .items_center()
+            .gap(px(13.))
+            .pb(px(17.))
+            .border_b_1()
+            .border_color(pal.divider)
+            .child(
+                div()
+                    .size(px(side))
+                    .rounded_full()
+                    .bg(pal.soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(chat_icon!("users", side * 0.4, pal.tint)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(pal.metrics.get(Metric::FieldLabel)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(self.i18n.t(72).to_owned()),
+                    )
+                    .child(self.render_compact_input(
+                        "create-group-name",
+                        self.i18n.t(447),
+                        &self.new_group_name,
+                        false,
+                        ActiveField::GroupName,
+                        pal,
+                        cx,
+                    )),
+            );
+        let private = self
+            .creation_toggle(444, self.fold.new_group_private, pal)
+            .id("create-group-private")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.fold.new_group_private = !this.fold.new_group_private;
+                cx.notify();
+            }));
+        let shared = self
+            .creation_toggle(16, self.new_group_mode == "communist", pal)
+            .id("create-group-mode")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.new_group_mode = if this.new_group_mode == "owner" {
+                    "communist"
+                } else {
+                    "owner"
+                }
+                .to_owned();
+                cx.notify();
+            }));
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .px(px(23.))
             .child(
                 div()
-                    .px(px(20.0))
-                    .py(px(14.0))
-                    .bg(pal.surface)
-                    .border_b_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(pal.metrics.get(Metric::Dialog)))
-                            .text_color(pal.text)
-                            .child(self.i18n.t(14).to_string()),
-                    )
-                    .child(render_close_cross_btn(
-                        "close-right-group",
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.fold.right_create = None;
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .id("right-create-group-scroll")
+                    .id("create-group-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(24.0))
+                    .child(name)
+                    .child(div().py(px(10.)).child(private).child(shared))
                     .child(
                         div()
-                            .max_w(px(540.0))
-                            .mx_auto()
-                            .flex()
-                            .flex_col()
-                            .gap(px(14.0))
-                            .child(self.render_input_box(
-                                "right-input-group-name",
-                                self.i18n.t(72).to_string(),
-                                &self.new_group_name,
-                                false,
-                                ActiveField::GroupName,
-                                pal,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("right-group-owner")
-                                            .flex_1()
-                                            .h(px(38.0))
-                                            .rounded(px(8.0))
-                                            .bg(if is_owner {
-                                                pal.accent
-                                            } else {
-                                                pal.surface_alt
-                                            })
-                                            .text_color(if is_owner {
-                                                pal.accent_text
-                                            } else {
-                                                pal.text
-                                            })
-                                            .text_size(px(pal.metrics.get(Metric::GroupInfo)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.new_group_mode = "owner".to_string();
-                                                cx.notify();
-                                            }))
-                                            .child(self.i18n.t(15).to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("right-group-comm")
-                                            .flex_1()
-                                            .h(px(38.0))
-                                            .rounded(px(8.0))
-                                            .bg(if !is_owner {
-                                                pal.accent
-                                            } else {
-                                                pal.surface_alt
-                                            })
-                                            .text_color(if !is_owner {
-                                                pal.accent_text
-                                            } else {
-                                                pal.text
-                                            })
-                                            .text_size(px(pal.metrics.get(Metric::GroupInfo)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.new_group_mode = "communist".to_string();
-                                                cx.notify();
-                                            }))
-                                            .child(self.i18n.t(16).to_string()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("right-group-private")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.fold.new_group_private = !this.fold.new_group_private;
-                                        cx.notify();
-                                    }))
-                                    .child(render_checkbox(self.fold.new_group_private, pal))
-                                    .child(
-                                        div()
-                                            .text_size(px(pal.metrics.get(Metric::Setting)))
-                                            .text_color(pal.text)
-                                            .child(self.i18n.t(349).to_string()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("right-btn-create-group")
-                                    .w_full()
-                                    .min_h(px(42.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.accent)
-                                    .text_color(pal.accent_text)
-                                    .text_size(px(pal.metrics.get(Metric::GroupAction)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.create_new_group();
-                                        cx.notify();
-                                    }))
-                                    .child(self.i18n.t(87).to_string()),
-                            )
-                            .child(self.render_pill_search(
-                                "right-group-member-search",
-                                self.i18n.t(61),
-                                &self.fold.group_member_search,
-                                ActiveField::GroupMemberSearch,
-                                pal,
-                                cx,
-                            ))
-                            .child(picker),
-                    ),
-            )
-    }
-
-    pub(super) fn render_right_create_bot(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px(px(20.0))
-                    .py(px(14.0))
-                    .bg(pal.surface)
-                    .border_b_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(pal.metrics.get(Metric::Dialog)))
+                            .py(px(11.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_size(px(pal.metrics.get(Metric::Title)))
                             .text_color(pal.text)
-                            .child(self.i18n.t(43).to_string()),
+                            .child(self.i18n.t(76).to_owned()),
                     )
-                    .child(render_close_cross_btn(
-                        "close-right-bot",
-                        pal,
-                        cx.listener(|this, _, _, cx| {
-                            this.fold.right_create = None;
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        self.render_pill_search(
+                            "create-group-member-search",
+                            self.i18n.t(441),
+                            &self.fold.group_member_search,
+                            ActiveField::GroupMemberSearch,
+                            pal,
+                            cx,
+                        )
+                        .rounded(px(14.)),
+                    )
+                    .child(picker),
             )
             .child(
                 div()
-                    .id("right-create-bot-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(24.0))
-                    .child(
-                        div()
-                            .max_w(px(540.0))
-                            .mx_auto()
-                            .flex()
-                            .flex_col()
-                            .gap(px(14.0))
-                            .child(self.render_modal_bots(pal, cx)),
-                    ),
+                    .pt(px(15.))
+                    .pb(px(23.))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(pal.divider)
+                    .child(self.create_button(true, pal, cx)),
             )
     }
 

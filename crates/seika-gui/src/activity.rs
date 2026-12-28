@@ -2,6 +2,12 @@ use super::*;
 use chrono::{DateTime, Utc};
 use seika_core::models::ChatMember;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Face {
+    User(Uuid),
+    Group(Uuid),
+}
+
 #[derive(Default)]
 pub(crate) struct Activity {
     pub read: Option<Uuid>,
@@ -13,8 +19,9 @@ pub(crate) struct Activity {
     last_second: i64,
     pub hover: Option<Uuid>,
     pub avatars: HashMap<Uuid, AvatarImage>,
-    fetching: HashMap<Uuid, oneshot::Receiver<Option<AvatarImage>>>,
-    attempted: HashSet<Uuid>,
+    pub group_avatars: HashMap<Uuid, AvatarImage>,
+    fetching: HashMap<Face, oneshot::Receiver<Option<AvatarImage>>>,
+    attempted: HashSet<Face>,
 }
 impl SeikaApp {
     pub(super) fn apply_call_message(&mut self, msg: ChatMessage) {
@@ -212,7 +219,10 @@ impl SeikaApp {
         let act = &mut self.activity;
         act.fetching.retain(|id, rx| match rx.try_recv() {
             Ok(Some(image)) => {
-                act.avatars.insert(*id, image);
+                match *id {
+                    Face::User(user) => act.avatars.insert(user, image),
+                    Face::Group(chat) => act.group_avatars.insert(chat, image),
+                };
                 changed = true;
                 false
             }
@@ -223,6 +233,32 @@ impl SeikaApp {
     }
 
     pub(crate) fn load_faces(&mut self, ids: Vec<Uuid>) {
+        self.load_avatars(ids.into_iter().map(Face::User));
+    }
+
+    pub(crate) fn invalidate_group_avatar(&mut self, id: Uuid) {
+        self.activity.attempted.remove(&Face::Group(id));
+        self.activity.fetching.remove(&Face::Group(id));
+        if let Some(old) = self.activity.group_avatars.remove(&id) {
+            old.retire(&mut self.retired_images);
+        }
+    }
+
+    pub(crate) fn load_group_avatars(&mut self, ids: HashSet<Uuid>) {
+        let keep = |key: &Face| !matches!(key, Face::Group(id) if !ids.contains(id));
+        for (_, old) in self
+            .activity
+            .group_avatars
+            .extract_if(|id, _| !ids.contains(id))
+        {
+            old.retire(&mut self.retired_images);
+        }
+        self.activity.attempted.retain(keep);
+        self.activity.fetching.retain(|key, _| keep(key));
+        self.load_avatars(ids.into_iter().map(Face::Group));
+    }
+
+    fn load_avatars(&mut self, ids: impl Iterator<Item = Face>) {
         let Some(client) = &self.client else { return };
         for id in ids {
             if !self.activity.attempted.insert(id) {
@@ -239,6 +275,19 @@ impl SeikaApp {
                 if tx.is_closed() {
                     return;
                 }
+                let id = match id {
+                    Face::User(id) => id,
+                    Face::Group(id) => {
+                        // Group pictures are scoped to this session and never stored on disk.
+                        let image = c
+                            .fetch_chat_avatar(id)
+                            .await
+                            .ok()
+                            .and_then(|b| build_avatar_image(&b));
+                        let _ = tx.send(image);
+                        return;
+                    }
+                };
                 let cache_key = format!("user-{id}");
                 let ck_read = cache_key.clone();
                 let cached = tokio::task::spawn_blocking(move || {

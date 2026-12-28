@@ -11,6 +11,7 @@ pub(crate) struct Preferences {
     pub embedded: bool,
     pub offset: Point<Pixels>,
     pub focused: bool,
+    pub resizing: bool,
     handle: Option<AnyWindowHandle>,
     pub drag: Option<Point<Pixels>>,
     pub repeat: Option<Repeat>,
@@ -83,15 +84,12 @@ impl SeikaApp {
         self.open_settings_modal(pal);
         self.prefs = Preferences {
             open: true,
+            embedded: true,
             dim: true,
             focused: true,
             ..Default::default()
         };
-        if self.is_wayland_session() {
-            self.prefs.embedded = true;
-        } else {
-            self.float_settings(window, cx);
-        }
+        window.focus(&self.focus_handle, cx);
     }
     pub(super) fn move_settings(
         &mut self,
@@ -107,6 +105,17 @@ impl SeikaApp {
         let delta = ev.position - start;
         if delta.x.abs() + delta.y.abs() < px(3.) {
             return;
+        }
+        if self.prefs.embedded && self.prefs.dim && !self.hardware.editing {
+            let view = super::titlebar::content_size(window);
+            let panel = self.settings_size(window, cx);
+            let w = panel.width.min(view.width * 0.96);
+            let h = panel.height.min(view.height * 0.94);
+            let top = window.viewport_size().height - view.height;
+            self.prefs.offset = point(
+                start.x - start.x.min(w * 0.7) - (view.width - w) / 2.,
+                start.y - top - px(36.) - (view.height - h) / 2.,
+            );
         }
         self.prefs.dim = false;
         if self.prefs.embedded {
@@ -125,8 +134,9 @@ impl SeikaApp {
         let viewport = super::titlebar::content_size(window);
         let size = self.settings_size(window, cx);
         let offset = self.prefs.offset;
-        if offset.x.abs() * 2. + size.width.min(viewport.width * 0.96) > viewport.width
-            || offset.y.abs() * 2. + size.height.min(viewport.height * 0.94) > viewport.height
+        if offset.x.abs() * 2. + size.width.min(viewport.width * 0.96) > viewport.width + px(18.)
+            || offset.y.abs() * 2. + size.height.min(viewport.height * 0.94)
+                > viewport.height + px(18.)
         {
             self.float_settings(window, cx);
         }

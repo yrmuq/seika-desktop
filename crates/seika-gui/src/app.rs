@@ -121,6 +121,7 @@ pub(crate) enum ActiveModal {
     BotProfile,
     Settings,
     Profile,
+    PeerProfile,
     ScreenShare,
 }
 
@@ -128,8 +129,6 @@ pub(crate) enum ActiveModal {
 pub(crate) enum SettingsDropdown {
     Language,
     Corner,
-    Theme,
-    PreviewLines,
     NotificationPreview,
     MessageSound,
 }
@@ -273,6 +272,9 @@ mod titlebar;
 type Completion = Box<dyn FnOnce(&mut SeikaApp) + Send>;
 
 pub struct SeikaApp {
+    pub(crate) window_width: f32,
+    pub(crate) resize_peer: bool,
+    pub(crate) editing_profile: bool,
     title_drag: Option<Point<Pixels>>,
     background_jobs: Vec<oneshot::Receiver<Completion>>,
     pending_actions: HashSet<(&'static str, Uuid)>,
@@ -558,6 +560,9 @@ impl SeikaApp {
         cx.on_release(|app, _| app.save_chat()).detach();
         let saved_material_seed = config.material_seed.as_deref().and_then(parse_hex_rgb);
         let app_init = Self {
+            window_width: window.viewport_size().width.into(),
+            resize_peer: false,
+            editing_profile: false,
             title_drag: None,
             fold: motion::FoldUi::default(),
             phone: Default::default(),
@@ -1435,6 +1440,13 @@ impl SeikaApp {
                 }
             }
             "chat.created" | "chat.updated" | "chat.member_joined" | "chat.member_left" => {
+                if ev.payload.get("avatar_url").is_some()
+                    && let Some(chat) = ev.payload["chat_id"]
+                        .as_str()
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                {
+                    self.invalidate_group_avatar(chat);
+                }
                 self.refresh_workspace();
             }
             "vote.created" | "vote.updated" | "vote.resolved" => {
@@ -2286,10 +2298,14 @@ impl SeikaApp {
         false
     }
 
+    pub(crate) fn chat_unobstructed(&self) -> bool {
+        !self.fold.directory_open && (self.active_modal.is_none() || self.peer_panel_width() > 0.)
+    }
+
     fn can_auto_focus_composer(&self) -> bool {
         self.session.is_some()
             && !self.prefs.focused
-            && self.active_modal.is_none()
+            && self.chat_unobstructed()
             && self.selected_chat_id.is_some()
             && !self.search_open
             && !self.plus_menu_open
@@ -2332,9 +2348,8 @@ impl SeikaApp {
         if ctrl
             && matches!(key, "k" | "л")
             && self.session.is_some()
-            && self.active_modal.is_none()
+            && self.chat_unobstructed()
             && !self.prefs.focused
-            && !self.fold.directory_open
             && self.fold.selected_chats.is_empty()
             && !self.call_fullscreen
         {
@@ -2472,7 +2487,10 @@ impl SeikaApp {
                     } else {
                         self.exit_settings_page();
                     }
-                } else if self.chat.draft.edit.is_some() || self.chat.draft.reply.is_some() {
+                } else if self.active_modal.is_none()
+                    && !self.fold.directory_open
+                    && (self.chat.draft.edit.is_some() || self.chat.draft.reply.is_some())
+                {
                     self.cancel_context();
                 } else if self.pending_confirm.is_some() {
                     self.pending_confirm = None;
@@ -2480,6 +2498,10 @@ impl SeikaApp {
                     self.cancel_inline_edit();
                 } else if self.color_picker_target.is_some() {
                     self.close_color_picker();
+                } else if self.fold.right_create.is_some() {
+                    self.back_to_directory();
+                } else if self.fold.directory_open {
+                    self.close_directory();
                 } else if self.fold.chat_context_menu.is_some() {
                     self.fold.chat_context_menu = None;
                 } else if self.fold.composer_plus_menu {
@@ -2502,10 +2524,6 @@ impl SeikaApp {
                 } else if self.search_open {
                     self.fold.search_pull.reset();
                     self.close_chat_search();
-                } else if self.fold.right_create.is_some() {
-                    self.fold.right_create = None;
-                } else if self.fold.directory_open {
-                    self.close_directory();
                 } else if self.call_popover.is_some() {
                     self.call_popover = None;
                 } else {
@@ -2977,6 +2995,11 @@ impl SeikaApp {
     fn handle_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
         if ev.button == MouseButton::Left {
             self.chat.waves.dragging = None;
+            if self.resize_peer || self.prefs.resizing {
+                self.resize_peer = false;
+                self.prefs.resizing = false;
+                let _ = self.config.save();
+            }
             self.release_voice();
             cx.notify();
         }
@@ -3279,7 +3302,9 @@ impl SeikaApp {
         if self.selected_chat_id != Some(chat_id) && !self.save_before_switch() {
             return;
         }
-        self.fold.right_create = None;
+        if self.fold.directory_open {
+            self.close_directory();
+        }
         self.fold.composer_plus_menu = false;
         self.fold.emoji_picker = false;
         self.fold.emoji_search.clear();
@@ -3428,6 +3453,7 @@ impl SeikaApp {
     }
 
     pub(crate) fn open_user_profile_modal(&mut self) {
+        self.editing_profile = false;
         self.plus_menu_open = false;
         self.open_settings_dropdown = None;
         self.editing_inline = None;
@@ -3843,6 +3869,7 @@ impl SeikaApp {
         self.active_modal = None;
         self.open_settings_dropdown = None;
         self.screen_audio_dropdown_open = false;
+        self.resize_peer = false;
         self.modal_screen_dropdown = None;
         self.color_picker_target = None;
         self.dragging_color = None;
@@ -4613,7 +4640,12 @@ impl SeikaApp {
             old.retire(&mut self.retired_images);
         }
         self.ws_rx = None;
-        for (_, old) in self.activity.avatars.drain() {
+        for (_, old) in self
+            .activity
+            .avatars
+            .drain()
+            .chain(self.activity.group_avatars.drain())
+        {
             old.retire(&mut self.retired_images);
         }
         self.activity = Default::default();
@@ -4733,11 +4765,14 @@ impl SeikaApp {
     ) -> impl IntoElement {
         let active = self.active_field == field;
         let caret = active && self.blink_visible;
-        let font_size = px(pal.metrics.get(if field == ActiveField::MessageDraft {
-            Metric::Composer
-        } else {
-            Metric::Input
-        }));
+        let font_size = px(match field {
+            ActiveField::MessageDraft => pal.metrics.get(Metric::Composer),
+            ActiveField::ColorAccentHex
+            | ActiveField::ColorBubbleOutHex
+            | ActiveField::ColorBubbleInHex
+            | ActiveField::ColorAttachmentHex => 13.,
+            _ => pal.metrics.get(Metric::Input),
+        });
         let line_height = px(22.).max(font_size * 1.45);
         let is_empty = value.is_empty();
         let shown: SharedString = if masked {
@@ -5515,6 +5550,8 @@ impl SeikaApp {
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.main_window_active = window.is_window_active();
+        self.window_width = window.viewport_size().width.into();
+        self.sidebar_width = self.config.sidebar_for_window(self.window_width);
         self.last_system_dark = matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
@@ -5524,7 +5561,7 @@ impl Render for SeikaApp {
         }
         if window.is_window_active()
             && !self.prefs.dim
-            && self.active_modal.is_none()
+            && self.chat_unobstructed()
             && !self.call_fullscreen
         {
             self.read_visible();
@@ -5540,7 +5577,9 @@ impl Render for SeikaApp {
         }
         if !window.is_window_active() {
             self.title_drag = None;
+            self.resize_peer = false;
             if self.prefs.embedded {
+                self.prefs.resizing = false;
                 self.prefs.repeat = None;
                 self.prefs.drag = None;
             }
@@ -5584,6 +5623,20 @@ impl SeikaApp {
         let view = cx.entity();
         let focus_handle = self.focus_handle.clone();
         let drag = cx.listener(move |app, ev: &MouseMoveEvent, window, cx| {
+            if (app.resize_peer && !settings) || app.prefs.resizing {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    if app.prefs.resizing {
+                        app.resize_preferences(ev.position.x.into());
+                    } else {
+                        app.resize_profile(ev.position.x.into());
+                    }
+                    cx.notify();
+                } else {
+                    app.resize_peer = false;
+                    app.prefs.resizing = false;
+                }
+                return;
+            }
             if !settings && let Some(start) = app.title_drag {
                 let delta = ev.position - start;
                 if ev.pressed_button != Some(MouseButton::Left) {
@@ -5611,7 +5664,7 @@ impl SeikaApp {
             .size_full()
             .bg(pal.bg)
             .text_color(pal.text)
-            .font_family("Manrope")
+            .font_family("Inter")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(move |this, event, _, cx| {
                 if !this.prefs.embedded {

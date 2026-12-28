@@ -259,6 +259,18 @@ impl SeikaApp {
         }
     }
 
+    pub(crate) fn preview_frame(&self, width: f32, height: f32) -> (f32, f32, ObjectFit) {
+        if width >= 360. && width >= 1.4 * height {
+            (
+                (self.chat_width() * 0.6).clamp(380., 530.),
+                230.,
+                ObjectFit::Cover,
+            )
+        } else {
+            (width, height, ObjectFit::Contain)
+        }
+    }
+
     pub(crate) fn preview(
         &self,
         key: Source,
@@ -272,29 +284,32 @@ impl SeikaApp {
         }
         let cache = self.previews.images.borrow();
         match cache.get(&key) {
-            Some(State::Ready((data, w, h))) => div()
-                .w_full()
-                .max_w(px(*w))
-                .max_h(px(*h))
-                .aspect_ratio(*w / *h)
-                .overflow_hidden()
-                .cursor_pointer()
-                .child(
-                    img(data.clone())
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .rounded(px(14.))
-                        .object_fit(ObjectFit::Contain),
-                )
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |app, _, _, cx| {
-                        app.open_photos(vec![key.clone()], key.clone());
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                ),
+            Some(State::Ready((data, w, h))) => {
+                let (width, height, fit) = self.preview_frame(*w, *h);
+                div()
+                    .w_full()
+                    .max_w(px(width))
+                    .max_h(px(height))
+                    .aspect_ratio(width / height)
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .child(
+                        img(data.clone())
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .rounded(px(14.))
+                            .object_fit(fit),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |app, _, _, cx| {
+                            app.open_photos(vec![key.clone()], key.clone());
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+            }
             Some(State::Loading(_)) => div().child("…"),
             None if !automatic && cache.len() < 128 => div().child(
                 div()

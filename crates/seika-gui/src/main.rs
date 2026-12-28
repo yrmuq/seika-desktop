@@ -152,7 +152,11 @@ fn main() {
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Linux font matching otherwise uses the variable font's ExtraLight default.
-        const FONTS: [&[u8]; 4] = [
+        const FONTS: [&[u8]; 8] = [
+            include_bytes!("../../../assets/fonts/Inter-Regular.ttf"),
+            include_bytes!("../../../assets/fonts/Inter-Medium.ttf"),
+            include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf"),
+            include_bytes!("../../../assets/fonts/Inter-Bold.ttf"),
             include_bytes!("../../../assets/fonts/Manrope-Regular.ttf"),
             include_bytes!("../../../assets/fonts/Manrope-Medium.ttf"),
             include_bytes!("../../../assets/fonts/Manrope-SemiBold.ttf"),
@@ -160,7 +164,7 @@ fn main() {
         ];
         let fonts = FONTS.map(std::borrow::Cow::Borrowed);
         if let Err(error) = cx.text_system().add_fonts(fonts.into()) {
-            tracing::warn!(%error, "Could not load Manrope");
+            tracing::warn!(%error, "Could not load bundled fonts");
         }
         let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
         let rt_clone = rt.clone();
