@@ -6,7 +6,7 @@ use gpui::{
 
 const HEIGHT: f32 = 42.;
 
-pub(super) fn window_radius(window: &Window) -> f32 {
+pub(crate) fn window_radius(window: &Window) -> f32 {
     match client_frame(window) {
         Some(t) if !window.is_maximized() && !(t.top || t.left || t.right || t.bottom) => 16.,
         _ => 0.,
@@ -21,12 +21,8 @@ pub(super) fn client_frame(window: &Window) -> Option<Tiling> {
     }
 }
 
-pub(super) fn content_size(window: &Window) -> gpui::Size<Pixels> {
-    let mut size = window.viewport_size();
-    if client_frame(window).is_some() {
-        size.height = (size.height - px(HEIGHT)).max(px(0.));
-    }
-    size
+pub(super) fn inset(window: &Window) -> Pixels {
+    px(if window_radius(window) > 0. { 18. } else { 0. })
 }
 
 impl SeikaApp {

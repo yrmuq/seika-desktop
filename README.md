@@ -43,6 +43,10 @@ Seika Desktop is a native Linux client built in Rust with GPUI (`gpui` + `gpui_p
 | Monitor with a speaker beside Stop or Hide | Adjust only that participant's screen audio from 0% to 200% for this call. Update both clients when sharing sound from Android. |
 | Hold Send | Record a voice note, release to attach it, or press Escape to cancel. |
 | Voice waveform | Click or drag to seek. Toggle pause with the play button or select 1×, 1.5× or 2× playback. |
+| My Account → Settings | Open a separate window. Close it with the top-right button or `Escape`. |
+| Appearance → Reset colors | Restore the four manual colors without changing the theme. |
+| Right-click a conversation | Open its chat menu. |
+| Paperclip | Toggle the menu for files and available groups or bots. |
 | `Ctrl+K` | Focus the search field above the chat list. |
 | `Ctrl+V` / `Ctrl+C` | Paste into or copy from the focused text field. |
 | `Escape` | Clear active input focus or close prompts. |
@@ -86,6 +90,7 @@ Licensed under [GNU GPLv3](LICENSE).
 | Component | Upstream | License | Integration Details |
 |---|---|---|---|
 | Inter | [rsms/inter](https://github.com/rsms/inter) | OFL-1.1 | Conversation and settings text. |
+| Seika Emoji | [Noto Color Emoji](https://github.com/googlefonts/noto-emoji/tree/3f09871afd5de7289104b2feb6192f5c196af32a/2D/fonts) | [OFL-1.1](assets/fonts/OFL-NotoColorEmoji.txt) | Bundled color emoji font with a width mapping for GPUI. |
 | Lucide | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | ISC and MIT | Interface icons. |
 | Manrope | [googlefonts/manrope](https://github.com/googlefonts/manrope) | OFL-1.1 | Window title and category tabs. |
 | GPUI | [zed-industries/gpui](https://github.com/zed-industries/gpui) | Apache-2.0 | Native GPU-accelerated Linux Wayland/X11 UI framework (`gpui` + `gpui_platform`). |

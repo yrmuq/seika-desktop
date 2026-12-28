@@ -152,7 +152,8 @@ fn main() {
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Linux font matching otherwise uses the variable font's ExtraLight default.
-        const FONTS: [&[u8]; 8] = [
+        const FONTS: [&[u8]; 9] = [
+            include_bytes!("../../../assets/fonts/SeikaEmoji.ttf"),
             include_bytes!("../../../assets/fonts/Inter-Regular.ttf"),
             include_bytes!("../../../assets/fonts/Inter-Medium.ttf"),
             include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf"),

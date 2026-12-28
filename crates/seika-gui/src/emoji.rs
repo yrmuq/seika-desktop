@@ -1,6 +1,8 @@
 //! Unicode emoji catalog backed by the Renovate-tracked `emojis` crate.
 use std::sync::OnceLock;
 
+pub(crate) const FONT: &str = "Seika Emoji";
+
 pub(crate) struct EmojiCategory {
     pub(crate) group: emojis::Group,
     pub(crate) icon: &'static str,
@@ -157,7 +159,13 @@ mod tests {
     #[test]
     fn catalog_loads_filters_felines_and_searches() {
         let all = catalog();
-        assert!(all.len() > 1000);
+        assert!(all.len() > 1500);
+        for (i, cat) in CATEGORIES.iter().enumerate() {
+            let entries = filter_entries(i, "");
+            assert!(entries.len() > 25);
+            assert!(entries.iter().all(|e| e.group == cat.group));
+        }
+        assert!(filter_entries(0, "🇷🇺").iter().any(|e| e.glyph == "🇷🇺"));
         for banned in ["🐱", "😺", "🦁", "🐯", "🐆"] {
             assert!(all.iter().all(|e| e.glyph != banned));
         }

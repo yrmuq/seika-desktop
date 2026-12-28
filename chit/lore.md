@@ -2,7 +2,7 @@
 
 ## Required Behavior
 
-- Match the main title bar to the current palette. Keep the system frame when the window manager requires it, and hide the custom frame in system fullscreen. Round all four corners of free-standing main windows with client decorations. Leave tiled and maximized edges flush. Keep the floating settings window independent.
+- Match the main title bar to the current palette. Keep the system frame when the window manager requires it, and hide the custom frame in system fullscreen. Round and outline all four corners of free-standing main windows with client decorations and reserve space for a soft shadow. Leave tiled and maximized edges flush. Keep the floating settings window independent.
 - Isolate development shortcuts, settings, caches and sessions under io.github.yrmuq.Seika.Dev. Keep stable data in place.
 - Run network actions off the UI thread. Merge incoming messages, edits and deletions into pending history pages without restarting the load on each event.
 - Persist rotated sessions before fetching unread totals so a list failure cannot invalidate the saved login.
@@ -43,10 +43,10 @@
 - Keep file names intact for downloads and accessibility. Only the displayed prefix may be truncated. Use local calendar days when showing relative dates.
 - Count manual unread chats alongside unread messages in badges and sections, render a dot when `unread_count` is zero, and clear the manual marker on opening the chat.
 - Pulse empty required bot creation fields in red instead of showing an error banner.
-- Mirror the mobile foldable layout on desktop: category pill with sliding indicator in the sidebar, hidden search above categories (Ctrl+K or pull past the top), in-chat search icon to the left of the call button, two-pane layout inside the draggable floating settings window, the sidebar compose action opening a centered directory with back navigation for creating groups and bots, right-click chat context menu with labeled icons starting with Select for multi-select, and composer `+` staging group/bot share cards in drafts (falling back directly to file picker when no shareable groups or bots exist).
+- Mirror the mobile foldable layout on desktop: category pill with sliding indicator in the sidebar, hidden search above categories (Ctrl+K or pull past the top), in-chat search icon to the left of the call button, two-pane layout inside the draggable floating settings window, the sidebar compose action opening a centered directory with back navigation for creating groups and bots, right-click chat context menu with labeled icons starting with Select for multi-select, and a paperclip toggling file and available group/bot options.
 - Drive desktop UI animations and smooth scrolling via an on-demand 8ms async loop (`ensure_anim_loop` + `cx.notify()`) updating `ScrollHandle::set_offset` directly within `[-max_offset, 0]` (intercepting wheel events on inner children with `cx.stop_propagation()`); lock sidebar pull-to-search per gesture until idle plus cooldown and close open search on a fresh scroll in either direction; never apply `.top()`/`.left()` offsets to children inside `overflow_y_scroll()` containers (wrap scroll containers in outer `overflow_hidden()` clip divs so `ScrollHandle::max_offset` stays exact), and hide the initial unpositioned chat layout frame while `chat.restore` snaps into place in the 8ms loop.
 - Use Inter for chat content and Manrope for the category tabs and title bar. Region sizes and pane widths stay adjustable. Fixed Rose White and Rose Black take precedence over Material You and manual colors without overwriting either preference.
-- Fit the sidebar to the window unless the user has dragged the divider. Retain the reading position during a drag and remember manual widths even at the legacy default. Keep full-width selected rows, a narrow accent stripe, separated category headings and a 46 px avatar at default scale. Keep the profile next to the chat when there is enough room, with typing, search and read receipts still available. Open the same chat menu from the three dots or a secondary click.
+- Fit the sidebar to the window unless the user has dragged the divider. Retain the reading position during a drag and remember manual widths even at the legacy default. Keep full-width selected rows, a narrow accent stripe, separated category headings and a 46 px avatar at default scale. Keep the profile next to the chat when there is enough room, with typing, search and read receipts still available. Open the chat menu by secondary click. Keep the header phone icon white on a green circle.
 - Fetch group avatars from the authenticated chat endpoint. Cache them for the current session only and keep them separate from user avatars.
 - Align outgoing bubbles to the right and incoming bubbles to the left in every theme. Keep timestamps and read receipts inside the bubble. Keep date separators inside the message row to preserve one scroll anchor per message.
 - Keep theme color labels aligned with mobile (`Accent`, `Messages`, `Replies`, `Attachments`) and apply `Attachments` to rounded embedded message widgets (files, voice notes, share cards, quotes, code, links, spoilers, bot cards, collapsible `<details>` blocks and default bot buttons); when Material You is enabled, auto-detect readable desktop wallpapers and show an Upload button via the native file portal (`rfd`) when the wallpaper cannot be read (such as inside Flatpak), persisting the extracted seed color.
@@ -60,9 +60,12 @@
 - Show local time or date in chat rows when the sidebar is at least 284 px wide, use compact unread badges (20 px minimum, `Badge` default 12) and 9 px dots, and trim leading spaces/tabs before the first character of sidebar message previews without altering newlines.
 - Provide a categorized searchable composer emoji picker backed by the Renovate-tracked `emojis` crate (`emoji.rs`), excluding skin-tone variants and feline emojis matching `utaru-mobile`.
 
-## Compatibility Workarounds
+- Open settings directly in a separate window from My Account. Use a reversible scale and fade for both. Persist the settings navigation width independently of the contact pane.
+- Keep the composer caret hidden on chat entry until a click or text input. Keep time next to a standalone title, truncating only its display.
+- Show a single check on outgoing chat previews and two when all eligible peers have read the message. An older server may omit the outgoing flag. Only infer it from a matching loaded message.
+- Use the bundled emoji font for text fallback and the picker even on systems without an emoji font.
 
-- Open settings from My Account. Slide the embedded page in from the right and back out on dismissal. Drag the settings header to float it. Persist the width of the settings navigation and the contact pane separately.
+## Compatibility Workarounds
 
 - For E2EE screen sharing, use hardware H.264 or software VP9. WebRTC a6e4448 encrypts the AV1 OBU headers needed by the RTP packetizer. Re-enable encrypted AV1 only after an SDK upgrade passes a two-client decode test.
 - Normalize H.264 Annex B start codes to four bytes before encryption. WebRTC rebuilds them at the receiver, so mixed lengths invalidate the authenticated header. Retain until both ends preserve the same bytes automatically.

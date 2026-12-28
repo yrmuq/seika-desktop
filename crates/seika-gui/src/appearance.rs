@@ -355,13 +355,7 @@ impl SeikaApp {
     }
 
     fn settings_width(&self) -> f32 {
-        if self.prefs.embedded && self.prefs.dim {
-            self.window_width
-        } else {
-            self.metrics
-                .get(Metric::SettingsWidth)
-                .min(self.window_width * 0.96)
-        }
+        self.prefs.width.max(1.)
     }
 
     fn nav_width(&self) -> f32 {
@@ -558,17 +552,7 @@ impl SeikaApp {
                             app.prefs.drag = Some(ev.position)
                         }),
                     )
-                    .child(
-                        round_button(pal.surface_alt, pal)
-                            .id("back-settings")
-                            .aria_label(self.i18n.t(60).to_owned())
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.exit_settings_page();
-                                cx.notify();
-                            }))
-                            .child(chat_icon!("arrow-left", 21., pal.text)),
-                    )
+                    .when(compact, |d| d.child(chat_icon!("settings", 22., pal.muted)))
                     .when(!compact, |d| {
                         d.child(
                             div()
@@ -579,7 +563,7 @@ impl SeikaApp {
                     }),
             )
             .child(tabs)
-            .when(!compact && self.prefs.embedded && self.prefs.dim, |d| {
+            .when(!compact, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -630,6 +614,8 @@ impl SeikaApp {
                             .child(
                                 div()
                                     .h(px(85.))
+                                    .pr(px(48.))
+                                    .truncate()
                                     .pt(px(31.))
                                     .text_size(px(27.))
                                     .font_weight(FontWeight::BOLD)
@@ -642,7 +628,6 @@ impl SeikaApp {
             .flex()
             .flex_1()
             .min_h_0()
-            .when(!self.prefs.dim, |d| d.bg(pal.chat_bg))
             .text_color(pal.text)
             .child(nav)
             .child(page)

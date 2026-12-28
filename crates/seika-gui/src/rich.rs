@@ -736,6 +736,10 @@ impl SeikaApp {
                 };
                 let code_size = pal.metrics.get(Metric::Code);
                 let box_h = 24.0_f32.max(code_size * 1.35);
+                let controls = if *hidden { 74. } else { 48. };
+                let box_width = (display.chars().take(64).count() as f32 * code_size * 0.63
+                    + controls)
+                    .clamp(112., 296.);
                 let scroll_handle = self
                     .rich
                     .box_scrolls
@@ -861,7 +865,7 @@ impl SeikaApp {
                 };
                 body = body.child(
                     div()
-                        .w(px(420.))
+                        .w(px(box_width))
                         .max_w_full()
                         .rounded(px(8.))
                         .bg(pal.attachment_bg)

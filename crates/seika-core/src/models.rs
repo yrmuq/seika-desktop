@@ -103,6 +103,8 @@ pub struct ChatSummary {
     #[serde(default)]
     pub last_message_from_bot: bool,
     #[serde(default)]
+    pub last_message_is_mine: bool,
+    #[serde(default)]
     pub members: Vec<ChatMember>,
     #[serde(default)]
     pub bots: Vec<ChatBot>,

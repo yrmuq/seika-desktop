@@ -797,6 +797,10 @@ impl SeikaApp {
             chat.last_message_at = Some(msg.created_at);
             chat.last_message_preview = Some(summary(msg).chars().take(80).collect());
             chat.last_message_from_bot = msg.sender_bot_id.is_some();
+            chat.last_message_is_mine = self
+                .session
+                .as_ref()
+                .is_some_and(|s| Some(s.user.id) == msg.sender_user_id);
         }
     }
     pub(super) fn update_message(&mut self, msg: ChatMessage) {

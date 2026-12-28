@@ -39,6 +39,7 @@ impl SeikaApp {
                 chat.last_message_preview = None;
                 chat.last_call_history = Some(history.clone());
                 chat.last_message_from_bot = false;
+                chat.last_message_is_mine = false;
             }
         } else {
             self.refresh_workspace();
@@ -356,6 +357,14 @@ impl SeikaApp {
     }
 }
 
+pub(crate) fn all_read(members: &[ChatMember], author: Uuid, at: DateTime<Utc>) -> bool {
+    let mut recipients = members
+        .iter()
+        .filter(|m| m.user_id != author && m.joined_at.is_none_or(|t| t <= at))
+        .peekable();
+    recipients.peek().is_some() && recipients.all(|m| m.last_read_at.is_some_and(|t| t >= at))
+}
+
 pub(crate) fn readers<'a>(
     members: &'a [ChatMember],
     msg: &ChatMessage,
@@ -410,7 +419,10 @@ mod tests {
         assert_eq!(mark, "✓");
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].user_id, members[1].user_id);
+        assert!(!all_read(&members, msg.sender_user_id.unwrap(), now));
         members[2].last_read_at = Some(now);
+        assert!(all_read(&members, msg.sender_user_id.unwrap(), now));
+        assert!(!all_read(&[], msg.sender_user_id.unwrap(), now));
         assert_eq!(readers(&members, &msg, true).0, "✓✓");
     }
 }

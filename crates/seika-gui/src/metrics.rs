@@ -14,8 +14,8 @@ macro_rules! metrics {
     }
 }
 metrics! {
-SettingsWidth => ("settings_width",760,540,1800,160),
-SettingsHeight => ("settings_height",640,300,1400,161),
+SettingsWidth => ("settings_width",1060,540,1800,160),
+SettingsHeight => ("settings_height",756,300,1400,161),
 SelfAvatar => ("self_avatar",42,20,48,162),
 TabsHeight => ("tabs_height",44,32,88,339),
 ChatRowHeight => ("chat_row_height",67,46,180,329),

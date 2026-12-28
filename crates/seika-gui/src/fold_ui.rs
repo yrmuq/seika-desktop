@@ -1750,7 +1750,7 @@ impl SeikaApp {
                         this.fold.share_picker = Some("group");
                         cx.notify();
                     }))
-                    .child(render_group_icon(pal.text))
+                    .child(chat_icon!("users", 22., pal.text))
                     .child(self.i18n.t(80).to_string()),
             );
         }
@@ -1772,7 +1772,7 @@ impl SeikaApp {
                         this.fold.share_picker = Some("bot");
                         cx.notify();
                     }))
-                    .child(render_bot_icon(pal.text))
+                    .child(chat_icon!("bot", 22., pal.text))
                     .child(self.i18n.t(81).to_string()),
             );
         }
@@ -1793,7 +1793,7 @@ impl SeikaApp {
                     this.pick_files();
                     cx.notify();
                 }))
-                .child(render_file_icon(false, pal.text))
+                .child(chat_icon!("file", 22., pal.text))
                 .child(self.i18n.t(351).to_string()),
         );
         div().absolute().bottom(px(58.0)).left(px(14.0)).child(menu)
@@ -1813,8 +1813,11 @@ impl SeikaApp {
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("emoji-cat-{idx}")))
-                    .w(px(32.0))
-                    .h(px(32.0))
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(34.0))
+                    .aria_label(self.i18n.t(cat.label_id).to_owned())
+                    .font_family(crate::emoji::FONT)
                     .rounded(px(8.0))
                     .bg(if selected {
                         pal.item_active
@@ -1842,7 +1845,7 @@ impl SeikaApp {
         let mut grid = div()
             .id("emoji-picker-grid")
             .w_full()
-            .h(px(232.0))
+            .h(px((self.window_height - 340.).clamp(76., 232.)))
             .overflow_y_scroll()
             .track_scroll(&self.fold.emoji_scroll)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -1872,21 +1875,28 @@ impl SeikaApp {
                     .child(self.i18n.t(391).to_string()),
             );
         } else {
-            let mut inner = div().w_full().flex().flex_wrap().gap(px(2.0));
+            let mut inner = div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .gap(px(2.0));
             for (idx, entry) in entries.iter().enumerate() {
                 let glyph = entry.glyph;
                 inner = inner.child(
                     div()
                         .id(SharedString::from(format!("emoji-item-{idx}")))
-                        .w(px(36.0))
-                        .h(px(36.0))
+                        .size(px(38.))
+                        .flex_shrink_0()
                         .rounded(px(8.0))
                         .hover(|s| s.bg(pal.item_hover))
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(20.0))
+                        .font_family(crate::emoji::FONT)
+                        .line_height(px(32.))
+                        .text_size(px(24.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.insert_emoji(glyph);
                             cx.notify();
@@ -1905,7 +1915,7 @@ impl SeikaApp {
         let panel = div()
             .id("composer-emoji-picker")
             .occlude()
-            .w(px(344.0))
+            .w(px(344.0_f32.min((self.chat_width() - 36.).max(236.))))
             .p(px(10.0))
             .rounded(px(14.0))
             .bg(pal.surface)
@@ -2329,81 +2339,6 @@ pub(super) fn render_trash_icon(color: gpui::Rgba) -> impl IntoElement {
             path.line_to(p(18., 6.));
             if let Ok(path) = path.build() {
                 window.paint_path(path, color);
-            }
-        },
-    )
-    .size(px(18.0))
-}
-
-pub(super) fn render_group_icon(color: gpui::Rgba) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let p = |x: f32, y: f32| {
-                point(
-                    bounds.origin.x + px(x * 18. / 24.),
-                    bounds.origin.y + px(y * 18. / 24.),
-                )
-            };
-            let mut path = PathBuilder::stroke(px(1.7));
-            path.move_to(p(3., 19.));
-            path.curve_to(p(15., 19.), p(9., 13.));
-            path.move_to(p(14., 18.));
-            path.curve_to(p(21., 18.), p(18., 13.));
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-            window.paint_quad(quad(
-                Bounds::new(p(6., 5.), size(px(5.2), px(5.2))),
-                px(2.6),
-                color,
-                Edges::default(),
-                rgba(0),
-                BorderStyle::default(),
-            ));
-            window.paint_quad(quad(
-                Bounds::new(p(14., 6.5), size(px(4.2), px(4.2))),
-                px(2.1),
-                color,
-                Edges::default(),
-                rgba(0),
-                BorderStyle::default(),
-            ));
-        },
-    )
-    .size(px(18.0))
-}
-
-pub(super) fn render_bot_icon(color: gpui::Rgba) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let p = |x: f32, y: f32| {
-                point(
-                    bounds.origin.x + px(x * 18. / 24.),
-                    bounds.origin.y + px(y * 18. / 24.),
-                )
-            };
-            let mut path = PathBuilder::stroke(px(1.7));
-            path.move_to(p(12., 3.));
-            path.line_to(p(12., 7.));
-            path.move_to(p(4., 8.));
-            path.line_to(p(20., 8.));
-            path.line_to(p(20., 19.));
-            path.line_to(p(4., 19.));
-            path.close();
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-            for x in [8.5, 14.0] {
-                window.paint_quad(quad(
-                    Bounds::new(p(x, 12.), size(px(2.4), px(2.4))),
-                    px(1.2),
-                    color,
-                    Edges::default(),
-                    rgba(0),
-                    BorderStyle::default(),
-                ));
             }
         },
     )

@@ -7,6 +7,7 @@ from pathlib import Path
 assets = Path(__file__).resolve().parents[1] / "assets"
 for title, notice in [
     ("Manrope (OFL-1.1)", "fonts/OFL.txt"),
+    ("Seika Emoji, derived from Noto Color Emoji (OFL-1.1)", "fonts/OFL-NotoColorEmoji.txt"),
     ("Inter (OFL-1.1)", "fonts/OFL-Inter.txt"),
     ("Lucide", "Lucide-LICENSE.txt"),
 ]:

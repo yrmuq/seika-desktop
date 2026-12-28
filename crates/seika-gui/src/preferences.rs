@@ -7,47 +7,96 @@ use gpui::{
 #[derive(Default)]
 pub(crate) struct Preferences {
     pub open: bool,
-    pub dim: bool,
-    pub embedded: bool,
-    pub offset: Point<Pixels>,
+    pub width: f32,
     pub focused: bool,
     pub resizing: bool,
     handle: Option<AnyWindowHandle>,
     pub drag: Option<Point<Pixels>>,
     pub repeat: Option<Repeat>,
-    slide: Option<Slide>,
+    pub popup: PopupMotion,
 }
 
-struct Slide {
+#[derive(Default)]
+pub(crate) struct PopupMotion {
+    transition: Option<Transition>,
+}
+
+struct Transition {
     start: Instant,
     from: f32,
     closing: bool,
 }
 
-impl Slide {
+impl Transition {
     fn progress(&self, now: Instant) -> f32 {
-        let delta = now.duration_since(self.start).as_secs_f32() / 0.225;
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
         if self.closing {
-            (self.from - delta).max(0.)
+            (self.from - elapsed / 0.235).max(0.)
         } else {
-            (self.from + delta).min(1.)
+            (self.from + elapsed / 0.290).min(1.)
         }
     }
 }
 
-impl Preferences {
-    pub fn sliding(&self) -> bool {
-        self.slide.is_some()
+impl PopupMotion {
+    pub fn open(&mut self) {
+        self.transition = Some(Transition {
+            start: Instant::now(),
+            from: 0.,
+            closing: false,
+        });
+    }
+
+    pub fn close(&mut self) {
+        if self.closing() {
+            return;
+        }
+        let start = Instant::now();
+        let from = self.transition.as_ref().map_or(1., |t| t.progress(start));
+        self.transition = Some(Transition {
+            start,
+            from,
+            closing: true,
+        });
+    }
+
+    pub fn animating(&self) -> bool {
+        self.transition.is_some()
     }
 
     pub fn closing(&self) -> bool {
-        self.slide.as_ref().is_some_and(|s| s.closing)
+        self.transition.as_ref().is_some_and(|t| t.closing)
     }
 
-    pub fn reveal(&self) -> f32 {
-        let Some(slide) = &self.slide else { return 1. };
-        let t = slide.progress(Instant::now());
-        t * t * (3. - 2. * t)
+    pub fn frame(&self) -> (f32, f32) {
+        let Some(t) = &self.transition else {
+            return (1., 1.);
+        };
+        Self::sample(t.progress(Instant::now()))
+    }
+
+    fn sample(t: f32) -> (f32, f32) {
+        let alpha = (t / 0.82).min(1.);
+        let scale = 1. + 0.12 * (t - 1.).powi(2) * (3.4 * (t - 1.) + 2.4);
+        (scale, alpha * alpha * (3. - 2. * alpha))
+    }
+
+    pub fn finished_closing(&mut self) -> bool {
+        let Some(t) = &self.transition else {
+            return false;
+        };
+        let p = t.progress(Instant::now());
+        let closed = t.closing && p <= 0.;
+        if closed || (!t.closing && p >= 1.) {
+            self.transition = None;
+        }
+        closed
+    }
+}
+
+impl Preferences {
+    pub fn closing(&self) -> bool {
+        self.popup.closing()
     }
 }
 
@@ -74,6 +123,10 @@ impl Render for SettingsView {
                 self.requested = size;
                 window.resize(size);
             }
+            app.prefs.width = f32::from(window.viewport_size().width) - 32.;
+            if app.prefs.popup.animating() {
+                app.ensure_anim_loop(cx);
+            }
             Some(app.surface(window, true, cx).into_any_element())
         }) else {
             window.remove_window();
@@ -93,6 +146,8 @@ impl SeikaApp {
                 px(self.metrics.get(Metric::SettingsHeight)),
             )
         };
+        size.width += px(32.);
+        size.height += px(32.);
         if let Some(display) = window.display(cx) {
             let available = display.visible_bounds().size;
             size.width = size.width.min(available.width);
@@ -118,18 +173,11 @@ impl SeikaApp {
         self.open_settings_modal(pal);
         self.prefs = Preferences {
             open: true,
-            embedded: true,
-            dim: true,
-            focused: true,
-            slide: Some(Slide {
-                start: Instant::now(),
-                from: 0.,
-                closing: false,
-            }),
             ..Default::default()
         };
-        window.focus(&self.focus_handle, cx);
+        self.float_settings(window, cx);
     }
+
     pub(super) fn move_settings(
         &mut self,
         ev: &MouseMoveEvent,
@@ -145,55 +193,27 @@ impl SeikaApp {
         if delta.x.abs() + delta.y.abs() < px(3.) {
             return;
         }
-        if self.prefs.embedded && self.prefs.dim && !self.hardware.editing {
-            let view = super::titlebar::content_size(window);
-            let panel = self.settings_size(window, cx);
-            let w = panel.width.min(view.width * 0.96);
-            let h = panel.height.min(view.height * 0.94);
-            let top = window.viewport_size().height - view.height;
-            self.prefs.offset = point(
-                start.x - start.x.min(w * 0.7) - (view.width - w) / 2.,
-                start.y - top - px(36.) - (view.height - h) / 2.,
-            );
-        }
-        self.prefs.slide = None;
-        self.prefs.dim = false;
-        if self.prefs.embedded {
-            self.prefs.drag = Some(ev.position);
-            self.prefs.offset += delta;
-        } else {
-            self.prefs.drag = None;
-            window.start_window_move();
-        }
+        self.prefs.drag = None;
+        window.start_window_move();
         cx.notify();
-    }
-    pub(super) fn release_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prefs.drag.is_none() || !self.prefs.embedded || self.prefs.dim {
-            return;
-        }
-        let viewport = super::titlebar::content_size(window);
-        let size = self.settings_size(window, cx);
-        let offset = self.prefs.offset;
-        if offset.x.abs() * 2. + size.width.min(viewport.width * 0.96) > viewport.width + px(18.)
-            || offset.y.abs() * 2. + size.height.min(viewport.height * 0.94)
-                > viewport.height + px(18.)
-        {
-            self.float_settings(window, cx);
-        }
     }
 
     fn float_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let requested = self.settings_size(window, cx);
-        let bounds = Bounds::new(
-            window.bounds().center() - point(requested.width / 2., requested.height / 2.)
-                + point(
-                    px(0.),
-                    (window.viewport_size().height - super::titlebar::content_size(window).height)
-                        / 2.,
-                )
-                + self.prefs.offset,
-            requested,
-        );
+        let mut origin =
+            window.bounds().center() - point(requested.width / 2., requested.height / 2.);
+        if let Some(display) = window.display(cx) {
+            let area = display.visible_bounds();
+            origin.x = origin.x.clamp(
+                area.left(),
+                (area.right() - requested.width).max(area.left()),
+            );
+            origin.y = origin.y.clamp(
+                area.top(),
+                (area.bottom() - requested.height).max(area.top()),
+            );
+        }
+        let bounds = Bounds::new(origin, requested);
         let owner = cx.weak_entity();
         let display_id = window.display(cx).map(|d| d.id());
         let opening = cx.open_window(
@@ -202,6 +222,7 @@ impl SeikaApp {
                 display_id,
                 kind: WindowKind::Floating,
                 titlebar: None,
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some(format!("{}.Settings", seika_core::APP_ID)),
                 is_resizable: false,
@@ -214,10 +235,16 @@ impl SeikaApp {
                         let handle = window.window_handle();
                         app.update(cx, |app, cx| {
                             app.prefs.handle = Some(handle);
-                            app.prefs.embedded = false;
+                            app.prefs.focused = true;
+                            app.prefs.popup.open();
+                            window.set_client_inset(px(16.));
                             cx.notify();
                             window.focus(&app.focus_handle, cx);
-                            window.set_window_title(app.i18n.t(18));
+                            window.set_window_title(&format!(
+                                "{} · {}",
+                                app.i18n.t(18),
+                                seika_core::APP_NAME
+                            ));
                         });
                         cx.observe(&app, |_, _, cx| cx.notify()).detach();
                         cx.observe_release(&app, |_, _, cx| cx.notify()).detach();
@@ -237,13 +264,17 @@ impl SeikaApp {
                         .detach();
                         let parent = owner.clone();
                         window.on_window_should_close(cx, move |_, cx| {
-                            let _ = parent.update(cx, |app, cx| {
-                                if app.prefs.handle == Some(handle) {
-                                    app.dismiss_settings();
+                            parent
+                                .update(cx, |app, cx| {
+                                    if app.prefs.handle != Some(handle) {
+                                        return true;
+                                    }
+                                    app.close_settings();
+                                    app.ensure_anim_loop(cx);
                                     cx.notify();
-                                }
-                            });
-                            true
+                                    false
+                                })
+                                .unwrap_or(true)
                         });
                     }
                     SettingsView { owner, requested }
@@ -260,6 +291,12 @@ impl SeikaApp {
             }
         })
         .detach();
+    }
+
+    pub(super) fn remove_settings_window(&self, cx: &mut Context<Self>) {
+        if let Some(window) = self.prefs.handle {
+            let _ = window.update(cx, |_, win, _| win.remove_window());
+        }
     }
 
     pub(crate) fn dismiss_settings(&mut self) {
@@ -279,37 +316,20 @@ impl SeikaApp {
     pub(crate) fn exit_settings_page(&mut self) {
         if self.hardware.editing {
             self.hardware.editing = false;
-        } else if self.prefs.embedded && self.prefs.dim {
-            if !self.prefs.closing() {
-                let start = Instant::now();
-                let from = self
-                    .prefs
-                    .slide
-                    .as_ref()
-                    .map_or(1., |slide| slide.progress(start));
-                self.prefs.slide = Some(Slide {
-                    start,
-                    from,
-                    closing: true,
-                });
-                self.prefs.drag = None;
-                self.prefs.repeat = None;
-                self.prefs.resizing = false;
-            }
         } else {
-            self.dismiss_settings();
+            self.close_settings();
         }
     }
 
-    pub(super) fn step_settings(&mut self) {
-        let Some(slide) = &self.prefs.slide else {
-            return;
-        };
-        let t = slide.progress(Instant::now());
-        if slide.closing && t <= 0. {
-            self.dismiss_settings();
-        } else if !slide.closing && t >= 1. {
-            self.prefs.slide = None;
+    pub(crate) fn close_settings(&mut self) {
+        self.prefs.popup.close();
+        self.prefs.drag = None;
+        self.prefs.repeat = None;
+        self.prefs.resizing = false;
+        self.open_settings_dropdown = None;
+        self.hardware.menu = None;
+        if self.color_picker_target.is_some() {
+            self.close_color_picker();
         }
     }
 
@@ -359,23 +379,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slide_can_reverse_midway_without_jumping() {
+    fn popups_reverse_without_jumping_and_fade_before_dismissal() {
         let start = Instant::now();
-        let opening = Slide {
+        let opening = Transition {
             start,
             from: 0.,
             closing: false,
         };
-        let reverse = start + Duration::from_millis(90);
-        assert_eq!(opening.progress(start), 0.);
-        assert_eq!(opening.progress(start + Duration::from_millis(230)), 1.);
-        let closing = Slide {
+        let reverse = start + Duration::from_millis(100);
+        let closing = Transition {
             start: reverse,
             from: opening.progress(reverse),
             closing: true,
         };
-        assert!((closing.progress(reverse) - 0.4).abs() < 0.001);
-        assert!(closing.progress(reverse + Duration::from_millis(30)) < closing.from);
-        assert_eq!(closing.progress(reverse + Duration::from_millis(92)), 0.);
+        assert_eq!(closing.progress(reverse), opening.progress(reverse));
+        assert_eq!(closing.progress(reverse + Duration::from_millis(250)), 0.);
+        assert_eq!(PopupMotion::sample(1.), (1., 1.));
+        assert_eq!(PopupMotion::sample(0.).1, 0.);
+        assert!(PopupMotion::sample(0.55).0 > 1.);
+        for i in 0..100 {
+            let (s, a) = PopupMotion::sample(i as f32 / 100.);
+            assert!((0.87..=1.025).contains(&s));
+            assert!(a <= PopupMotion::sample((i + 1) as f32 / 100.).1);
+        }
     }
 }
