@@ -67,7 +67,7 @@ impl MaterialState {
         self.last_dark = None;
     }
 
-    pub fn start_upload(&mut self, rt: &tokio::runtime::Runtime) {
+    pub fn start_upload(&mut self, rt: &tokio::runtime::Handle) {
         if self.upload_rx.is_some() {
             return;
         }
@@ -86,7 +86,7 @@ impl MaterialState {
         &mut self,
         enabled: bool,
         dark: bool,
-        rt: &tokio::runtime::Runtime,
+        rt: &tokio::runtime::Handle,
     ) -> (bool, Option<u32>) {
         let mut changed = false;
         let mut uploaded_seed = None;

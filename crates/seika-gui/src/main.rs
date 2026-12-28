@@ -142,13 +142,12 @@ fn main() {
     ensure_linux_desktop_icon();
     let window_icon = load_app_icon();
 
-    let rt = Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime"),
-    );
-    let _tokio_guard = rt.enter();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let guard = rt.enter();
+    let handle = rt.handle().clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
         // Linux font matching otherwise uses the variable font's ExtraLight default.
@@ -168,7 +167,6 @@ fn main() {
             tracing::warn!(%error, "Could not load bundled fonts");
         }
         let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
-        let rt_clone = rt.clone();
         let icon_clone = window_icon.clone();
         let frame = app::titlebar::WindowFrame::new(app::titlebar::FrameStyle::Main);
         cx.open_window(
@@ -179,11 +177,14 @@ fn main() {
                 ..frame.options()
             },
             move |window, cx| {
-                let view = cx.new(|cx| SeikaApp::new(rt_clone, frame, window, cx));
+                let view = cx.new(|cx| SeikaApp::new(handle, frame, window, cx));
                 cx.activate(true);
                 view
             },
         )
         .detach();
     });
+    drop(guard);
+    // A blocked camera or audio worker must not keep the process alive after exit.
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
 }

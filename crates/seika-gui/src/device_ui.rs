@@ -52,7 +52,9 @@ impl SeikaApp {
             .absolute()
             .map(|d| {
                 if compact {
-                    d.top(px(50. + self.panel_presets_height()))
+                    d.top(px(super::call_window::TOOLBAR
+                        + 4.
+                        + self.panel_presets_height()))
                 } else {
                     d.bottom(px(48.))
                 }

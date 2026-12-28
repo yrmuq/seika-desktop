@@ -33,7 +33,7 @@ use seika_media::rtc::{
 use seika_media::sound_cues::{self, Cue, RingtoneHandle};
 use seika_media::{AudioSettings, DisplayBackend, ScreenQualityPreset, detect_display_backend};
 use smallvec::smallvec;
-use tokio::runtime::Runtime;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot::{self, error::TryRecvError};
 use uuid::Uuid;
@@ -271,7 +271,7 @@ pub(crate) struct CallUi {
     requests: Vec<oneshot::Receiver<bool>>,
 }
 #[path = "call_window.rs"]
-mod call_window;
+pub(crate) mod call_window;
 #[path = "hardware.rs"]
 pub(crate) mod hardware;
 #[path = "motion.rs"]
@@ -324,7 +324,7 @@ pub struct SeikaApp {
     pub(crate) logo_last: Instant,
     pub(crate) dev_invalid: bool,
 
-    pub(crate) rt: Arc<Runtime>,
+    pub(crate) rt: Handle,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) config: AppConfig,
     pub(crate) i18n: Localizer,
@@ -491,7 +491,7 @@ fn share_changes(old: &CallSnapshot, new: &CallSnapshot) -> (bool, bool) {
 
 impl SeikaApp {
     pub fn new(
-        rt: Arc<Runtime>,
+        rt: Handle,
         frame: titlebar::WindowFrame,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -605,6 +605,27 @@ impl SeikaApp {
         })
         .detach();
 
+        // A system close and our title-bar button both remove the main window.
+        let main_window = window.window_handle().window_id();
+        let owner = cx.weak_entity();
+        cx.on_window_closed(move |cx, closed| {
+            if closed != main_window {
+                return;
+            }
+            if let Ok(mut tasks) = owner.update(cx, |app, _| app.disconnect_call(false)) {
+                cx.on_app_quit(move |_| {
+                    let tasks = std::mem::take(&mut tasks);
+                    async move {
+                        for task in tasks {
+                            let _ = task.await;
+                        }
+                    }
+                })
+                .detach();
+            }
+            cx.quit();
+        })
+        .detach();
         cx.on_release(|app, _| app.save_chat()).detach();
         let saved_material_seed = config.material_seed.as_deref().and_then(parse_hex_rgb);
         let app_init = Self {
@@ -910,7 +931,7 @@ impl SeikaApp {
                         client.set_access_token(Some(session.access_token.clone()));
                         app.config.refresh_token = Some(session.refresh_token.clone());
                         app.persist_session();
-                        app.ws_rx = client.spawn_websocket(app.rt.handle()).ok();
+                        app.ws_rx = client.spawn_websocket(&app.rt).ok();
                         app.client = Some(client);
                         app.session = Some(session);
                         app.token_refreshed_at = Some(Instant::now());
@@ -1019,7 +1040,7 @@ impl SeikaApp {
                         } => {
                             client.set_access_token(Some(session.access_token.clone()));
                             self.activated(&session);
-                            self.ws_rx = client.spawn_websocket(self.rt.handle()).ok();
+                            self.ws_rx = client.spawn_websocket(&self.rt).ok();
                             self.client = Some(client);
                             self.session = Some(session);
                             self.token_refreshed_at = Some(Instant::now());
@@ -4507,9 +4528,14 @@ impl SeikaApp {
     }
 
     pub(crate) fn leave_active_call(&mut self) {
+        self.disconnect_call(true);
+    }
+
+    fn disconnect_call(&mut self, play_sound: bool) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut tasks = Vec::new();
         self.hardware.menu = None;
         self.hardware.hold = None;
-        if self.active_call.is_some() || self.phone.pending.is_some() {
+        if play_sound && (self.active_call.is_some() || self.phone.pending.is_some()) {
             sound_cues::play(Cue::Hangup);
         }
         let connection = self.phone.connection;
@@ -4533,7 +4559,7 @@ impl SeikaApp {
         if let Some(mut pending) = self.pending_call_rx.take() {
             pending.close();
             if let Ok(CallConnectResult::Connected { session, .. }) = pending.try_recv() {
-                self.rt.spawn(session.disconnect());
+                tasks.push(self.rt.spawn(session.disconnect()));
             }
         }
         self.hardware.camera_rx = None;
@@ -4548,12 +4574,12 @@ impl SeikaApp {
         self.pip_close_req = Arc::new(AtomicBool::new(false));
         self.pip_open = Arc::new(AtomicBool::new(false));
         if let Some(session_arc) = self.live_session.take() {
-            self.rt.spawn(async move {
+            tasks.push(self.rt.spawn(async move {
                 let mut guard = session_arc.lock().await;
                 if let Some(session) = guard.take() {
                     session.disconnect().await;
                 }
-            });
+            }));
         }
         for (_, tile) in self.video_tiles.drain() {
             self.retired_images.push(tile.image);
@@ -4565,10 +4591,11 @@ impl SeikaApp {
         if let (Some(client), Some(chat), Some(connection)) =
             (self.client.clone(), chat, connection)
         {
-            self.rt.spawn(async move {
+            tasks.push(self.rt.spawn(async move {
                 let _ = client.leave_call(chat, connection).await;
-            });
+            }));
         }
+        tasks
     }
 
     pub(crate) fn toggle_mic(&mut self) {

@@ -3,6 +3,28 @@ use crate::workspace::render_avatar_circle;
 use gpui::{WeakEntity, WindowBounds, WindowOptions};
 use seika_media::rtc::CallParticipantInfo;
 
+pub(crate) const BUTTON: f32 = 30.;
+pub(crate) const TOOLBAR: f32 = BUTTON + 6.;
+pub(crate) const HANGUP: f32 = 56.;
+pub(crate) const GAP: f32 = 8.;
+pub(crate) const KEY_GAP: f32 = 4.;
+pub(crate) const PILL_INSET: f32 = 6.;
+pub(crate) const ICON_SCALE: f32 = 0.8;
+pub(crate) const PRESET_HEIGHT: f32 = 28.;
+const SIDE: f32 = 12.;
+const HEADER: f32 = 36.;
+
+fn panel_content(keys: usize, available: f32, extra: f32) -> gpui::Size<Pixels> {
+    let width = available.min(if keys <= 4 { 288. } else { 320. });
+    let group_width = width - 2. * SIDE - HANGUP - GAP - 2. * PILL_INSET;
+    let per_row = ((group_width + KEY_GAP) / (BUTTON + KEY_GAP))
+        .floor()
+        .max(1.) as usize;
+    let wrapped = keys.saturating_sub(1) / per_row;
+    let height = 10. + HEADER + 10. + TOOLBAR + 12. + wrapped as f32 * (BUTTON + KEY_GAP);
+    size(px(width), px(height + extra))
+}
+
 struct CallWindow {
     frame: titlebar::WindowFrame,
     owner: WeakEntity<SeikaApp>,
@@ -51,7 +73,7 @@ impl SeikaApp {
     // The local stream settings occupy a separate row below the button group.
     pub(crate) fn panel_presets_height(&self) -> f32 {
         if self.call_snapshot.screen_sharing {
-            46.
+            PRESET_HEIGHT + GAP
         } else {
             0.
         }
@@ -65,18 +87,25 @@ impl SeikaApp {
         } else {
             0.
         };
-        let presets = self.panel_presets_height();
-        let mut requested =
-            titlebar::panel_size(size(px(404.), px(137. + presets + extra)), client);
+        let keys = 3
+            + usize::from(self.hardware.has_camera())
+            + 2 * usize::from(self.stop_target().is_some())
+            + usize::from(
+                self.redial_target(
+                    self.active_call
+                        .as_ref()
+                        .and_then(|call| self.chats.iter().find(|c| c.id == call.chat_id)),
+                )
+                .is_some(),
+            );
+        let frame = titlebar::panel_size(size(px(0.), px(0.)), client);
+        let available = self.display_bounds.map_or(f32::INFINITY, |area| {
+            f32::from(area.size.width - frame.width).max(0.)
+        });
+        let content = panel_content(keys, available, self.panel_presets_height() + extra);
+        let mut requested = titlebar::panel_size(content, client);
         if let Some(display) = self.display_bounds {
             requested.width = requested.width.min(display.size.width);
-            let keys = 3
-                + usize::from(self.hardware.has_camera())
-                + 2 * usize::from(self.stop_target().is_some());
-            let minimum = 128. + 44. * keys as f32;
-            if requested.width < titlebar::panel_size(size(px(minimum), px(0.)), client).width {
-                requested.height += px(44.);
-            }
             requested.height = requested.height.min(display.size.height);
         }
         requested
@@ -220,21 +249,21 @@ impl SeikaApp {
         };
         let (name, face) = if let Some((name, face)) = speaker_face {
             let image = match face {
-                Some(avatar) => img(avatar.for_size(37.))
-                    .size(px(37.))
+                Some(avatar) => img(avatar.for_size(30.))
+                    .size(px(30.))
                     .rounded_full()
                     .object_fit(ObjectFit::Cover)
                     .into_any_element(),
-                None => render_avatar_circle(&name, 37., false, false, pal).into_any_element(),
+                None => render_avatar_circle(&name, 30., false, false, pal).into_any_element(),
             };
             (name, image)
         } else if let Some(chat) = chat {
             let name = self.chat_display_title(chat);
-            let image = self.chat_avatar(chat, &name, 37., false, pal);
+            let image = self.chat_avatar(chat, &name, 30., false, pal);
             (name, image)
         } else {
             let name = self.i18n.t(244).to_string();
-            let image = render_avatar_circle(&name, 37., false, false, pal).into_any_element();
+            let image = render_avatar_circle(&name, 30., false, false, pal).into_any_element();
             (name, image)
         };
         let seconds = self.phone.joined.map_or(0, |time| time.elapsed().as_secs());
@@ -242,12 +271,12 @@ impl SeikaApp {
             .flex()
             .w_full()
             .items_center()
-            .gap(px(11.))
+            .gap(px(8.))
             .flex_shrink_0()
-            .when(client, |d| d.pr(px(94.)))
+            .when(client, |d| d.pr(px(80.)))
             .child(
                 div()
-                    .size(px(44.))
+                    .size(px(HEADER))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -267,11 +296,12 @@ impl SeikaApp {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(3.))
+                    .gap(px(1.))
                     .child(
                         div()
                             .truncate()
-                            .line_height(px(20.))
+                            .text_size(px(14.))
+                            .line_height(px(18.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(name),
                     )
@@ -279,15 +309,15 @@ impl SeikaApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.))
-                            .text_size(px(13.))
-                            .line_height(px(18.))
+                            .gap(px(5.))
+                            .text_size(px(12.))
+                            .line_height(px(15.))
                             .text_color(pal.muted)
                             .child(div().flex().items_center().gap(px(2.)).children(
-                                [6., 12., 16., 8.].map(|h| {
+                                [5., 10., 13., 7.].map(|h| {
                                     div()
                                         .rounded_full()
-                                        .w(px(2.5))
+                                        .w(px(2.))
                                         .h(px(if speaker.is_some() { h } else { 3. }))
                                         .bg(if speaker.is_some() {
                                             pal.success
@@ -324,10 +354,10 @@ impl Render for CallWindow {
                 .rounded(px(pal.window_radius))
                 .flex()
                 .flex_col()
-                .px(px(16.))
-                .pt(px(15.))
-                .pb(px(16.))
-                .gap(px(14.))
+                .px(px(SIDE))
+                .pt(px(10.))
+                .pb(px(12.))
+                .gap(px(10.))
                 .bg(pal.surface)
                 .text_color(pal.text)
                 .font_family("Inter")
@@ -385,6 +415,23 @@ mod tests {
         assert_eq!(elapsed(0), "00:00");
         assert_eq!(elapsed(3599), "59:59");
         assert_eq!(elapsed(3601), "01:00:01");
+    }
+
+    #[test]
+    fn compact_call_fits_camera_and_stream_controls_in_one_row() {
+        for keys in [3, 4] {
+            assert_eq!(panel_content(keys, 900., 0.), size(px(288.), px(104.)));
+        }
+        for keys in [5, 6] {
+            assert_eq!(panel_content(keys, 900., 0.), size(px(320.), px(104.)));
+        }
+    }
+
+    #[test]
+    fn narrow_panel_reserves_space_for_wrapped_controls_and_presets() {
+        let presets = PRESET_HEIGHT + GAP;
+        assert_eq!(panel_content(6, 280., presets), size(px(280.), px(174.)));
+        assert_eq!(panel_content(6, 320., presets), size(px(320.), px(140.)));
     }
 
     fn ongoing_call() -> CallSnapshot {

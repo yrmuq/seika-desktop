@@ -226,14 +226,15 @@ impl WindowFrame {
                 })
                 .child(div().min_w_0().truncate().child(self.title.clone()))
             });
+        let call = self.style == FrameStyle::Call;
         let button = |action: WindowButton, label| {
             let close = action == WindowButton::Close;
             let name = app.i18n.t(label).to_owned();
             div()
                 .id(("window-control", label))
                 .aria_label(name.clone())
-                .w(px(30.))
-                .h(px(27.))
+                .w(px(if call { 26. } else { 30. }))
+                .h(px(if call { 24. } else { 27. }))
                 .flex()
                 .flex_shrink_0()
                 .items_center()
@@ -256,7 +257,7 @@ impl WindowFrame {
                     WindowButton::Close => window.remove_window(),
                 })
                 .tooltip(move |_, cx| cx.new(|_| ControlHint(name.clone(), pal)).into())
-                .child(control_icon(action, maximized))
+                .child(control_icon(action, maximized, call))
         };
         let buttons = div()
             .flex()
@@ -291,7 +292,7 @@ impl WindowFrame {
                     .border_b_1()
                     .border_color(pal.divider)
                     .pr(px(6.)),
-                FrameStyle::Call => bar.absolute().top_0().left_0().h(px(49.)).pr(px(9.)),
+                FrameStyle::Call => bar.absolute().top_0().left_0().h(px(40.)).pr(px(6.)),
                 FrameStyle::Pip => bar
                     .absolute()
                     .top_0()
@@ -321,7 +322,7 @@ impl Render for ControlHint {
     }
 }
 
-fn control_icon(action: WindowButton, maximized: bool) -> impl IntoElement {
+fn control_icon(action: WindowButton, maximized: bool, call: bool) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -367,7 +368,7 @@ fn control_icon(action: WindowButton, maximized: bool) -> impl IntoElement {
             }
         },
     )
-    .size(px(12.))
+    .size(px(if call { 10. } else { 12. }))
 }
 
 pub(super) fn resize_handles(root: Div, tiled: Tiling) -> Div {

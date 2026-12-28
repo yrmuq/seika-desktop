@@ -104,7 +104,7 @@ impl SeikaApp {
                         state.recount = true;
                         if let Ok(mut client) = SeikaClient::new(&a.server) {
                             client.set_access_token(Some(session.access_token));
-                            state.socket = client.spawn_websocket(self.rt.handle()).ok();
+                            state.socket = client.spawn_websocket(&self.rt).ok();
                             state.client = Some(client);
                         }
                         state.retry = Some(Instant::now() + Duration::from_secs(2700));

@@ -19,6 +19,7 @@ use seika_core::models::{ChatSummary, GroupVote};
 use seika_media::ScreenQualityPreset;
 use seika_media::rtc::{ScreenAudioTarget, ScreenShareMode};
 
+use crate::app::call_window;
 use crate::app::{
     ActiveField, ActiveModal, AvatarImage, CallPopover, ColorTarget, ConfirmAction,
     InlineEditField, RenderedVideoTile, SeikaApp, SettingsDropdown, SettingsTab, SliderKind,
@@ -1338,7 +1339,7 @@ impl SeikaApp {
                                 this.leave_active_call();
                                 cx.notify();
                             }))
-                            .child(render_hangup()),
+                            .child(render_hangup(1.)),
                     ),
             );
         } else if !in_this_call {
@@ -2272,6 +2273,20 @@ impl SeikaApp {
         wrapper
     }
 
+    pub(crate) fn redial_target(&self, chat: Option<&ChatSummary>) -> Option<uuid::Uuid> {
+        chat.filter(|chat| chat.kind != "group" && !self.phone.answered)
+            .filter(|_| {
+                self.active_call
+                    .as_ref()
+                    .is_some_and(|c| c.started_by == self.session.as_ref().map(|s| s.user.id))
+            })
+            .and_then(|chat| {
+                self.absent_members(chat)
+                    .first()
+                    .map(|target| target.user_id)
+            })
+    }
+
     pub(crate) fn call_controls(
         &self,
         chat: Option<&ChatSummary>,
@@ -2279,7 +2294,8 @@ impl SeikaApp {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let side = if compact { 40. } else { 48. };
+        let side = if compact { call_window::BUTTON } else { 48. };
+        let scale = if compact { call_window::ICON_SCALE } else { 1. };
         let owns_menu = compact == self.phone.panel_focused;
         let stop = self.stop_target().is_some();
         let mic_on = self.call_snapshot.mic_enabled;
@@ -2298,10 +2314,10 @@ impl SeikaApp {
                     d.flex_1()
                         .min_w_0()
                         .justify_between()
-                        .gap(px(4.))
-                        .py(px(4.))
-                        .px(px(8.))
-                        .rounded(px(24.))
+                        .gap(px(call_window::KEY_GAP))
+                        .py(px((call_window::TOOLBAR - side) / 2.))
+                        .px(px(call_window::PILL_INSET))
+                        .rounded(px(call_window::TOOLBAR / 2.))
                         .bg(pal.surface_alt)
                 } else {
                     d.gap(px(10.)).flex_shrink_0()
@@ -2355,7 +2371,8 @@ impl SeikaApp {
                             && (compact || self.chat_unobstructed()),
                         |b| b.child(self.stage_devices(Kind::Input, pal, cx)),
                     )
-                    .child(render_mic_icon(
+                    .child(scaled_mic_icon(
+                        scale,
                         !mic_on,
                         if mic_on { pal.text } else { pal.danger },
                     )),
@@ -2405,11 +2422,10 @@ impl SeikaApp {
                                 && (compact || self.chat_unobstructed()),
                             |b| b.child(self.stage_devices(Kind::Camera, pal, cx)),
                         )
-                        .child(render_webcam_icon(if cam_on {
-                            pal.accent_text
-                        } else {
-                            pal.text
-                        })),
+                        .child(render_webcam_icon(
+                            scale,
+                            if cam_on { pal.accent_text } else { pal.text },
+                        )),
                 )
             })
             // 3. Screen share monitor icon button (normal off, accent on)
@@ -2450,11 +2466,10 @@ impl SeikaApp {
                         }
                         cx.notify();
                     }))
-                    .child(render_screen_icon(if screen_on {
-                        pal.accent_text
-                    } else {
-                        pal.text
-                    })),
+                    .child(render_screen_icon(
+                        scale,
+                        if screen_on { pal.accent_text } else { pal.text },
+                    )),
             );
 
         // 4. Resolution & FPS dropdown badges — visible ONLY to the streamer while streaming
@@ -2469,8 +2484,12 @@ impl SeikaApp {
                 .child(
                     div()
                         .id("stage-badge-res")
-                        .min_h(px(34.0))
-                        .py(px(6.))
+                        .min_h(px(if compact {
+                            call_window::PRESET_HEIGHT
+                        } else {
+                            34.
+                        }))
+                        .py(px(if compact { 3. } else { 6. }))
                         .flex_shrink_0()
                         .px(px(11.0))
                         .rounded(px(17.0))
@@ -2503,7 +2522,7 @@ impl SeikaApp {
                     .absolute()
                     .map(|d| {
                         if compact {
-                            d.top(px(44.))
+                            d.top(px(call_window::PRESET_HEIGHT + 6.))
                         } else {
                             d.bottom(px(42.))
                         }
@@ -2558,8 +2577,12 @@ impl SeikaApp {
                 .child(
                     div()
                         .id("stage-badge-fps")
-                        .min_h(px(34.0))
-                        .py(px(6.))
+                        .min_h(px(if compact {
+                            call_window::PRESET_HEIGHT
+                        } else {
+                            34.
+                        }))
+                        .py(px(if compact { 3. } else { 6. }))
                         .flex_shrink_0()
                         .min_w(px(42.0))
                         .px(px(10.0))
@@ -2592,7 +2615,7 @@ impl SeikaApp {
                     .absolute()
                     .map(|d| {
                         if compact {
-                            d.top(px(44.))
+                            d.top(px(call_window::PRESET_HEIGHT + 6.))
                         } else {
                             d.bottom(px(42.))
                         }
@@ -2701,7 +2724,8 @@ impl SeikaApp {
                             && (compact || self.chat_unobstructed()),
                         |b| b.child(self.stage_devices(Kind::Output, pal, cx)),
                     )
-                    .child(render_speaker_icon(
+                    .child(scaled_speaker_icon(
+                        scale,
                         call_vol == 0,
                         if vol_open { pal.accent_text } else { pal.text },
                     )),
@@ -2784,11 +2808,10 @@ impl SeikaApp {
                             cx.notify();
                         }),
                     )
-                    .child(render_screen_icon(if compact {
-                        pal.danger
-                    } else {
-                        rgb(0xffffff)
-                    }))
+                    .child(render_screen_icon(
+                        scale,
+                        if compact { pal.danger } else { rgb(0xffffff) },
+                    ))
                     .child(render_stop_ring(
                         if compact { pal.danger } else { rgb(0xffffff) },
                         self.stop_hold
@@ -2800,8 +2823,8 @@ impl SeikaApp {
         let hangup = div()
             .id("stage-btn-hangup")
             .aria_label(self.i18n.t(21).to_owned())
-            .w(px(if compact { 74. } else { 76. }))
-            .h(px(48.))
+            .w(px(if compact { call_window::HANGUP } else { 76. }))
+            .h(px(if compact { call_window::TOOLBAR } else { 48. }))
             .flex_shrink_0()
             .rounded_full()
             .bg(rgb(0xcf3e50))
@@ -2814,39 +2837,28 @@ impl SeikaApp {
                 this.leave_active_call();
                 cx.notify();
             }))
-            .child(render_hangup());
+            .child(render_hangup(scale));
 
-        let ring = chat
-            .filter(|chat| chat.kind != "group" && !self.phone.answered)
-            .filter(|_| {
-                self.active_call
-                    .as_ref()
-                    .is_some_and(|c| c.started_by == self.session.as_ref().map(|s| s.user.id))
-            })
-            .and_then(|chat| {
-                self.absent_members(chat)
-                    .first()
-                    .map(|target| target.user_id)
-            });
+        let ring = self.redial_target(chat);
         if !compact {
             return controls.child(hangup).when_some(ring, |row, user| {
                 row.child(self.ring_button(user, false, cx))
             });
         }
         let group = controls.when_some(ring, |group, user| {
-            group.child(self.ring_button(user, false, cx))
+            group.child(self.ring_button(user, true, cx))
         });
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap(px(12.))
+            .gap(px(call_window::GAP))
             .child(
                 div()
                     .flex()
                     .w_full()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(call_window::GAP))
                     .child(group)
                     .child(hangup),
             )
@@ -2886,7 +2898,8 @@ impl SeikaApp {
                         this.call_popover = (this.call_popover != Some(target)).then_some(target);
                         cx.notify();
                     }))
-                    .child(render_monitor_icon(
+                    .child(scaled_monitor_icon(
+                        if compact { call_window::ICON_SCALE } else { 1. },
                         if open { pal.accent_text } else { pal.text },
                         Some(volume == 0),
                     )),
@@ -8057,6 +8070,10 @@ fn audio_indicators(mic: bool, output: bool) -> impl IntoElement {
 }
 
 pub(crate) fn render_mic_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
+    scaled_mic_icon(1., muted, color)
+}
+
+fn scaled_mic_icon(scale: f32, muted: bool, color: gpui::Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -8069,16 +8086,19 @@ pub(crate) fn render_mic_icon(muted: bool, color: gpui::Rgba) -> impl IntoElemen
             // Capsule body
             window.paint_quad(
                 fill(
-                    Bounds::new(point(px(cx - 3.2), px(y + 2.0)), size(px(6.4), px(9.5))),
+                    Bounds::new(
+                        point(px(cx - 3.2 * scale), px(y + 2.0 * scale)),
+                        size(px(6.4 * scale), px(9.5 * scale)),
+                    ),
                     color,
                 )
-                .corner_radii(px(3.2)),
+                .corner_radii(px(3.2 * scale)),
             );
 
             // U-cradle arc around bottom of capsule
-            let mut cradle = PathBuilder::stroke(px(1.7));
-            let r = 5.4f32;
-            let cy = y + 9.2;
+            let mut cradle = PathBuilder::stroke(px(1.7 * scale));
+            let r = 5.4f32 * scale;
+            let cy = y + 9.2 * scale;
             let steps = 12usize;
             for i in 0..=steps {
                 let rad = (std::f32::consts::PI * (i as f32)) / (steps as f32);
@@ -8094,35 +8114,34 @@ pub(crate) fn render_mic_icon(muted: bool, color: gpui::Rgba) -> impl IntoElemen
             }
 
             // Stand stem + base
-            let mut stand = PathBuilder::stroke(px(1.7));
+            let mut stand = PathBuilder::stroke(px(1.7 * scale));
             stand.move_to(point(px(cx), px(cy + r)));
-            stand.line_to(point(px(cx), px(y + h - 2.2)));
+            stand.line_to(point(px(cx), px(y + h - 2.2 * scale)));
             if let Ok(path) = stand.build() {
                 window.paint_path(path, color);
             }
-            let mut base = PathBuilder::stroke(px(1.7));
-            base.move_to(point(px(cx - 3.8), px(y + h - 2.2)));
-            base.line_to(point(px(cx + 3.8), px(y + h - 2.2)));
+            let mut base = PathBuilder::stroke(px(1.7 * scale));
+            base.move_to(point(px(cx - 3.8 * scale), px(y + h - 2.2 * scale)));
+            base.line_to(point(px(cx + 3.8 * scale), px(y + h - 2.2 * scale)));
             if let Ok(path) = base.build() {
                 window.paint_path(path, color);
             }
 
             // Diagonal slash (top-left -> bottom-right) when muted
             if muted {
-                let mut slash = PathBuilder::stroke(px(2.1));
-                slash.move_to(point(px(x + 2.0), px(y + 2.0)));
-                slash.line_to(point(px(x + w - 2.0), px(y + h - 2.0)));
+                let mut slash = PathBuilder::stroke(px(2.1 * scale));
+                slash.move_to(point(px(x + 2.0 * scale), px(y + 2.0 * scale)));
+                slash.line_to(point(px(x + w - 2.0 * scale), px(y + h - 2.0 * scale)));
                 if let Ok(path) = slash.build() {
                     window.paint_path(path, color);
                 }
             }
         },
     )
-    .w(px(20.0))
-    .h(px(20.0))
+    .size(px(20. * scale))
 }
 
-fn render_webcam_icon(color: gpui::Rgba) -> impl IntoElement {
+fn render_webcam_icon(scale: f32, color: gpui::Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -8134,34 +8153,40 @@ fn render_webcam_icon(color: gpui::Rgba) -> impl IntoElement {
             // Camera body rectangle
             window.paint_quad(
                 fill(
-                    Bounds::new(point(px(x + 1.5), px(cy - 5.2)), size(px(11.5), px(10.4))),
+                    Bounds::new(
+                        point(px(x + 1.5 * scale), px(cy - 5.2 * scale)),
+                        size(px(11.5 * scale), px(10.4 * scale)),
+                    ),
                     color,
                 )
-                .corner_radii(px(2.4)),
+                .corner_radii(px(2.4 * scale)),
             );
 
             // Trapezoid lens cone on the right
             let mut lens = PathBuilder::fill();
-            lens.move_to(point(px(x + 13.4), px(cy - 2.2)));
-            lens.line_to(point(px(x + 18.5), px(cy - 4.8)));
-            lens.line_to(point(px(x + 18.5), px(cy + 4.8)));
-            lens.line_to(point(px(x + 13.4), px(cy + 2.2)));
+            lens.move_to(point(px(x + 13.4 * scale), px(cy - 2.2 * scale)));
+            lens.line_to(point(px(x + 18.5 * scale), px(cy - 4.8 * scale)));
+            lens.line_to(point(px(x + 18.5 * scale), px(cy + 4.8 * scale)));
+            lens.line_to(point(px(x + 13.4 * scale), px(cy + 2.2 * scale)));
             lens.close();
             if let Ok(path) = lens.build() {
                 window.paint_path(path, color);
             }
         },
     )
-    .w(px(20.0))
-    .h(px(20.0))
+    .size(px(20. * scale))
 }
 
-pub(crate) fn render_screen_icon(color: gpui::Rgba) -> impl IntoElement {
-    render_monitor_icon(color, None)
+fn render_screen_icon(scale: f32, color: gpui::Rgba) -> impl IntoElement {
+    scaled_monitor_icon(scale, color, None)
 }
 
 pub(crate) fn render_monitor_icon(color: gpui::Rgba, speaker: Option<bool>) -> impl IntoElement {
-    let side = if speaker.is_some() { 24. } else { 20. };
+    scaled_monitor_icon(1., color, speaker)
+}
+
+fn scaled_monitor_icon(scale: f32, color: gpui::Rgba, speaker: Option<bool>) -> impl IntoElement {
+    let side = scale * if speaker.is_some() { 24. } else { 20. };
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -8174,32 +8199,39 @@ pub(crate) fn render_monitor_icon(color: gpui::Rgba, speaker: Option<bool>) -> i
             // Monitor frame
             window.paint_quad(quad(
                 Bounds::new(
-                    point(px(x + 1.5), px(y + 2.5)),
-                    size(px(w - 3.0), px(h - 8.5)),
+                    point(px(x + 1.5 * scale), px(y + 2.5 * scale)),
+                    size(px(w - 3.0 * scale), px(h - 8.5 * scale)),
                 ),
-                px(2.4),
+                px(2.4 * scale),
                 Hsla::transparent_black(),
-                Edges::all(px(1.8)),
+                Edges::all(px(1.8 * scale)),
                 color,
                 BorderStyle::Solid,
             ));
 
             if let Some(muted) = speaker {
-                paint_speaker(window, cx - 6.5, y + h * 0.5 - 1.75, 0.65, muted, color);
+                paint_speaker(
+                    window,
+                    cx - 6.5 * scale,
+                    y + h * 0.5 - 1.75 * scale,
+                    0.65 * scale,
+                    muted,
+                    color,
+                );
             }
 
             // Stand stem
-            let mut stem = PathBuilder::stroke(px(1.8));
-            stem.move_to(point(px(cx), px(y + h - 6.0)));
-            stem.line_to(point(px(cx), px(y + h - 2.5)));
+            let mut stem = PathBuilder::stroke(px(1.8 * scale));
+            stem.move_to(point(px(cx), px(y + h - 6.0 * scale)));
+            stem.line_to(point(px(cx), px(y + h - 2.5 * scale)));
             if let Ok(path) = stem.build() {
                 window.paint_path(path, color);
             }
 
             // Stand base
-            let mut base = PathBuilder::stroke(px(1.8));
-            base.move_to(point(px(cx - 4.5), px(y + h - 2.5)));
-            base.line_to(point(px(cx + 4.5), px(y + h - 2.5)));
+            let mut base = PathBuilder::stroke(px(1.8 * scale));
+            base.move_to(point(px(cx - 4.5 * scale), px(y + h - 2.5 * scale)));
+            base.line_to(point(px(cx + 4.5 * scale), px(y + h - 2.5 * scale)));
             if let Ok(path) = base.build() {
                 window.paint_path(path, color);
             }
@@ -8239,11 +8271,11 @@ pub(crate) fn render_stop_ring(color: gpui::Rgba, progress: f32) -> impl IntoEle
     .size_full()
 }
 
-fn render_hangup() -> impl IntoElement {
+fn render_hangup(scale: f32) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        |b, _, window, _| {
-            let p = |x, y| b.origin + point(px(x), px(y));
+        move |b, _, window, _| {
+            let p = |x: f32, y: f32| b.origin + point(px(x * scale), px(y * scale));
             let mut path = PathBuilder::fill();
             path.move_to(p(1., 12.));
             path.curve_to(p(23., 12.), p(12., 1.));
@@ -8263,7 +8295,7 @@ fn render_hangup() -> impl IntoElement {
             }
         },
     )
-    .size(px(24.))
+    .size(px(24. * scale))
 }
 
 fn render_handset(color: gpui::Rgba, side: f32) -> impl IntoElement {
@@ -8338,6 +8370,10 @@ fn render_link_arrow_icon(color: gpui::Rgba) -> impl IntoElement {
 }
 
 pub(crate) fn render_speaker_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
+    scaled_speaker_icon(1., muted, color)
+}
+
+fn scaled_speaker_icon(scale: f32, muted: bool, color: gpui::Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
@@ -8346,11 +8382,10 @@ pub(crate) fn render_speaker_icon(muted: bool, color: gpui::Rgba) -> impl IntoEl
             let h: f32 = bounds.size.height.into();
             let cy = y + h * 0.5;
 
-            paint_speaker(window, x, cy, 1., muted, color);
+            paint_speaker(window, x, cy, scale, muted, color);
         },
     )
-    .w(px(20.0))
-    .h(px(20.0))
+    .size(px(20. * scale))
 }
 
 fn paint_speaker(
