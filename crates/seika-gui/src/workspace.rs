@@ -3286,8 +3286,8 @@ impl SeikaApp {
                 if cfg!(feature = "livekit-rtc") && crate::app::voice::is_voice(&att.filename) {
                     content = content.child(
                         div()
-                            .w_full()
-                            .max_w(px(305.))
+                            .w(px(305.))
+                            .max_w_full()
                             .px(px(13.0))
                             .py(px(10.0))
                             .rounded(px(16.0))

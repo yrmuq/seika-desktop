@@ -287,8 +287,8 @@ impl SeikaApp {
             Some(State::Ready((data, w, h))) => {
                 let (width, height, fit) = self.preview_frame(*w, *h);
                 div()
-                    .w_full()
-                    .max_w(px(width))
+                    .w(px(width))
+                    .max_w_full()
                     .max_h(px(height))
                     .aspect_ratio(width / height)
                     .overflow_hidden()

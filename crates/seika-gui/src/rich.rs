@@ -861,7 +861,8 @@ impl SeikaApp {
                 };
                 body = body.child(
                     div()
-                        .w_full()
+                        .w(px(420.))
+                        .max_w_full()
                         .rounded(px(8.))
                         .bg(pal.attachment_bg)
                         .text_color(pal.attachment_text)

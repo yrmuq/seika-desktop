@@ -492,8 +492,8 @@ impl SeikaApp {
                 .relative()
                 .rounded(px(14.))
                 .overflow_hidden()
-                .w_full()
-                .max_w(px(width.max(126.)))
+                .w(px(width.max(126.)))
+                .max_w_full()
                 .max_h(px(height.max(56.)))
                 .aspect_ratio(width.max(126.) / height.max(56.))
                 .child(
