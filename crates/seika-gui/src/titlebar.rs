@@ -6,6 +6,13 @@ use gpui::{
 
 const HEIGHT: f32 = 42.;
 
+pub(super) fn window_radius(window: &Window) -> f32 {
+    match client_frame(window) {
+        Some(t) if !window.is_maximized() && !(t.top || t.left || t.right || t.bottom) => 16.,
+        _ => 0.,
+    }
+}
+
 pub(super) fn client_frame(window: &Window) -> Option<Tiling> {
     // The window manager may insist on drawing its own frame, e.g. on X11 without a compositor.
     match window.window_decorations() {
@@ -100,6 +107,7 @@ impl SeikaApp {
             .flex_shrink_0()
             .items_center()
             .bg(pal.titlebar)
+            .rounded_t(px(pal.window_radius))
             .border_b_1()
             .border_color(pal.divider)
             .pr(px(6.))

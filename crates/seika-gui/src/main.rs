@@ -173,6 +173,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_decorations: Some(gpui::WindowDecorations::Client),
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
                 titlebar: Some(TitlebarOptions {
                     title: Some(APP_NAME.into()),
                     appears_transparent: true,

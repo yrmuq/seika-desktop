@@ -465,12 +465,14 @@ impl SeikaApp {
         div()
             .size_full()
             .relative()
+            .rounded_b(px(pal.window_radius))
             .bg(pal.bg)
             .child(
                 img(texture)
                     .absolute()
                     .inset_0()
                     .size_full()
+                    .rounded_b(px(pal.window_radius))
                     .object_fit(ObjectFit::Fill),
             )
             .child(

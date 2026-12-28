@@ -3,6 +3,7 @@ use seika_core::config::ThemePref;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
+    pub window_radius: f32,
     pub metrics: crate::metrics::Metrics,
     pub bg: Rgba,
     pub chat_bg: Rgba,
@@ -76,6 +77,7 @@ impl Palette {
         let tabs = rgb(pair(0xf5dddb, 0x302222));
         let buttons = rgb(pair(0xffdad8, 0x503433));
         Self {
+            window_radius: 0.,
             metrics: Default::default(),
             bg,
             chat_bg: bg,
@@ -127,6 +129,7 @@ impl Palette {
             let (bubble_in_text, _) = contrast_text_for(m.bubble_in);
             let (attachment_text, attachment_muted) = contrast_text_for(m.attachment_bg);
             return Self {
+                window_radius: 0.,
                 metrics: Default::default(),
                 bg: rgb(m.bg),
                 chat_bg: rgb(m.chat_bg),
@@ -194,6 +197,7 @@ impl Palette {
             };
 
             Self {
+                window_radius: 0.,
                 metrics: Default::default(),
                 bg: rgb(0x18191b),
                 chat_bg: rgb(0x18191b),
@@ -260,6 +264,7 @@ impl Palette {
             let (attachment_text, attachment_muted) = contrast_text_for(attachment_hex);
 
             Self {
+                window_radius: 0.,
                 metrics: Default::default(),
                 bg: rgb(0xf4f7fb),
                 chat_bg: rgb(0xffffff),

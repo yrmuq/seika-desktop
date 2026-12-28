@@ -116,6 +116,8 @@ pub struct AppConfig {
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default)]
+    pub sidebar_resized: bool,
+    #[serde(default)]
     pub peer_width: Option<f32>,
     #[serde(default)]
     pub settings_nav_width: Option<f32>,
@@ -229,6 +231,7 @@ impl Default for AppConfig {
             mic_volume: default_mic_volume(),
             call_volume: default_call_volume(),
             sidebar_width: default_sidebar_width(),
+            sidebar_resized: false,
             peer_width: None,
             settings_nav_width: None,
             call_stage_height: default_call_stage_height(),
@@ -251,7 +254,7 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn sidebar_for_window(&self, width: f32) -> f32 {
         // Older versions saved the factory width even when the divider was never moved.
-        let preferred = if self.sidebar_width != default_sidebar_width() {
+        let preferred = if self.sidebar_resized || self.sidebar_width != default_sidebar_width() {
             self.sidebar_width.clamp(220., 520.)
         } else if width <= 865. {
             (width * 0.37).clamp(282., 315.)
@@ -259,6 +262,13 @@ impl AppConfig {
             (width * 0.28).clamp(312., 500.)
         };
         preferred.min((width * 0.45).max(220.)).round()
+    }
+
+    pub fn resize_sidebar(&mut self, requested: f32, width: f32) -> f32 {
+        self.sidebar_resized = true;
+        self.sidebar_width = requested;
+        self.sidebar_width = self.sidebar_for_window(width);
+        self.sidebar_width
     }
 
     pub fn uses_material_you(&self) -> bool {
@@ -346,6 +356,18 @@ mod tests {
         cfg.sidebar_width = 480.;
         assert_eq!(cfg.sidebar_for_window(760.), 342.);
         assert_eq!(cfg.sidebar_for_window(1344.), 480.);
+    }
+    #[test]
+    fn dragging_through_the_legacy_width_does_not_restore_auto_sizing() {
+        let mut cfg = AppConfig::default();
+        for width in [361., 362., 363., 362.] {
+            assert_eq!(cfg.resize_sidebar(width, 1344.), width);
+        }
+        let mut saved: AppConfig =
+            serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert_eq!(saved.sidebar_for_window(1500.), 362.);
+        assert_eq!(saved.resize_sidebar(600., 760.), 342.);
+        assert_eq!(saved.resize_sidebar(180., 760.), 220.);
     }
     #[test]
     fn legacy_session_survives_adding_another_account() {

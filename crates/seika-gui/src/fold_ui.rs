@@ -5,6 +5,14 @@ use gpui::{Div, ScrollDelta, ScrollEvent, rgba};
 use seika_core::models::ShareCard;
 use uuid::Uuid;
 
+fn notification_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
+    if muted {
+        chat_icon!("bell", 20., color)
+    } else {
+        chat_icon!("bell-off", 20., color)
+    }
+}
+
 impl SeikaApp {
     pub(crate) fn open_chat_search(&mut self) {
         self.search_open = true;
@@ -681,7 +689,7 @@ impl SeikaApp {
                                 }
                                 cx.notify();
                             }))
-                            .child(render_speaker_icon(!all_muted, pal.text))
+                            .child(notification_icon(all_muted, pal.text))
                             .child(self.i18n.t(if all_muted { 343 } else { 342 }).to_string()),
                     )
                     .child(
@@ -883,6 +891,7 @@ impl SeikaApp {
             .absolute()
             .inset_0()
             .occlude()
+            .rounded_b(px(pal.window_radius))
             .bg(pal.modal_backdrop)
             .flex()
             .items_center()
@@ -1531,7 +1540,7 @@ impl SeikaApp {
                         }
                         cx.notify();
                     }))
-                    .child(render_speaker_icon(!muted, pal.text))
+                    .child(notification_icon(muted, pal.text))
                     .child(self.i18n.t(if muted { 343 } else { 342 }).to_string()),
             );
 
@@ -1634,6 +1643,7 @@ impl SeikaApp {
             .absolute()
             .inset_0()
             .occlude()
+            .rounded_b(px(pal.window_radius))
             .bg(pal.modal_backdrop)
             .flex()
             .items_center()
@@ -2064,6 +2074,7 @@ impl SeikaApp {
             .absolute()
             .inset_0()
             .occlude()
+            .rounded_b(px(pal.window_radius))
             .bg(pal.modal_backdrop)
             .flex()
             .items_center()

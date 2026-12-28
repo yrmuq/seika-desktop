@@ -1014,6 +1014,9 @@ impl SeikaApp {
             self.chat.highlight = None;
             dirty = true;
         }
+        if self.sidebar_drag.is_some() {
+            return dirty;
+        }
         if self.selected_chat_id.is_none() || self.messages.is_empty() || self.call_fullscreen {
             if self.messages.is_empty() {
                 self.chat.restore = false;

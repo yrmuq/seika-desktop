@@ -71,7 +71,6 @@ impl SeikaApp {
             .relative()
             .size_full()
             .flex()
-            .bg(pal.bg)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -100,20 +99,23 @@ impl SeikaApp {
                 }),
             )
             .child(self.render_sidebar(pal, cx))
+            .child(div().w(px(1.)).h_full().flex_shrink_0().bg(pal.border))
+            .child(self.render_main_pane(pal, cx))
             .child(
                 div()
                     .id("sidebar-resize-handle")
-                    .w(px(4.))
-                    .ml(px(-3.))
+                    .absolute()
+                    .top_0()
+                    .left(px(self.sidebar_width - 4.))
+                    .w(px(9.))
                     .h_full()
-                    .flex_shrink_0()
+                    .occlude()
                     .cursor_col_resize()
-                    .border_r_1()
-                    .border_color(pal.border)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.resizing_sidebar = true;
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.start_sidebar_drag(ev.position.x);
                             this.dragging_field = None;
                             this.dragging_slider = None;
                             this.plus_menu_open = false;
@@ -121,7 +123,6 @@ impl SeikaApp {
                         }),
                     ),
             )
-            .child(self.render_main_pane(pal, cx))
             .when(
                 self.active_modal == Some(ActiveModal::PeerProfile) && !self.call_fullscreen,
                 |root| root.child(self.peer_panel(pal, cx)),
@@ -226,6 +227,7 @@ impl SeikaApp {
                     .absolute()
                     .inset_0()
                     .occlude()
+                    .rounded_b(px(pal.window_radius))
                     .bg(pal.modal_backdrop)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -250,7 +252,7 @@ impl SeikaApp {
             root = root.child(self.chat_popup(pal, cx));
         }
         if self.chat.gallery.is_some() {
-            root = root.child(self.gallery_overlay(cx));
+            root = root.child(self.gallery_overlay(cx).rounded_b(px(pal.window_radius)));
         }
         if self.prefs.embedded {
             root = root.child(self.render_modal_overlay(ActiveModal::Settings, pal, cx));
@@ -431,49 +433,27 @@ impl SeikaApp {
             )
             .child(
                 div()
+                    .flex_shrink_0()
+                    .id("btn-top-plus")
+                    .aria_label(self.i18n.t(13).to_owned())
+                    .size(px(if compact { 38. } else { 44. }))
+                    .rounded_full()
+                    .hover(|s| s.bg(pal.item_hover))
+                    .text_color(pal.tint)
                     .flex()
                     .items_center()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .id("btn-top-plus")
-                            .aria_label(self.i18n.t(13).to_owned())
-                            .size(px(if compact { 38. } else { 44. }))
-                            .rounded_full()
-                            .hover(|s| s.bg(pal.item_hover))
-                            .text_color(pal.tint)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_directory();
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            }))
-                            .child(chat_icon!(
-                                "square-pen",
-                                (pal.metrics.get(Metric::Plus) - 2.).max(10.),
-                                pal.tint
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("btn-top-settings")
-                            .aria_label(self.i18n.t(18).to_owned())
-                            .size(px(if compact { 38. } else { 44. }))
-                            .rounded_full()
-                            .hover(|s| s.bg(pal.item_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.show_settings(pal, window, cx);
-                                cx.notify();
-                            }))
-                            .child(chat_icon!("settings", 23., pal.muted)),
-                    ),
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_directory();
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(chat_icon!(
+                        "square-pen",
+                        (pal.metrics.get(Metric::Plus) - 2.).max(10.),
+                        pal.tint
+                    )),
             );
 
         let top_bar = if self.fold.selected_chats.is_empty() {
@@ -701,6 +681,7 @@ impl SeikaApp {
         let page_x = self.fold.page_x.value;
         let list = div()
             .flex_1()
+            .mb(px(pal.window_radius))
             .min_h_0()
             .overflow_hidden()
             .flex()
@@ -728,6 +709,7 @@ impl SeikaApp {
             .flex_shrink_0()
             .h_full()
             .bg(pal.sidebar)
+            .rounded_bl(px(pal.window_radius))
             .flex()
             .flex_col()
             .child(top_bar)
@@ -1037,6 +1019,9 @@ impl SeikaApp {
             .h_full()
             .overflow_hidden()
             .bg(pal.chat_bg)
+            .when(self.peer_panel_width() == 0., |pane| {
+                pane.rounded_br(px(pal.window_radius))
+            })
             .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
                 style
                     .border_2()
@@ -1574,11 +1559,14 @@ impl SeikaApp {
             id_box
         };
 
+        // Extend the moving header's background under the clipped edge of the sidebar.
+        let overlap = self.fold.chat_x.value.max(0.);
         div()
             .min_h(px(69.))
             .py(px(5.))
             .flex_shrink_0()
-            .pl(px(if compact { 10. } else { 23. }))
+            .ml(px(-overlap))
+            .pl(px(overlap + if compact { 10. } else { 23. }))
             .pr(px(if compact { 10. } else { 20. }))
             .bg(pal.surface)
             .border_b_1()
@@ -2875,6 +2863,15 @@ impl SeikaApp {
                 this.handle_messages_wheel(ev, cx);
             }));
 
+        if let Some(drag) = self.sidebar_drag {
+            if let Some((row, offset)) = drag.top {
+                // Place the same partial row at the top in the new layout, before painting.
+                self.messages_scroll_handle.scroll_to_top_of_item(row);
+                feed = feed.mt(offset);
+            } else {
+                self.messages_scroll_handle.scroll_to_bottom();
+            }
+        }
         if self.chat.restore && self.chat.last_position.is_none() {
             feed = feed.opacity(0.0);
         }
@@ -2909,9 +2906,12 @@ impl SeikaApp {
 
         let today = Local::now().date_naive();
         let mut previous_day = None;
-        let manual = !self.config.material_you && !self.config.theme.is_rose();
-        let outgoing = manual && self.config.bubble_out_color.is_some();
-        let incoming = manual && self.config.bubble_in_color.is_some();
+        let side = pal.metrics.get(Metric::MessageAvatar);
+        let available = self.chat_width().min(FEED_WIDTH) - 2. * self.feed_padding();
+        let show_face = available >= 360. + side;
+        let limit = (available - if show_face { side + 10. } else { 0. })
+            .min(available * 0.86)
+            .clamp(0., 620.);
         self.chat.rows.borrow_mut().clear();
         for msg in &self.messages {
             if !msg_query.is_empty()
@@ -2935,10 +2935,10 @@ impl SeikaApp {
                 .w_full()
                 .max_w(px(FEED_WIDTH))
                 .px(px(self.feed_padding()))
-                .py(px(10.))
+                .py(px(6.))
                 .flex()
                 .flex_col()
-                .gap(px(20.))
+                .gap(px(14.))
                 .flex_shrink_0()
                 .when(previous_day != Some(day), |row| {
                     let line = || div().flex_1().h(px(1.)).bg(pal.border);
@@ -3070,11 +3070,14 @@ impl SeikaApp {
                 .collect();
             let has_buttons = !valid_buttons.is_empty();
 
-            let custom = if is_mine { outgoing } else { incoming };
-            let (bg, fg, muted) = match (custom, is_mine) {
-                (true, true) => (pal.bubble_out, pal.bubble_out_text, pal.bubble_out_text),
-                (true, false) => (pal.bubble_in, pal.bubble_in_text, pal.bubble_in_muted),
-                _ => (pal.chat_bg, pal.text, pal.muted),
+            let (bg, fg, muted) = if is_mine {
+                (
+                    pal.bubble_out,
+                    pal.bubble_out_text,
+                    pal.bubble_out_text.opacity(0.9),
+                )
+            } else {
+                (pal.bubble_in, pal.bubble_in_text, pal.bubble_in_muted)
             };
             let mut metadata = div()
                 .flex()
@@ -3143,9 +3146,8 @@ impl SeikaApp {
                 metadata = metadata.child(status);
             }
 
-            let author = if is_mine { self.i18n.t(411) } else { sender };
             let header = div()
-                .w_full()
+                .max_w_full()
                 .min_w_0()
                 .flex()
                 .items_center()
@@ -3157,12 +3159,8 @@ impl SeikaApp {
                         .text_size(px(pal.metrics.get(Metric::Author)))
                         .line_height(px(pal.metrics.get(Metric::Author) * 1.35))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(if is_mine {
-                            readable_tint(pal.tint, bg, fg)
-                        } else {
-                            fg
-                        })
-                        .child(author.to_owned()),
+                        .text_color(readable_tint(pal.tint, bg, fg))
+                        .child(sender.to_owned()),
                 )
                 .when(is_bot && is_group, |header| {
                     header.child(
@@ -3175,18 +3173,34 @@ impl SeikaApp {
                             .text_size(px(pal.metrics.get(Metric::BotTag)))
                             .child("BOT"),
                     )
-                })
-                .child(metadata);
+                });
 
             let mut content = div()
-                .w_full()
                 .min_w_0()
+                .max_w(px(limit))
+                .px(px(15.))
+                .py(px(10.))
+                .rounded(px(20.))
+                .when(has_buttons, |d| d.w_full().rounded_b(px(4.)))
+                .when(!has_buttons && is_mine, |d| d.rounded_br(px(6.)))
+                .when(!has_buttons && !is_mine, |d| d.rounded_bl(px(6.)))
+                .bg(bg)
+                .border_1()
+                .border_color(
+                    if self.chat.highlight.is_some_and(|(id, _)| id == message_id) {
+                        readable_tint(pal.tint, bg, fg)
+                    } else if bg == pal.chat_bg {
+                        pal.divider
+                    } else {
+                        gpui::rgba(0)
+                    },
+                )
                 .flex()
                 .flex_col()
                 .items_start()
                 .gap(px(4.))
                 .text_color(fg)
-                .child(header);
+                .when(is_group && !is_mine, |d| d.child(header));
 
             if let Some(target) = msg.reply {
                 let quote = div()
@@ -3358,14 +3372,17 @@ impl SeikaApp {
                 content = content.child(self.render_share_card(msg.id, card, pal, cx));
             }
 
+            content = content.child(metadata.self_end());
+            let mut stack = div()
+                .min_w_0()
+                .max_w(px(limit))
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(content);
             if has_buttons {
-                let mut col = div()
-                    .w_full()
-                    .max_w(px(620.0))
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0));
+                stack = stack.w(px(limit.min(530.)));
+                let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(2.0));
                 let make_btn = |idx: usize, sign: String, target_str: String| {
                     div()
                         .id(SharedString::from(format!("bot-btn-{}-{idx}", msg.id)))
@@ -3439,10 +3456,9 @@ impl SeikaApp {
                     }
                     col = col.child(grid);
                 }
-                content = content.child(col);
+                stack = stack.child(col);
             }
 
-            let side = pal.metrics.get(Metric::MessageAvatar);
             let face = if is_mine {
                 self.my_avatar_image.as_ref()
             } else {
@@ -3482,7 +3498,7 @@ impl SeikaApp {
                             .rounded_full()
                             .bg(pal.success)
                             .border_2()
-                            .border_color(bg),
+                            .border_color(pal.chat_bg),
                     )
                 });
             let message = div()
@@ -3490,13 +3506,10 @@ impl SeikaApp {
                 .min_w_0()
                 .flex()
                 .items_start()
-                .gap(px(14.))
-                .when(custom, |d| d.bg(bg).p(px(10.)).rounded(px(8.)))
-                .when(
-                    self.chat.highlight.is_some_and(|(id, _)| id == message_id),
-                    |d| d.border_l_2().border_color(pal.tint).pl(px(8.)),
-                )
-                .on_mouse_down(
+                .gap(px(10.))
+                .when(is_mine, |d| d.flex_row_reverse())
+                .when(show_face, |d| d.child(avatar))
+                .child(stack.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |app, e: &MouseDownEvent, _, cx| {
                         if app.chat.selection.id != message_id {
@@ -3507,9 +3520,7 @@ impl SeikaApp {
                         cx.stop_propagation();
                         cx.notify();
                     }),
-                )
-                .child(avatar)
-                .child(content.flex_1());
+                ));
             feed = feed.child(row.child(message));
         }
 
@@ -3932,6 +3943,11 @@ impl SeikaApp {
             );
 
         let settings = modal == ActiveModal::Settings;
+        let reveal = if settings && !editor {
+            self.prefs.reveal()
+        } else {
+            1.
+        };
         let header = header.flex_shrink_0().when(settings, |b| {
             b.cursor_move().on_mouse_down(
                 MouseButton::Left,
@@ -3959,6 +3975,7 @@ impl SeikaApp {
         let card = div()
             .id("modal-card")
             .relative()
+            .when(reveal < 1., |d| d.left(gpui::relative(1. - reveal)))
             .occlude()
             .when(
                 settings && (!self.prefs.embedded || self.prefs.dim && !editor),
@@ -3987,9 +4004,8 @@ impl SeikaApp {
                     .max_h(gpui::relative(0.94))
                     .rounded(px(18.))
             })
-            .bg(pal.surface)
             .when(!settings || !self.prefs.dim || editor, |d| {
-                d.border_1().border_color(pal.divider)
+                d.bg(pal.surface).border_1().border_color(pal.divider)
             })
             .flex()
             .flex_col()
@@ -4042,7 +4058,9 @@ impl SeikaApp {
             .absolute()
             .inset_0()
             .when(!settings || self.prefs.dim, |d| {
-                d.bg(pal.modal_backdrop).occlude()
+                d.rounded_b(px(pal.window_radius))
+                    .bg(pal.modal_backdrop.opacity(reveal))
+                    .occlude()
             })
             .flex()
             .items_center()
@@ -4060,6 +4078,19 @@ impl SeikaApp {
                     }),
                 )
             })
+            // The moving page can extend past the window, but its background ends at the corner.
+            .when(settings && self.prefs.dim && !editor, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .left(gpui::relative(1. - reveal))
+                        .rounded_b(px(pal.window_radius))
+                        .bg(pal.chat_bg),
+                )
+            })
             .child(card);
 
         if settings && let Some(target) = self.color_picker_target {
@@ -4069,7 +4100,15 @@ impl SeikaApp {
             backdrop = backdrop.child(self.render_confirm_overlay(action, pal, cx));
         }
 
-        backdrop
+        backdrop.when(settings && self.prefs.closing(), |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+            )
+        })
     }
 
     fn render_modal_new_dm(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5512,6 +5551,7 @@ impl SeikaApp {
             .occlude()
             .absolute()
             .inset_0()
+            .rounded_b(px(pal.window_radius))
             .bg(pal.modal_backdrop)
             .flex()
             .items_center()
@@ -7320,6 +7360,7 @@ impl SeikaApp {
             .occlude()
             .absolute()
             .inset_0()
+            .rounded_b(px(pal.window_radius))
             .bg(pal.modal_backdrop)
             .flex()
             .items_center()

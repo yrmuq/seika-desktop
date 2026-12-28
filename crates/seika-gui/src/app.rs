@@ -273,6 +273,12 @@ mod preferences;
 mod titlebar;
 type Completion = Box<dyn FnOnce(&mut SeikaApp) + Send>;
 
+#[derive(Clone, Copy)]
+pub(crate) struct SidebarDrag {
+    grip: Pixels,
+    pub top: Option<(usize, Pixels)>,
+}
+
 pub struct SeikaApp {
     pub(crate) window_width: f32,
     pub(crate) resize_peer: bool,
@@ -322,7 +328,7 @@ pub struct SeikaApp {
     pub(crate) dragging_slider: Option<SliderKind>,
     pub(crate) slider_bounds: Rc<RefCell<HashMap<SliderKind, Bounds<Pixels>>>>,
     pub(crate) sidebar_width: f32,
-    pub(crate) resizing_sidebar: bool,
+    pub(crate) sidebar_drag: Option<SidebarDrag>,
     pub(crate) call_stage_height: f32,
     pub(crate) resizing_call_stage: bool,
     call_stage_resize_start_y: f32,
@@ -459,6 +465,9 @@ impl SeikaApp {
         window.focus(&focus_handle, cx);
         cx.observe_window_activation(window, |app, window, cx| {
             app.main_window_active = window.is_window_active();
+            if !app.main_window_active {
+                app.finish_sidebar_drag();
+            }
             cx.notify();
         })
         .detach();
@@ -596,7 +605,7 @@ impl SeikaApp {
             dragging_slider: None,
             slider_bounds: Rc::new(RefCell::new(HashMap::new())),
             sidebar_width,
-            resizing_sidebar: false,
+            sidebar_drag: None,
             call_stage_height,
             resizing_call_stage: false,
             call_stage_resize_start_y: 0.0,
@@ -2325,6 +2334,10 @@ impl SeikaApp {
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.prefs.closing() {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape" && self.chat.voice.recording() {
             self.chat.voice = Default::default();
             cx.notify();
@@ -2536,7 +2549,7 @@ impl SeikaApp {
                     self.active_field = ActiveField::None;
                     self.dragging_field = None;
                     self.dragging_slider = None;
-                    self.resizing_sidebar = false;
+                    self.finish_sidebar_drag();
                     self.resizing_call_stage = false;
                     self.plus_menu_open = false;
                     self.close_modal();
@@ -2900,6 +2913,30 @@ impl SeikaApp {
         cx.notify();
     }
 
+    pub(crate) fn start_sidebar_drag(&mut self, x: Pixels) {
+        let scroll = &self.messages_scroll_handle;
+        let top = (scroll.max_offset().y + scroll.offset().y > px(3.))
+            .then(|| scroll.logical_scroll_top());
+        self.sidebar_drag = Some(SidebarDrag {
+            grip: x - px(self.sidebar_width),
+            top,
+        });
+        self.fold.messages_bounce.reset();
+    }
+
+    fn finish_sidebar_drag(&mut self) {
+        let Some(drag) = self.sidebar_drag.take() else {
+            return;
+        };
+        if let Some((_, offset)) = drag.top {
+            let scroll = &self.messages_scroll_handle;
+            let y = scroll.offset().y + offset;
+            scroll.set_offset(point(px(0.), y));
+            self.chat.last_position = Some(y);
+        }
+        let _ = self.config.save();
+    }
+
     fn handle_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.chat.waves.dragging.is_some() && ev.pressed_button == Some(MouseButton::Left) {
             self.seek_voice(ev.position.x);
@@ -2936,17 +2973,19 @@ impl SeikaApp {
             cx.notify();
             return;
         }
-        if self.resizing_sidebar {
+        if let Some(drag) = self.sidebar_drag {
             if ev.pressed_button != Some(MouseButton::Left) {
-                self.resizing_sidebar = false;
-                let _ = self.config.save();
+                self.finish_sidebar_drag();
+                cx.notify();
                 return;
             }
-            let x: f32 = ev.position.x.into();
-            let clamped = x.clamp(220.0, 520.0);
-            if (clamped - self.sidebar_width).abs() > 0.5 {
-                self.sidebar_width = clamped;
-                self.config.sidebar_width = clamped;
+            let x: f32 = (ev.position.x - drag.grip).into();
+            if x.round() != self.sidebar_width {
+                let width = self.config.resize_sidebar(x, self.window_width);
+                if width == self.sidebar_width {
+                    return;
+                }
+                self.sidebar_width = width;
                 cx.notify();
             }
             return;
@@ -3031,10 +3070,7 @@ impl SeikaApp {
             cx.notify();
             let _ = self.config.save();
         }
-        if self.resizing_sidebar {
-            self.resizing_sidebar = false;
-            let _ = self.config.save();
-        }
+        self.finish_sidebar_drag();
         if self.resizing_call_stage {
             self.resizing_call_stage = false;
             let _ = self.config.save();
@@ -4625,7 +4661,7 @@ impl SeikaApp {
         self.plus_menu_open = false;
         self.search_open = false;
         self.dragging_slider = None;
-        self.resizing_sidebar = false;
+        self.sidebar_drag = None;
         self.resizing_call_stage = false;
         self.call_popover = None;
         self.ringtone = None;
@@ -5116,6 +5152,7 @@ impl SeikaApp {
     pub(crate) fn any_animating(&self) -> bool {
         let restoring = self.chat.restore && !self.messages.is_empty() && !self.call_fullscreen;
         self.fold.animating()
+            || self.prefs.sliding()
             || self.chat.animating
             || restoring
             || self.rich.has_pending()
@@ -5124,6 +5161,10 @@ impl SeikaApp {
 
     fn step_animations(&mut self) -> bool {
         let mut dirty = self.fold.step_all(&self.messages_scroll_handle);
+        if self.prefs.sliding() {
+            self.step_settings();
+            dirty = true;
+        }
         if self.rich.has_pending() && self.rich.poll() {
             dirty = true;
             if self.selected_chat_id.is_some() && !self.chat.away {
@@ -5241,6 +5282,11 @@ impl SeikaApp {
 
         let mut pal = pal;
         pal.metrics = self.metrics;
+        pal.window_radius = if settings {
+            0.
+        } else {
+            titlebar::window_radius(window)
+        };
         let body = if settings {
             self.render_modal_overlay(ActiveModal::Settings, pal, cx)
                 .into_any_element()
@@ -5292,7 +5338,6 @@ impl SeikaApp {
         let root = div()
             .relative()
             .size_full()
-            .bg(pal.bg)
             .text_color(pal.text)
             .font_family("Inter")
             .track_focus(&self.focus_handle)

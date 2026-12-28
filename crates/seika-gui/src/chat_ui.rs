@@ -97,6 +97,7 @@ impl SeikaApp {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded_b(px(pal.window_radius))
                     .bg(pal.modal_backdrop)
                     .child(
                         menu.p(px(20.))

@@ -15,6 +15,40 @@ pub(crate) struct Preferences {
     handle: Option<AnyWindowHandle>,
     pub drag: Option<Point<Pixels>>,
     pub repeat: Option<Repeat>,
+    slide: Option<Slide>,
+}
+
+struct Slide {
+    start: Instant,
+    from: f32,
+    closing: bool,
+}
+
+impl Slide {
+    fn progress(&self, now: Instant) -> f32 {
+        let delta = now.duration_since(self.start).as_secs_f32() / 0.225;
+        if self.closing {
+            (self.from - delta).max(0.)
+        } else {
+            (self.from + delta).min(1.)
+        }
+    }
+}
+
+impl Preferences {
+    pub fn sliding(&self) -> bool {
+        self.slide.is_some()
+    }
+
+    pub fn closing(&self) -> bool {
+        self.slide.as_ref().is_some_and(|s| s.closing)
+    }
+
+    pub fn reveal(&self) -> f32 {
+        let Some(slide) = &self.slide else { return 1. };
+        let t = slide.progress(Instant::now());
+        t * t * (3. - 2. * t)
+    }
 }
 
 pub(crate) struct Repeat {
@@ -87,6 +121,11 @@ impl SeikaApp {
             embedded: true,
             dim: true,
             focused: true,
+            slide: Some(Slide {
+                start: Instant::now(),
+                from: 0.,
+                closing: false,
+            }),
             ..Default::default()
         };
         window.focus(&self.focus_handle, cx);
@@ -117,6 +156,7 @@ impl SeikaApp {
                 start.y - top - px(36.) - (view.height - h) / 2.,
             );
         }
+        self.prefs.slide = None;
         self.prefs.dim = false;
         if self.prefs.embedded {
             self.prefs.drag = Some(ev.position);
@@ -239,8 +279,37 @@ impl SeikaApp {
     pub(crate) fn exit_settings_page(&mut self) {
         if self.hardware.editing {
             self.hardware.editing = false;
+        } else if self.prefs.embedded && self.prefs.dim {
+            if !self.prefs.closing() {
+                let start = Instant::now();
+                let from = self
+                    .prefs
+                    .slide
+                    .as_ref()
+                    .map_or(1., |slide| slide.progress(start));
+                self.prefs.slide = Some(Slide {
+                    start,
+                    from,
+                    closing: true,
+                });
+                self.prefs.drag = None;
+                self.prefs.repeat = None;
+                self.prefs.resizing = false;
+            }
         } else {
             self.dismiss_settings();
+        }
+    }
+
+    pub(super) fn step_settings(&mut self) {
+        let Some(slide) = &self.prefs.slide else {
+            return;
+        };
+        let t = slide.progress(Instant::now());
+        if slide.closing && t <= 0. {
+            self.dismiss_settings();
+        } else if !slide.closing && t >= 1. {
+            self.prefs.slide = None;
         }
     }
 
@@ -282,5 +351,31 @@ impl SeikaApp {
             self.prefs.repeat = None;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slide_can_reverse_midway_without_jumping() {
+        let start = Instant::now();
+        let opening = Slide {
+            start,
+            from: 0.,
+            closing: false,
+        };
+        let reverse = start + Duration::from_millis(90);
+        assert_eq!(opening.progress(start), 0.);
+        assert_eq!(opening.progress(start + Duration::from_millis(230)), 1.);
+        let closing = Slide {
+            start: reverse,
+            from: opening.progress(reverse),
+            closing: true,
+        };
+        assert!((closing.progress(reverse) - 0.4).abs() < 0.001);
+        assert!(closing.progress(reverse + Duration::from_millis(30)) < closing.from);
+        assert_eq!(closing.progress(reverse + Duration::from_millis(92)), 0.);
     }
 }
