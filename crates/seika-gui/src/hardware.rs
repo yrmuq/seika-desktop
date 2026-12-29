@@ -33,7 +33,6 @@ pub(crate) struct Hardware {
     list: Inventory,
     scan: Option<oneshot::Receiver<Inventory>>,
     last_scan: Option<Instant>,
-    pub menu: Option<Kind>,
     pub hold: Option<(Kind, Instant)>,
     pub testing: bool,
     pub editing: bool,
@@ -168,7 +167,7 @@ impl SeikaApp {
         }
     }
     pub(crate) fn pick_device(&mut self, kind: Kind, id: String) {
-        self.hardware.menu = None;
+        self.menus.devices.close();
         self.hardware.hold = None;
         if kind == Kind::Camera {
             self.config.camera_id = id;
@@ -205,9 +204,9 @@ impl SeikaApp {
         let _ = self.config.save();
     }
     pub(crate) fn press_device(&mut self, kind: Kind) {
-        self.hardware.menu = None;
+        self.menus.devices.close();
         if kind != Kind::Output {
-            self.call_popover = None;
+            self.menus.call.close();
         }
         self.hardware.hold = Some((kind, Instant::now()));
     }
@@ -216,16 +215,15 @@ impl SeikaApp {
             && button == kind
         {
             if start.elapsed() >= Duration::from_secs(1) {
-                self.call_popover = None;
-                self.hardware.menu = Some(kind);
+                self.menus.call.close();
+                self.menus.devices.show(kind);
                 return;
             }
             match kind {
                 Kind::Input => self.toggle_mic(),
                 Kind::Camera => self.toggle_cam(),
                 Kind::Output => {
-                    self.call_popover = (self.call_popover != Some(CallPopover::Volume))
-                        .then_some(CallPopover::Volume)
+                    self.menus.call.toggle(CallPopover::Volume);
                 }
             }
         }
@@ -262,8 +260,8 @@ impl SeikaApp {
         if let Some((kind, start)) = self.hardware.hold
             && start.elapsed() >= Duration::from_secs(1)
         {
-            self.call_popover = None;
-            self.hardware.menu = Some(kind);
+            self.menus.call.close();
+            self.menus.devices.show(kind);
             self.hardware.hold = None;
             dirty = true;
         }

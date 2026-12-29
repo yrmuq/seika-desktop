@@ -216,11 +216,11 @@ impl SeikaApp {
         self.reset_numbers();
         self.active_field = ActiveField::None;
         self.logo_clicks = 0;
-        self.hardware.menu = None;
+        self.menus.devices.close();
         self.hardware.hold = None;
         self.hardware.testing = false;
         self.settings_tab = tab;
-        self.open_settings_dropdown = None;
+        self.menus.settings.close();
         self.fold.settings_bounce.reset();
         self.fold.settings_scroll.set_offset(point(px(0.), px(0.)));
     }
@@ -575,7 +575,7 @@ impl SeikaApp {
                                 gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
                             );
                             this.set_theme(pref, dark);
-                            this.open_settings_dropdown = None;
+                            this.menus.settings.close();
                             cx.notify();
                         })),
                 );

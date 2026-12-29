@@ -2,9 +2,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::app::{SeikaApp, titlebar};
+use crate::app::{SeikaApp, motion::Menu, titlebar};
 use crate::theme::Palette;
 use crate::workspace::{
     render_mic_icon, render_monitor_icon, render_speaker_icon, render_stop_ring,
@@ -32,7 +32,7 @@ fn percent_at(offset: Pixels) -> u16 {
 
 pub(crate) struct PipWindowView {
     frame: titlebar::WindowFrame,
-    volume: Option<Volume>,
+    volume: Menu<Volume>,
     dragging: bool,
     rail_left: Rc<Cell<Pixels>>,
     owner: WeakEntity<SeikaApp>,
@@ -60,6 +60,7 @@ impl PipWindowView {
         self.refresh_frame(false, cx);
 
         cx.spawn_in(window, async move |this, cx| {
+            let mut last = Instant::now();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(8))
@@ -70,8 +71,14 @@ impl PipWindowView {
                     });
                     break;
                 }
+                let now = Instant::now();
+                let dt = now.duration_since(last).as_secs_f32().min(0.033);
+                last = now;
                 let keep_going = this.update(cx, |view, cx| {
-                    if view.refresh_frame(false, cx) {
+                    let mut changed = view.refresh_frame(false, cx);
+                    changed |= view.volume.step(dt);
+                    changed |= view.frame.pip_controls.step(dt);
+                    if changed {
                         cx.notify();
                     }
                     view.sources.is_empty()
@@ -134,7 +141,7 @@ impl PipWindowView {
             .is_some_and(|(key, _, _)| key != id)
         {
             self.dragging = false;
-            self.volume = None;
+            self.volume.clear();
         }
         if self.retired.is_none() {
             self.retired = self.current_tile.take().map(|t| t.2);
@@ -169,7 +176,9 @@ impl PipWindowView {
     }
 
     fn adjust(&self, x: Pixels, cx: &mut Context<Self>) {
-        let Some(volume) = self.volume else { return };
+        let Some(volume) = self.volume.active() else {
+            return;
+        };
         let level = percent_at(x - self.rail_left.get());
         self.update_call(cx, |app, sender| match volume {
             Volume::Voice => app.set_voice_level(level),
@@ -178,7 +187,7 @@ impl PipWindowView {
     }
 
     fn finish_drag(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.dragging) && self.volume == Some(Volume::Voice) {
+        if std::mem::take(&mut self.dragging) && self.volume.active() == Some(Volume::Voice) {
             self.update_call(cx, |app, _| {
                 let _ = app.config.save();
             });
@@ -186,8 +195,12 @@ impl PipWindowView {
     }
 
     fn show_volume(&mut self, volume: Option<Volume>, cx: &mut Context<Self>) {
-        if !self.dragging && self.volume != volume {
-            self.volume = volume;
+        if !self.dragging && self.volume.active() != volume {
+            if let Some(channel) = volume {
+                self.volume.show(channel);
+            } else {
+                self.volume.close();
+            }
             cx.notify();
         }
     }
@@ -209,6 +222,9 @@ impl PipWindowView {
         };
         div()
             .id("pip-volume")
+            .relative()
+            .top(self.volume.shift())
+            .map(|slider| self.volume.paint(slider))
             .aria_label(format!("{label} {level}%"))
             .flex()
             .items_center()
@@ -448,6 +464,7 @@ impl PipWindowView {
             }))
             .when_some(
                 self.volume
+                    .visible()
                     .filter(|v| *v == Volume::Voice || stream_available),
                 |d, channel| {
                     let (level, label) = match channel {
@@ -468,9 +485,12 @@ impl Render for PipWindowView {
             let _ = window.drop_image(old);
         }
         self.frame.prepare(window, cx);
-        if !window.is_window_hovered() {
+        if window.is_window_hovered() {
+            self.frame.pip_controls.show(());
+        } else {
             self.finish_drag(cx);
-            self.volume = None;
+            self.volume.close();
+            self.frame.pip_controls.close();
         }
         let Some(owner) = self.owner.upgrade() else {
             window.remove_window();
@@ -486,7 +506,7 @@ impl Render for PipWindowView {
         let compact = titlebar::compact_pip(window);
         let controls = self
             .sender()
-            .filter(|_| window.is_window_hovered())
+            .filter(|_| self.frame.pip_controls.visible().is_some())
             .map(|sender| self.pip_controls(app, sender, compact, pal, cx));
         let content = div()
             .id("pip-content")
@@ -527,7 +547,10 @@ impl Render for PipWindowView {
                 el.child(
                     div()
                         .absolute()
-                        .bottom(px(if compact { 5. } else { 12. }))
+                        .bottom(
+                            px(if compact { 5. } else { 12. }) - self.frame.pip_controls.shift(),
+                        )
+                        .map(|bar| self.frame.pip_controls.paint(bar))
                         .left_0()
                         .right_0()
                         .flex()
@@ -652,7 +675,7 @@ pub(crate) fn open_pip_window(
                     current_tile: None,
                     retired: None,
                     dragging: false,
-                    volume: None,
+                    volume: Menu::default(),
                     rail_left: Default::default(),
                 };
                 view.start(close_requested, window, cx);

@@ -191,23 +191,14 @@ impl SeikaApp {
                 cx.listener(|this, _, _, cx| {
                     this.prefs.focused = false;
                     this.chat.clear_selection();
-                    let mut dirty = this.hardware.menu.take().is_some();
+                    let mut dirty = this.menus.devices.close();
                     if this.active_field != ActiveField::None {
                         this.active_field = ActiveField::None;
                         dirty = true;
                     }
-                    if this.call_popover.is_some() {
-                        this.call_popover = None;
-                        dirty = true;
-                    }
-                    if this.fold.composer_plus_menu {
-                        this.fold.composer_plus_menu = false;
-                        dirty = true;
-                    }
-                    if this.fold.emoji_picker {
-                        this.fold.emoji_picker = false;
-                        dirty = true;
-                    }
+                    dirty |= this.menus.call.close();
+                    dirty |= this.menus.attachments.close();
+                    dirty |= this.menus.emoji.close();
                     if dirty {
                         cx.notify();
                     }
@@ -242,13 +233,13 @@ impl SeikaApp {
                             this.start_sidebar_drag(ev.position.x);
                             this.dragging_field = None;
                             this.dragging_slider = None;
-                            this.plus_menu_open = false;
+                            this.menus.create.close();
                             cx.notify();
                         }),
                     ),
             );
 
-        if self.plus_menu_open {
+        if self.menus.create.visible().is_some() {
             let menu_left = (self.sidebar_width - 176.0).max(12.0);
             root = root.child(
                 div()
@@ -258,7 +249,7 @@ impl SeikaApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.plus_menu_open = false;
+                            this.menus.create.close();
                             cx.notify();
                         }),
                     )
@@ -267,8 +258,9 @@ impl SeikaApp {
                             .id("plus-dropdown-menu")
                             .occlude()
                             .absolute()
-                            .top(px(54.0))
+                            .top(px(54.0) - self.menus.create.shift())
                             .left(px(menu_left))
+                            .map(|menu| self.menus.create.paint(menu))
                             .w(px(164.0))
                             .p(px(6.0))
                             .rounded(px(10.0))
@@ -292,7 +284,7 @@ impl SeikaApp {
                                     .text_color(pal.text)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.plus_menu_open = false;
+                                        this.menus.create.close();
                                         this.show_modal(ActiveModal::NewDm);
                                         cx.notify();
                                     }))
@@ -309,7 +301,7 @@ impl SeikaApp {
                                     .text_color(pal.text)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.plus_menu_open = false;
+                                        this.menus.create.close();
                                         this.show_modal(ActiveModal::NewGroup);
                                         this.select_field_end(ActiveField::GroupName);
                                         window.focus(&this.focus_handle, cx);
@@ -338,7 +330,7 @@ impl SeikaApp {
             );
         }
 
-        if self.fold.chat_context_menu.is_some() {
+        if self.menus.chat.visible().is_some() {
             root = root.child(self.render_chat_context_menu(pal, cx));
         }
         if let Some(dialog) = self.fold.dialog {
@@ -359,7 +351,7 @@ impl SeikaApp {
                 )
             }));
         }
-        if self.chat.popup.is_some() {
+        if self.menus.message.visible().is_some() {
             root = root.child(self.chat_popup(pal, cx));
         }
         if self.chat.gallery.is_some() {
@@ -1086,7 +1078,8 @@ impl SeikaApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    this.fold.open_chat_menu(ev.position, chat_id);
+                    this.menus.mute.clear();
+                    this.menus.chat.show((ev.position, chat_id));
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -2461,7 +2454,7 @@ impl SeikaApp {
                     )
                     .when(
                         owns_menu
-                            && self.hardware.menu == Some(Kind::Input)
+                            && self.menus.devices.visible() == Some(Kind::Input)
                             && (compact || self.chat_unobstructed()),
                         |b| b.child(self.stage_devices(Kind::Input, pal, cx)),
                     )
@@ -2512,7 +2505,7 @@ impl SeikaApp {
                         )
                         .when(
                             owns_menu
-                                && self.hardware.menu == Some(Kind::Camera)
+                                && self.menus.devices.visible() == Some(Kind::Camera)
                                 && (compact || self.chat_unobstructed()),
                             |b| b.child(self.stage_devices(Kind::Camera, pal, cx)),
                         )
@@ -2550,7 +2543,7 @@ impl SeikaApp {
                         cx.stop_propagation();
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.call_popover = None;
+                        this.menus.call.close();
                         this.toggle_screen_share();
                         if compact && this.active_modal == Some(ActiveModal::ScreenShare) {
                             let main = this.main_window;
@@ -2568,7 +2561,7 @@ impl SeikaApp {
 
         // 4. Resolution & FPS dropdown badges — visible ONLY to the streamer while streaming
         if screen_on {
-            let res_open = owns_menu && self.call_popover == Some(CallPopover::Resolution);
+            let res_open = owns_menu && self.menus.call.visible() == Some(CallPopover::Resolution);
             let res_label = self.screen_preset_short_label(self.screen_preset);
             let mut res_anchor = div()
                 .relative()
@@ -2600,12 +2593,7 @@ impl SeikaApp {
                         .justify_center()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.call_popover =
-                                if this.call_popover == Some(CallPopover::Resolution) {
-                                    None
-                                } else {
-                                    Some(CallPopover::Resolution)
-                                };
+                            this.menus.call.toggle(CallPopover::Resolution);
                             cx.notify();
                         }))
                         .child(res_label),
@@ -2616,11 +2604,12 @@ impl SeikaApp {
                     .absolute()
                     .map(|d| {
                         if compact {
-                            d.top(px(call_window::PRESET_HEIGHT + 6.))
+                            d.top(px(call_window::PRESET_HEIGHT + 6.) - self.menus.call.shift())
                         } else {
-                            d.bottom(px(42.))
+                            d.bottom(px(42.) - self.menus.call.shift())
                         }
                     })
+                    .map(|menu| self.menus.call.paint(menu))
                     .left_0()
                     .min_w(px(96.0))
                     .p(px(4.0))
@@ -2652,7 +2641,7 @@ impl SeikaApp {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_screen_preset(preset);
-                                this.call_popover = None;
+                                this.menus.call.close();
                                 cx.notify();
                             }))
                             .child(label),
@@ -2661,7 +2650,7 @@ impl SeikaApp {
                 res_anchor = res_anchor.child(menu);
             }
 
-            let fps_open = owns_menu && self.call_popover == Some(CallPopover::Fps);
+            let fps_open = owns_menu && self.menus.call.visible() == Some(CallPopover::Fps);
             let fps_label = format!("{}", self.screen_fps);
             let mut fps_anchor = div()
                 .relative()
@@ -2694,11 +2683,7 @@ impl SeikaApp {
                         .justify_center()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.call_popover = if this.call_popover == Some(CallPopover::Fps) {
-                                None
-                            } else {
-                                Some(CallPopover::Fps)
-                            };
+                            this.menus.call.toggle(CallPopover::Fps);
                             cx.notify();
                         }))
                         .child(fps_label),
@@ -2709,11 +2694,12 @@ impl SeikaApp {
                     .absolute()
                     .map(|d| {
                         if compact {
-                            d.top(px(call_window::PRESET_HEIGHT + 6.))
+                            d.top(px(call_window::PRESET_HEIGHT + 6.) - self.menus.call.shift())
                         } else {
-                            d.bottom(px(42.))
+                            d.bottom(px(42.) - self.menus.call.shift())
                         }
                     })
+                    .map(|menu| self.menus.call.paint(menu))
                     .left_0()
                     .min_w(px(64.0))
                     .p(px(4.0))
@@ -2741,7 +2727,7 @@ impl SeikaApp {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_screen_fps(fps);
-                                this.call_popover = None;
+                                this.menus.call.close();
                                 cx.notify();
                             }))
                             .child(format!("{fps}")),
@@ -2765,7 +2751,7 @@ impl SeikaApp {
         }
 
         // 5. Voice volume (0%..200%). Call displays its slider in the header.
-        let vol_open = owns_menu && self.call_popover == Some(CallPopover::Volume);
+        let vol_open = owns_menu && self.menus.call.visible() == Some(CallPopover::Volume);
         let mut speaker_anchor = div()
             .relative()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2814,7 +2800,7 @@ impl SeikaApp {
                     )
                     .when(
                         owns_menu
-                            && self.hardware.menu == Some(Kind::Output)
+                            && self.menus.devices.visible() == Some(Kind::Output)
                             && (compact || self.chat_unobstructed()),
                         |b| b.child(self.stage_devices(Kind::Output, pal, cx)),
                     )
@@ -2968,7 +2954,7 @@ impl SeikaApp {
     ) -> impl IntoElement {
         let volume = self.stream_volumes.get(&id.to_string());
         let target = CallPopover::StreamVolume(id);
-        let open = compact == self.phone.panel_focused && self.call_popover == Some(target);
+        let open = compact == self.phone.panel_focused && self.menus.call.visible() == Some(target);
         div()
             .relative()
             .flex_shrink_0()
@@ -2987,8 +2973,8 @@ impl SeikaApp {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.hardware.menu = None;
-                        this.call_popover = (this.call_popover != Some(target)).then_some(target);
+                        this.menus.devices.close();
+                        this.menus.call.toggle(target);
                         cx.notify();
                     }))
                     .child(scaled_monitor_icon(
@@ -3021,7 +3007,8 @@ impl SeikaApp {
             div()
                 .occlude()
                 .absolute()
-                .bottom(px(side + 6.))
+                .bottom(px(side + 6.) - self.menus.call.shift())
+                .map(|slider| self.menus.call.paint(slider))
                 .left(px((side - width) / 2.))
                 .w(px(width))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3882,8 +3869,9 @@ impl SeikaApp {
                         if app.chat.selection.id != message_id {
                             app.chat.clear_selection();
                         }
-                        app.chat.popup =
-                            Some(crate::app::chat::Popup::Message(e.position, message_id));
+                        app.menus
+                            .message
+                            .show(crate::app::chat::Popup::Message(e.position, message_id));
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -4111,10 +4099,10 @@ impl SeikaApp {
             .flex()
             .items_center()
             .gap(px(if self.chat_width() < 500. { 3. } else { 9. }))
-            .when(self.fold.composer_plus_menu, |el| {
+            .when(self.menus.attachments.visible().is_some(), |el| {
                 el.child(self.render_composer_plus_menu(pal, cx))
             })
-            .when(self.fold.emoji_picker, |el| {
+            .when(self.menus.emoji.visible().is_some(), |el| {
                 el.child(self.render_emoji_picker(pal, cx))
             })
             .child(
@@ -4134,8 +4122,8 @@ impl SeikaApp {
                         if this.active_field == ActiveField::EmojiSearch {
                             this.active_field = ActiveField::None;
                         }
-                        this.fold.emoji_picker = false;
-                        this.fold.composer_plus_menu = !this.fold.composer_plus_menu;
+                        this.menus.emoji.close();
+                        this.menus.attachments.toggle(());
                         cx.stop_propagation();
                         cx.notify();
                     }))
@@ -4158,7 +4146,7 @@ impl SeikaApp {
                     .size(px(44.))
                     .rounded_full()
                     .flex_shrink_0()
-                    .bg(if self.fold.emoji_picker {
+                    .bg(if self.menus.emoji.visible().is_some() {
                         pal.item_hover
                     } else {
                         gpui::rgba(0x00000000)
@@ -4171,13 +4159,14 @@ impl SeikaApp {
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.fold.composer_plus_menu = false;
-                        this.fold.emoji_picker = !this.fold.emoji_picker;
-                        if this.fold.emoji_picker {
+                        this.menus.attachments.close();
+                        this.menus.emoji.toggle(());
+                        if this.menus.emoji.active().is_some() {
                             this.fold.emoji_search.clear();
                             this.fold.emoji_scroll.set_offset(point(px(0.), px(0.)));
                         }
-                        if !this.fold.emoji_picker && this.active_field == ActiveField::EmojiSearch
+                        if this.menus.emoji.active().is_none()
+                            && this.active_field == ActiveField::EmojiSearch
                         {
                             this.select_field_end(ActiveField::MessageDraft);
                         }
@@ -4388,7 +4377,14 @@ impl SeikaApp {
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.prefs.focused = settings;
-                    if this.hardware.menu.take().is_some() {
+                    let mut dirty = this.menus.devices.close();
+                    if settings {
+                        dirty |= this.menus.settings.close();
+                    } else {
+                        dirty |= this.menus.sharing.close();
+                        dirty |= this.menus.audio.close();
+                    }
+                    if dirty {
                         cx.notify();
                     }
                     cx.stop_propagation();
@@ -6037,8 +6033,8 @@ impl SeikaApp {
                     .child(self.i18n.t(108).to_string()),
             );
 
-        let res_dd_open = self.modal_screen_dropdown == Some(CallPopover::Resolution);
-        let fps_dd_open = self.modal_screen_dropdown == Some(CallPopover::Fps);
+        let res_dd_open = self.menus.sharing.visible() == Some(CallPopover::Resolution);
+        let fps_dd_open = self.menus.sharing.visible() == Some(CallPopover::Fps);
 
         let mut res_col = div()
             .relative()
@@ -6069,14 +6065,10 @@ impl SeikaApp {
                     .text_size(px(pal.metrics.get(Metric::Share)))
                     .text_color(pal.text)
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.modal_screen_dropdown =
-                            if this.modal_screen_dropdown == Some(CallPopover::Resolution) {
-                                None
-                            } else {
-                                Some(CallPopover::Resolution)
-                            };
-                        this.screen_audio_dropdown_open = false;
+                        this.menus.sharing.toggle(CallPopover::Resolution);
+                        this.menus.audio.close();
                         cx.notify();
                     }))
                     .child(self.screen_preset_short_label(self.screen_preset))
@@ -6118,13 +6110,13 @@ impl SeikaApp {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_screen_preset(preset);
-                            this.modal_screen_dropdown = None;
+                            this.menus.sharing.close();
                             cx.notify();
                         }))
                         .child(label),
                 );
             }
-            res_col = res_col.child(dropdown(list, 185.));
+            res_col = res_col.child(dropdown(&self.menus.sharing, list, 185.));
         }
 
         let mut fps_col = div()
@@ -6156,14 +6148,10 @@ impl SeikaApp {
                     .text_size(px(pal.metrics.get(Metric::Share)))
                     .text_color(pal.text)
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.modal_screen_dropdown =
-                            if this.modal_screen_dropdown == Some(CallPopover::Fps) {
-                                None
-                            } else {
-                                Some(CallPopover::Fps)
-                            };
-                        this.screen_audio_dropdown_open = false;
+                        this.menus.sharing.toggle(CallPopover::Fps);
+                        this.menus.audio.close();
                         cx.notify();
                     }))
                     .child(format!("{}", self.screen_fps))
@@ -6199,13 +6187,13 @@ impl SeikaApp {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_screen_fps(fps);
-                            this.modal_screen_dropdown = None;
+                            this.menus.sharing.close();
                             cx.notify();
                         }))
                         .child(format!("{fps}")),
                 );
             }
-            fps_col = fps_col.child(dropdown(list, 140.));
+            fps_col = fps_col.child(dropdown(&self.menus.sharing, list, 140.));
         }
 
         let quality_fps_row = div()
@@ -6241,7 +6229,7 @@ impl SeikaApp {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.screen_share_audio = !this.screen_share_audio;
                     if !this.screen_share_audio {
-                        this.screen_audio_dropdown_open = false;
+                        this.menus.audio.close();
                     }
                     cx.notify();
                 }))
@@ -6351,7 +6339,7 @@ impl SeikaApp {
                         .rounded(px(8.0))
                         .bg(pal.surface_alt)
                         .border_1()
-                        .border_color(if self.screen_audio_dropdown_open {
+                        .border_color(if self.menus.audio.visible().is_some() {
                             pal.accent
                         } else {
                             pal.border
@@ -6362,8 +6350,10 @@ impl SeikaApp {
                         .text_size(px(pal.metrics.get(Metric::Share)))
                         .text_color(pal.text)
                         .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.screen_audio_dropdown_open = !this.screen_audio_dropdown_open;
+                            this.menus.sharing.close();
+                            this.menus.audio.toggle(());
                             cx.notify();
                         }))
                         .child(div().truncate().child(current_audio_label))
@@ -6375,7 +6365,7 @@ impl SeikaApp {
                         ),
                 );
 
-            if self.screen_audio_dropdown_open {
+            if self.menus.audio.visible().is_some() {
                 let mut list = div()
                     .id("screen-audio-target-list")
                     .max_h(px(150.0))
@@ -6403,7 +6393,7 @@ impl SeikaApp {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.screen_audio_target = ScreenAudioTarget::Auto;
-                            this.screen_audio_dropdown_open = false;
+                            this.menus.audio.close();
                             cx.notify();
                         }))
                         .child(self.i18n.t(112).to_string()),
@@ -6423,7 +6413,7 @@ impl SeikaApp {
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.screen_audio_target = ScreenAudioTarget::System;
-                            this.screen_audio_dropdown_open = false;
+                            this.menus.audio.close();
                             cx.notify();
                         }))
                         .child(self.i18n.t(113).to_string()),
@@ -6455,14 +6445,14 @@ impl SeikaApp {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.screen_audio_target = target.clone();
-                                this.screen_audio_dropdown_open = false;
+                                this.menus.audio.close();
                                 cx.notify();
                             }))
                             .child(label),
                     );
                 }
 
-                audio_box = audio_box.child(dropdown(list, 280.));
+                audio_box = audio_box.child(dropdown(&self.menus.audio, list, 280.));
             }
 
             content = content.child(audio_box);
@@ -6510,7 +6500,7 @@ impl SeikaApp {
             LanguagePref::En => "English".to_string(),
             LanguagePref::Ru => "Русский".to_string(),
         };
-        let lang_open = self.open_settings_dropdown == Some(SettingsDropdown::Language);
+        let lang_open = self.menus.settings.visible() == Some(SettingsDropdown::Language);
 
         let mut lang_control = div()
             .w(px(148.))
@@ -6536,13 +6526,10 @@ impl SeikaApp {
                     .text_size(px(pal.metrics.get(Metric::Dropdown)))
                     .text_color(pal.text)
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_settings_dropdown =
-                            if this.open_settings_dropdown == Some(SettingsDropdown::Language) {
-                                None
-                            } else {
-                                Some(SettingsDropdown::Language)
-                            };
+                        this.menus.devices.close();
+                        this.menus.settings.toggle(SettingsDropdown::Language);
                         cx.notify();
                     }))
                     .child(current_lang_label)
@@ -6582,13 +6569,13 @@ impl SeikaApp {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_language(pref);
-                            this.open_settings_dropdown = None;
+                            this.menus.settings.close();
                             cx.notify();
                         }))
                         .child(label.to_string()),
                 );
             }
-            lang_control = lang_control.child(dropdown(menu, 148.));
+            lang_control = lang_control.child(dropdown(&self.menus.settings, menu, 148.));
         }
 
         let mut body = div()
@@ -6636,17 +6623,14 @@ impl SeikaApp {
                             .to_string(),
                     )
                     .child(chat_icon!("chevron-down", 16., pal.text))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_settings_dropdown =
-                            if this.open_settings_dropdown == Some(SettingsDropdown::Corner) {
-                                None
-                            } else {
-                                Some(SettingsDropdown::Corner)
-                            };
+                        this.menus.devices.close();
+                        this.menus.settings.toggle(SettingsDropdown::Corner);
                         cx.notify();
                     })),
             );
-            if self.open_settings_dropdown == Some(SettingsDropdown::Corner) {
+            if self.menus.settings.visible() == Some(SettingsDropdown::Corner) {
                 let mut menu = div()
                     .bg(pal.surface_alt)
                     .rounded(px(8.))
@@ -6665,13 +6649,17 @@ impl SeikaApp {
                             .child(self.i18n.t(137 + u32::from(i)).to_string())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.config.pip_corner = i;
-                                this.open_settings_dropdown = None;
+                                this.menus.settings.close();
                                 let _ = this.config.save();
                                 cx.notify();
                             })),
                     );
                 }
-                corner = corner.child(dropdown(menu.text_color(pal.text), 152.));
+                corner = corner.child(dropdown(
+                    &self.menus.settings,
+                    menu.text_color(pal.text),
+                    152.,
+                ));
             }
             body = body
                 .child(appearance::preference_row(
@@ -6725,7 +6713,7 @@ impl SeikaApp {
                     pal.surface
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_settings_dropdown = None;
+                    this.menus.settings.close();
                     if id == "mirror" {
                         this.hardware.settings.mirror = !on;
                         this.adjust_camera(false);
@@ -6978,7 +6966,7 @@ impl SeikaApp {
         }
         let sound_count = seika_media::sound_cues::MESSAGE_SOUND_COUNT as u8;
         let cur_sound = self.config.message_sound.min(sound_count - 1);
-        let sound_open = self.open_settings_dropdown == Some(SettingsDropdown::MessageSound);
+        let sound_open = self.menus.settings.visible() == Some(SettingsDropdown::MessageSound);
         let mut sound_control = div().relative().w_full().child(
             div()
                 .id("settings-msg-sound-btn")
@@ -6995,13 +6983,10 @@ impl SeikaApp {
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let target = Some(SettingsDropdown::MessageSound);
-                    this.open_settings_dropdown = if this.open_settings_dropdown == target {
-                        None
-                    } else {
-                        target
-                    };
+                    this.menus.devices.close();
+                    this.menus.settings.toggle(SettingsDropdown::MessageSound);
                     cx.notify();
                 }))
                 .child(self.i18n.t(380 + u32::from(cur_sound)).to_string())
@@ -7045,7 +7030,7 @@ impl SeikaApp {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_message_sound(idx);
-                            this.open_settings_dropdown = None;
+                            this.menus.settings.close();
                             cx.notify();
                         }))
                         .child(
@@ -7076,7 +7061,7 @@ impl SeikaApp {
                         ),
                 );
             }
-            sound_control = sound_control.child(dropdown(menu, 226.));
+            sound_control = sound_control.child(dropdown(&self.menus.settings, menu, 226.));
         }
         let msg_vol = self.config.message_sound_volume;
         let delay = self.config.test_delay;
@@ -7168,7 +7153,7 @@ impl SeikaApp {
             1 => self.i18n.t(374),
             _ => self.i18n.t(375),
         };
-        let open = self.open_settings_dropdown == Some(SettingsDropdown::NotificationPreview);
+        let open = self.menus.settings.visible() == Some(SettingsDropdown::NotificationPreview);
         let mut preview_control = div().relative().child(
             div()
                 .id("settings-notif-preview-btn")
@@ -7185,13 +7170,12 @@ impl SeikaApp {
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let notif = Some(SettingsDropdown::NotificationPreview);
-                    this.open_settings_dropdown = if this.open_settings_dropdown == notif {
-                        None
-                    } else {
-                        notif
-                    };
+                    this.menus.devices.close();
+                    this.menus
+                        .settings
+                        .toggle(SettingsDropdown::NotificationPreview);
                     cx.notify();
                 }))
                 .child(label_for(mode).to_string())
@@ -7231,13 +7215,13 @@ impl SeikaApp {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_notification_preview(opt);
-                            this.open_settings_dropdown = None;
+                            this.menus.settings.close();
                             cx.notify();
                         }))
                         .child(label_for(opt).to_string()),
                 );
             }
-            preview_control = preview_control.child(dropdown(menu, 226.));
+            preview_control = preview_control.child(dropdown(&self.menus.settings, menu, 226.));
         }
 
         div()
@@ -7934,18 +7918,26 @@ impl SeikaApp {
     }
 }
 
-fn dropdown(menu: impl IntoElement, width: f32) -> impl IntoElement {
+fn dropdown<T: Copy + PartialEq>(
+    motion: &crate::app::motion::Menu<T>,
+    menu: impl IntoElement,
+    width: f32,
+) -> impl IntoElement {
     div().absolute().left_0().top_full().child(
         gpui::deferred(
-            gpui::anchored().offset(point(px(0.), px(4.))).child(
-                div()
-                    .id("overlay-list")
-                    .occlude()
-                    .w(px(width))
-                    .max_h(px(210.))
-                    .overflow_y_scroll()
-                    .child(menu),
-            ),
+            gpui::anchored()
+                .offset(point(px(0.), px(4.) - motion.shift()))
+                .child(
+                    div()
+                        .id("overlay-list")
+                        .map(|list| motion.paint(list))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .occlude()
+                        .w(px(width))
+                        .max_h(px(210.))
+                        .overflow_y_scroll()
+                        .child(menu),
+                ),
         )
         .with_priority(2),
     )

@@ -308,6 +308,7 @@ pub struct SeikaApp {
     votes_generation: u64,
     list_generation: u64,
     pub(crate) fold: motion::FoldUi,
+    pub(crate) menus: motion::Menus,
     pub(crate) prefs: preferences::Preferences,
     pub(crate) modal_motion: preferences::PopupMotion,
     pub(crate) backdrop: gpui::Entity<crate::workspace::ChatBackdrop>,
@@ -345,8 +346,6 @@ pub struct SeikaApp {
     pub(crate) resizing_call_stage: bool,
     call_stage_resize_start_y: f32,
     call_stage_resize_start_h: f32,
-    pub(crate) call_popover: Option<CallPopover>,
-    pub(crate) modal_screen_dropdown: Option<CallPopover>,
     pub(crate) app_icon_image: Option<Arc<RenderImage>>,
     pub(crate) my_avatar_image: Option<AvatarImage>,
     pub(crate) bot_avatars: HashMap<Uuid, AvatarImage>,
@@ -377,10 +376,8 @@ pub struct SeikaApp {
 
     // Main workspace state
     pub(crate) active_modal: Option<ActiveModal>,
-    pub(crate) plus_menu_open: bool,
     pub(crate) search_open: bool,
     pub(crate) settings_tab: SettingsTab,
-    pub(crate) open_settings_dropdown: Option<SettingsDropdown>,
     pub(crate) accent_hex_input: String,
     pub(crate) bubble_out_hex_input: String,
     pub(crate) bubble_in_hex_input: String,
@@ -467,7 +464,6 @@ pub struct SeikaApp {
     pub(crate) screen_share_mode: ScreenShareMode,
     pub(crate) screen_share_audio: bool,
     pub(crate) screen_audio_target: ScreenAudioTarget,
-    pub(crate) screen_audio_dropdown_open: bool,
     pub(crate) screen_sources: Vec<CaptureSourceInfo>,
     pub(crate) selected_screen_source_id: Option<u64>,
     pub(crate) audio_apps: Vec<AudioAppInfo>,
@@ -653,6 +649,7 @@ impl SeikaApp {
             editing_profile: false,
             frame,
             fold: motion::FoldUi::default(),
+            menus: Default::default(),
             phone: Default::default(),
             activity: Default::default(),
             hardware: Default::default(),
@@ -690,8 +687,6 @@ impl SeikaApp {
             resizing_call_stage: false,
             call_stage_resize_start_y: 0.0,
             call_stage_resize_start_h: call_stage_height,
-            call_popover: None,
-            modal_screen_dropdown: None,
             app_icon_image,
             my_avatar_image: None,
             bot_avatars: HashMap::new(),
@@ -730,10 +725,8 @@ impl SeikaApp {
             status_banner: None,
             error_banner: None,
             active_modal: None,
-            plus_menu_open: false,
             search_open: false,
             settings_tab: SettingsTab::General,
-            open_settings_dropdown: None,
             accent_hex_input: String::new(),
             bubble_out_hex_input: String::new(),
             bubble_in_hex_input: String::new(),
@@ -816,7 +809,6 @@ impl SeikaApp {
             screen_share_mode: ScreenShareMode::Screen,
             screen_share_audio: true,
             screen_audio_target: ScreenAudioTarget::Auto,
-            screen_audio_dropdown_open: false,
             screen_sources: Vec::new(),
             selected_screen_source_id: None,
             audio_apps: Vec::new(),
@@ -1870,7 +1862,7 @@ impl SeikaApp {
 
     pub(crate) fn set_call_expanded(&mut self, expanded: bool) {
         self.call_fullscreen = expanded;
-        self.call_popover = None;
+        self.menus.call.close();
     }
 
     pub(crate) fn expanded_chat(&self) -> bool {
@@ -1900,10 +1892,10 @@ impl SeikaApp {
                 self.leave_active_call();
             }
         }
-        if let Some(CallPopover::StreamVolume(id)) = self.call_popover
+        if let Some(CallPopover::StreamVolume(id)) = self.menus.call.active()
             && !self.video_tiles.contains_key(&format!("{id}:screen"))
         {
-            self.call_popover = None;
+            self.menus.call.close();
             self.dragging_slider = None;
             self.slider_bounds
                 .borrow_mut()
@@ -2023,7 +2015,7 @@ impl SeikaApp {
         };
         self.dragging_field = None;
         self.dragging_slider = None;
-        self.call_popover = None;
+        self.menus.call.close();
     }
 
     pub(crate) fn set_voice_level(&mut self, percent: u16) {
@@ -2137,7 +2129,7 @@ impl SeikaApp {
     ) {
         self.dragging_slider = Some(kind);
         self.dragging_field = None;
-        self.open_settings_dropdown = None;
+        self.menus.settings.close();
         self.update_slider_from_pos(kind, ev.position);
         cx.stop_propagation();
         cx.notify();
@@ -2147,8 +2139,8 @@ impl SeikaApp {
         self.logo_clicks = 0;
         self.active_field = ActiveField::None;
         self.reset_numbers();
-        self.plus_menu_open = false;
-        self.open_settings_dropdown = None;
+        self.menus.create.close();
+        self.menus.settings.close();
         self.color_picker_target = None;
         self.dragging_color = None;
         self.accent_hex_input = format_hex_rgb(pal.accent_hex);
@@ -2165,7 +2157,7 @@ impl SeikaApp {
         self.color_picker_s = s;
         self.color_picker_v = v;
         self.color_picker_hex_input = format_hex_rgb(current_hex);
-        self.open_settings_dropdown = None;
+        self.menus.settings.close();
         self.rebuild_color_picker_sv_image();
         if self.color_picker_hue_image.is_none() {
             self.color_picker_hue_image = build_hue_bar_image();
@@ -2436,7 +2428,7 @@ impl SeikaApp {
             && self.chat_unobstructed()
             && self.selected_chat_id.is_some()
             && !self.search_open
-            && !self.plus_menu_open
+            && self.menus.create.active().is_none()
             && self.pending_confirm.is_none()
     }
 
@@ -2479,10 +2471,21 @@ impl SeikaApp {
             cx.notify();
             return;
         }
-        if self.chat.popup.is_some() && key == "escape" {
-            self.chat.popup = None;
-            cx.notify();
-            return;
+        if key == "escape" {
+            let closed = if self.prefs.focused {
+                self.menus.settings.close() | self.menus.devices.close()
+            } else {
+                self.menus.message.close()
+                    | self.menus.devices.close()
+                    | self.menus.audio.close()
+                    | self.menus.sharing.close()
+                    | self.menus.call.close()
+            };
+            if closed {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
         }
         if ctrl
             && matches!(key, "k" | "л")
@@ -2626,8 +2629,8 @@ impl SeikaApp {
                     } else {
                         self.exit_settings_page();
                     }
-                } else if self.fold.chat_context_menu.is_some() {
-                    self.fold.close_chat_menu();
+                } else if self.menus.chat.active().is_some() {
+                    self.menus.close_chat();
                 } else if self.active_modal.is_none()
                     && self.fold.dialog.is_none()
                     && (self.chat.draft.edit.is_some() || self.chat.draft.reply.is_some())
@@ -2645,15 +2648,15 @@ impl SeikaApp {
                     self.back_to_directory();
                 } else if self.fold.dialog.is_some() {
                     self.close_directory();
-                } else if self.fold.composer_plus_menu {
-                    self.fold.composer_plus_menu = false;
-                } else if self.fold.emoji_picker {
-                    self.fold.emoji_picker = false;
+                } else if self.menus.attachments.active().is_some() {
+                    self.menus.attachments.close();
+                } else if self.menus.emoji.active().is_some() {
+                    self.menus.emoji.close();
                     if self.active_field == ActiveField::EmojiSearch {
                         self.select_field_end(ActiveField::MessageDraft);
                     }
-                } else if self.fold.select_mute_menu {
-                    self.fold.select_mute_menu = false;
+                } else if self.menus.multi_mute.active().is_some() {
+                    self.menus.multi_mute.close();
                 } else if !self.fold.selected_chats.is_empty() {
                     self.fold.selected_chats.clear();
                 } else if self.fold.message_search_open {
@@ -2661,15 +2664,13 @@ impl SeikaApp {
                 } else if self.search_open {
                     self.fold.search_pull.reset();
                     self.close_chat_search();
-                } else if self.call_popover.is_some() {
-                    self.call_popover = None;
                 } else {
                     self.active_field = ActiveField::None;
                     self.dragging_field = None;
                     self.dragging_slider = None;
                     self.finish_sidebar_drag();
                     self.resizing_call_stage = false;
-                    self.plus_menu_open = false;
+                    self.menus.create.close();
                     self.close_modal();
                 }
                 cx.notify();
@@ -3458,10 +3459,11 @@ impl SeikaApp {
         if self.fold.dialog.is_some() {
             self.close_directory();
         }
-        self.fold.composer_plus_menu = false;
-        self.fold.emoji_picker = false;
+        self.menus.attachments.clear();
+        self.menus.emoji.clear();
         self.fold.emoji_search.clear();
-        self.fold.chat_context_menu = None;
+        self.menus.chat.clear();
+        self.menus.mute.clear();
         self.close_message_search();
         self.fold.msg_search_reveal.snap(0.0);
         self.fold.messages_bounce.reset();
@@ -3490,16 +3492,16 @@ impl SeikaApp {
             self.previews.trim(96, &mut self.retired_images);
             self.fold.trigger_chat_slide();
         }
-        self.hardware.menu = None;
+        self.menus.devices.close();
         self.hardware.hold = None;
         self.selected_chat_id = Some(chat_id);
         self.missed_calls.remove(&chat_id);
         if self.active_modal.is_some() {
             self.finish_modal();
         }
-        self.plus_menu_open = false;
-        self.open_settings_dropdown = None;
-        self.call_popover = None;
+        self.menus.create.close();
+        self.menus.settings.close();
+        self.menus.call.close();
         self.show_owner_leave_prompt = false;
         self.activity.read = None;
         self.refresh_selected_chat();
@@ -3608,8 +3610,8 @@ impl SeikaApp {
 
     pub(crate) fn open_user_profile_modal(&mut self) {
         self.editing_profile = false;
-        self.plus_menu_open = false;
-        self.open_settings_dropdown = None;
+        self.menus.create.close();
+        self.menus.settings.close();
         self.editing_inline = None;
         self.inline_info_open = false;
         self.avatar_hovered = false;
@@ -4040,7 +4042,7 @@ impl SeikaApp {
         self.modal_motion = Default::default();
         self.confirm_motion = Default::default();
         self.confirm_accepted = false;
-        self.hardware.menu = None;
+        self.menus.devices.close();
         self.hardware.hold = None;
 
         if matches!(
@@ -4058,9 +4060,9 @@ impl SeikaApp {
             self.active_field = ActiveField::None;
         }
         self.active_modal = None;
-        self.open_settings_dropdown = None;
-        self.screen_audio_dropdown_open = false;
-        self.modal_screen_dropdown = None;
+        self.menus.settings.close();
+        self.menus.audio.close();
+        self.menus.sharing.close();
         self.color_picker_target = None;
         self.dragging_color = None;
         self.editing_inline = None;
@@ -4078,8 +4080,8 @@ impl SeikaApp {
     }
 
     pub(crate) fn open_create_bot_modal(&mut self) {
-        self.plus_menu_open = false;
-        self.open_settings_dropdown = None;
+        self.menus.create.close();
+        self.menus.settings.close();
         self.last_created_bot_token = None;
         self.last_created_bot_webhook = None;
         self.new_bot_name.clear();
@@ -4179,8 +4181,8 @@ impl SeikaApp {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.plus_menu_open = false;
-        self.open_settings_dropdown = None;
+        self.menus.create.close();
+        self.menus.settings.close();
         self.editing_inline = None;
         self.inline_info_open = false;
         self.avatar_hovered = false;
@@ -4595,7 +4597,7 @@ impl SeikaApp {
 
     fn disconnect_call(&mut self, play_sound: bool) -> Vec<tokio::task::JoinHandle<()>> {
         let mut tasks = Vec::new();
-        self.hardware.menu = None;
+        self.menus.devices.close();
         self.hardware.hold = None;
         if play_sound && (self.active_call.is_some() || self.phone.pending.is_some()) {
             sound_cues::play(Cue::Hangup);
@@ -4630,7 +4632,7 @@ impl SeikaApp {
         self.call_snapshot_shared = None;
         self.call_frames_shared = None;
         self.solo_call_since = None;
-        self.call_popover = None;
+        self.menus.call.close();
         self.call_fullscreen = false;
         self.pip_close_req.store(true, Ordering::Relaxed);
         self.pip_close_req = Arc::new(AtomicBool::new(false));
@@ -4696,10 +4698,10 @@ impl SeikaApp {
     }
 
     pub(crate) fn open_screen_share_modal(&mut self) {
-        self.plus_menu_open = false;
-        self.screen_audio_dropdown_open = false;
-        self.call_popover = None;
-        self.modal_screen_dropdown = None;
+        self.menus.create.close();
+        self.menus.audio.close();
+        self.menus.call.close();
+        self.menus.sharing.close();
         self.show_modal(ActiveModal::ScreenShare);
         self.refresh_screen_share_sources();
     }
@@ -4708,7 +4710,7 @@ impl SeikaApp {
         if self.screen_share_mode != mode {
             self.screen_share_mode = mode;
             self.selected_screen_source_id = None;
-            self.screen_audio_dropdown_open = false;
+            self.menus.audio.close();
             if mode == ScreenShareMode::Screen {
                 self.screen_audio_target = ScreenAudioTarget::System;
             } else {
@@ -4767,7 +4769,7 @@ impl SeikaApp {
 
     pub(crate) fn stop_screen_sharing_now(&mut self) {
         if let Some(session_arc) = self.live_session.clone() {
-            self.call_popover = None;
+            self.menus.call.close();
             self.rt.spawn(async move {
                 let mut guard = session_arc.lock().await;
                 if let Some(session) = guard.as_mut() {
@@ -4813,17 +4815,18 @@ impl SeikaApp {
         self.dismiss_settings();
         let running = self.fold.anim_loop_running;
         self.fold = motion::FoldUi::default();
+        self.menus = Default::default();
         self.fold.anim_loop_running = running;
         self.session = None;
         self.token_refreshed_at = None;
         self.challenge = None;
         self.finish_modal();
-        self.plus_menu_open = false;
+        self.menus.create.close();
         self.search_open = false;
         self.dragging_slider = None;
         self.sidebar_drag = None;
         self.resizing_call_stage = false;
-        self.call_popover = None;
+        self.menus.call.close();
         self.ringtone = None;
         self.incoming_call = None;
         self.missed_calls.clear();
@@ -5040,7 +5043,7 @@ impl SeikaApp {
                     if app.active_field != ActiveField::MessageDraft {
                         app.select_field_end(ActiveField::MessageDraft);
                     }
-                    app.chat.popup = Some(chat::Popup::Paste(ev.position));
+                    app.menus.message.show(chat::Popup::Paste(ev.position));
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -5319,6 +5322,7 @@ impl SeikaApp {
             && !self.blur_chat()
             && self.fold.message_search.trim().is_empty();
         self.fold.animating()
+            || self.menus.animating()
             || self.prefs.popup.animating()
             || self.modal_motion.animating()
             || self.confirm_motion.animating()
@@ -5331,7 +5335,9 @@ impl SeikaApp {
 
     fn step_animations(&mut self, cx: &mut Context<Self>) -> bool {
         let scrolling = self.fold.messages_bounce.scrolling();
-        let mut dirty = self.fold.step_all(&self.messages_scroll_handle);
+        let mut dirty = self
+            .fold
+            .step_all(&self.messages_scroll_handle, &mut self.menus);
         if self.prefs.popup.animating() {
             if self.prefs.popup.finished_closing() {
                 self.remove_settings_window(cx);

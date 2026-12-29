@@ -81,9 +81,9 @@ impl SeikaApp {
 
     fn panel_size(&self, client: bool) -> gpui::Size<Pixels> {
         let extra = if self.phone.panel_focused
-            && (self.hardware.menu.is_some()
+            && (self.menus.devices.visible().is_some()
                 || matches!(
-                    self.call_popover,
+                    self.menus.call.visible(),
                     Some(CallPopover::Resolution | CallPopover::Fps)
                 )) {
             232.
@@ -220,8 +220,9 @@ impl SeikaApp {
             return;
         }
         self.phone.panel_focused = active;
-        self.call_popover = None;
-        self.hardware.menu = None;
+        // An outgoing popup belongs to the old window, not the newly focused one.
+        self.menus.call.clear();
+        self.menus.devices.clear();
         self.hardware.hold = None;
         self.stop_hold = None;
         self.dragging_slider = None;
@@ -235,7 +236,7 @@ impl SeikaApp {
         if !self.phone.panel_focused {
             return None;
         }
-        let (kind, level, label) = match self.call_popover? {
+        let (kind, level, label) = match self.menus.call.visible()? {
             CallPopover::Volume => (
                 SliderKind::CallVolume,
                 self.audio.call_volume_percent.min(200),
@@ -252,6 +253,9 @@ impl SeikaApp {
             gpui::deferred(
                 div()
                     .id("panel-volume")
+                    .relative()
+                    .top(self.menus.call.shift())
+                    .map(|slider| self.menus.call.paint(slider))
                     .aria_label(format!("{} {level}%", self.i18n.t(label)))
                     // Let the panel receive moves and releases while dragging over the rail.
                     .flex()
@@ -394,6 +398,9 @@ impl Render for CallWindow {
         self.last_draw = Instant::now();
         self.frame.prepare(window, cx);
         let Ok(Some(panel)) = self.owner.update(cx, |app, cx| {
+            if app.menus.animating() {
+                app.ensure_anim_loop(cx);
+            }
             let call = app.active_call.as_ref()?;
             if app.phone.connection != Some(self.connection) {
                 return None;
@@ -433,8 +440,8 @@ impl Render for CallWindow {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|app, _, _, cx| {
-                        app.hardware.menu = None;
-                        app.call_popover = None;
+                        app.menus.devices.close();
+                        app.menus.call.close();
                         cx.notify();
                     }),
                 )

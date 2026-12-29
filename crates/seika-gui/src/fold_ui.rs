@@ -1,9 +1,26 @@
 use super::*;
 use crate::app::chat::DraftShare;
-use crate::app::motion::{CreatePane, SearchAction};
-use gpui::{Div, ScrollDelta, ScrollEvent, rgba};
+use crate::app::motion::{CreatePane, Menu, SearchAction};
+use gpui::{Div, Pixels, ScrollDelta, ScrollEvent, rgba};
 use seika_core::models::ShareCard;
+use std::rc::Rc;
 use uuid::Uuid;
+
+// Measure the actual row height so translated or wrapped choices unfold without moving the list abruptly.
+fn reveal_rows(menu: &Menu, content: Div, height: Rc<std::cell::Cell<Pixels>>) -> Div {
+    let rows = div()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .when(menu.animating(), |d| d.h(height.get() * menu.reveal()))
+        .on_children_prepainted(move |children, _, _| {
+            if let Some(bounds) = children.first() {
+                height.set(bounds.size.height);
+            }
+        })
+        .child(content.flex_shrink_0().relative().top(-menu.shift()));
+    menu.paint(rows)
+}
 
 fn notification_icon(muted: bool, color: gpui::Rgba) -> impl IntoElement {
     if muted {
@@ -52,14 +69,14 @@ impl SeikaApp {
         if self.active_modal == Some(ActiveModal::PeerProfile) {
             self.close_modal();
         }
-        self.plus_menu_open = false;
+        self.menus.create.close();
         self.fold.selected_chats.clear();
-        self.fold.chat_context_menu = None;
+        self.menus.close_chat();
         self.fold.show_dialog(FoldDialog::Directory);
         self.fold.directory_tab = 0;
         self.fold.directory_scroll.set_offset(point(px(0.), px(0.)));
-        self.fold.emoji_picker = false;
-        self.fold.composer_plus_menu = false;
+        self.menus.emoji.close();
+        self.menus.attachments.close();
         self.active_field = ActiveField::None;
         self.fold.directory_search.clear();
         self.fold.search_pull.reset();
@@ -204,7 +221,7 @@ impl SeikaApp {
             self.fold.selected_chats.push(id);
         }
         if self.fold.selected_chats.is_empty() {
-            self.fold.select_mute_menu = false;
+            self.menus.multi_mute.close();
         }
     }
 
@@ -229,7 +246,7 @@ impl SeikaApp {
     }
 
     pub(crate) fn apply_chat_action(&mut self, ids: Vec<Uuid>, action: &str, seconds: Option<i64>) {
-        self.fold.close_chat_menu();
+        self.menus.close_chat();
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -265,7 +282,7 @@ impl SeikaApp {
                 }
                 if app.fold.selected_chats == selected {
                     app.fold.selected_chats.clear();
-                    app.fold.select_mute_menu = false;
+                    app.menus.multi_mute.close();
                 }
                 app.refresh_workspace();
             },
@@ -643,7 +660,7 @@ impl SeikaApp {
                             pal,
                             cx.listener(|this, _, _, cx| {
                                 this.fold.selected_chats.clear();
-                                this.fold.select_mute_menu = false;
+                                this.menus.multi_mute.close();
                                 cx.notify();
                             }),
                         ))
@@ -678,7 +695,7 @@ impl SeikaApp {
                                 if all_muted {
                                     this.apply_chat_action(ids_mute.clone(), "mute", Some(0));
                                 } else {
-                                    this.fold.select_mute_menu = !this.fold.select_mute_menu;
+                                    this.menus.multi_mute.toggle(());
                                 }
                                 cx.notify();
                             }))
@@ -731,7 +748,7 @@ impl SeikaApp {
                     ),
             );
 
-        if self.fold.select_mute_menu {
+        if self.menus.multi_mute.visible().is_some() {
             let mut row = div().flex().flex_wrap().gap(px(4.0)).pt(px(2.0));
             for (code, secs) in [(344_u32, 3600_i64), (345, 28800), (346, 86400), (347, -1)] {
                 let target_ids = self.fold.selected_chats.clone();
@@ -749,13 +766,18 @@ impl SeikaApp {
                         .text_size(px(pal.metrics.get(Metric::SmallButton)))
                         .text_color(pal.text)
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.menus.multi_mute.close();
                             this.apply_chat_action(target_ids.clone(), "mute", Some(secs));
                             cx.notify();
                         }))
                         .child(self.i18n.t(code).to_string()),
                 );
             }
-            header = header.child(row);
+            header = header.child(reveal_rows(
+                &self.menus.multi_mute,
+                row,
+                self.menus.multi_mute_height.clone(),
+            ));
         }
         header
     }
@@ -1472,7 +1494,7 @@ impl SeikaApp {
     }
 
     pub(super) fn render_chat_context_menu(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
-        let Some((pos, chat_id, mute_sub)) = self.fold.chat_context_menu else {
+        let Some((pos, chat_id)) = self.menus.chat.visible() else {
             return div();
         };
         let muted = self
@@ -1480,11 +1502,9 @@ impl SeikaApp {
             .iter()
             .find(|c| c.id == chat_id)
             .is_some_and(ChatSummary::muted);
-        let reveal = self.fold.menu_reveal();
-        let pos = pos - point(px(0.), px(6. * (1. - reveal)));
+        let pos = pos - point(px(0.), self.menus.chat.shift());
         let mut menu = div()
             .id("chat-row-context-menu")
-            .opacity(reveal)
             .occlude()
             .min_w(px(214.0))
             .bg(pal.surface)
@@ -1511,7 +1531,7 @@ impl SeikaApp {
                     .gap(px(8.0))
                     .text_color(pal.text)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.fold.close_chat_menu();
+                        this.menus.close_chat();
                         this.toggle_selected_chat(chat_id);
                         cx.notify();
                     }))
@@ -1533,8 +1553,8 @@ impl SeikaApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if muted {
                             this.apply_chat_action(vec![chat_id], "mute", Some(0));
-                        } else if let Some((p, id, sub)) = this.fold.chat_context_menu {
-                            this.fold.chat_context_menu = Some((p, id, !sub));
+                        } else {
+                            this.menus.mute.toggle(());
                         }
                         cx.notify();
                     }))
@@ -1542,9 +1562,10 @@ impl SeikaApp {
                     .child(self.i18n.t(if muted { 343 } else { 342 }).to_string()),
             );
 
-        if mute_sub && !muted {
+        if self.menus.mute.visible().is_some() && !muted {
+            let mut durations = div().flex().flex_col().gap(px(2.));
             for (code, secs) in [(344_u32, 3600_i64), (345, 28800), (346, 86400), (347, -1)] {
-                menu = menu.child(
+                durations = durations.child(
                     div()
                         .id(("ctx-mute-dur", code as usize))
                         .pl(px(34.0))
@@ -1561,6 +1582,11 @@ impl SeikaApp {
                         .child(self.i18n.t(code).to_string()),
                 );
             }
+            menu = menu.child(reveal_rows(
+                &self.menus.mute,
+                durations,
+                self.menus.mute_height.clone(),
+            ));
         }
 
         menu = menu
@@ -1596,7 +1622,7 @@ impl SeikaApp {
                     .gap(px(8.0))
                     .text_color(pal.danger)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.fold.close_chat_menu();
+                        this.menus.close_chat();
                         if this.validate_delete_chats(&[chat_id]) {
                             this.fold.selected_chats = vec![chat_id];
                             this.fold.show_dialog(FoldDialog::DeleteChats);
@@ -1610,27 +1636,32 @@ impl SeikaApp {
         div()
             .absolute()
             .inset_0()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.fold.close_chat_menu();
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, _, cx| {
-                    this.fold.close_chat_menu();
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(gpui::anchored().position(pos).snap_to_window().child(menu))
-            .when(self.fold.menu_closing, |layer| {
-                layer.child(div().absolute().inset_0().occlude())
+            .when(self.menus.chat.active().is_some(), |layer| {
+                layer
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.menus.close_chat();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.menus.close_chat();
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
             })
+            .child(
+                gpui::anchored()
+                    .position(pos)
+                    .snap_to_window()
+                    .child(self.menus.chat.paint(menu)),
+            )
     }
 
     pub(super) fn render_select_delete_confirm(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
@@ -1762,7 +1793,7 @@ impl SeikaApp {
             menu = menu.child(
                 row("plus-share-group", chat_icon!("users", 21., pal.tint), 80).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.fold.composer_plus_menu = false;
+                        this.menus.attachments.close();
                         this.fold.show_dialog(FoldDialog::ShareGroup);
                         cx.notify();
                     }),
@@ -1773,7 +1804,7 @@ impl SeikaApp {
             menu = menu.child(
                 row("plus-share-bot", chat_icon!("bot", 21., pal.tint), 81).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.fold.composer_plus_menu = false;
+                        this.menus.attachments.close();
                         this.fold.show_dialog(FoldDialog::ShareBot);
                         cx.notify();
                     },
@@ -1783,13 +1814,18 @@ impl SeikaApp {
         menu = menu.child(
             row("plus-share-file", chat_icon!("file", 21., pal.tint), 351).on_click(cx.listener(
                 |this, _, _, cx| {
-                    this.fold.composer_plus_menu = false;
+                    this.menus.attachments.close();
                     this.pick_files();
                     cx.notify();
                 },
             )),
         );
-        div().absolute().bottom(px(72.)).left(px(14.)).child(menu)
+        let motion = &self.menus.attachments;
+        div()
+            .absolute()
+            .bottom(px(72.) - motion.shift())
+            .left(px(14.))
+            .child(motion.paint(menu))
     }
 
     pub(super) fn render_emoji_picker(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
@@ -1944,7 +1980,7 @@ impl SeikaApp {
                             .justify_center()
                             .text_color(pal.muted)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.fold.emoji_picker = false;
+                                this.menus.emoji.close();
                                 if this.active_field == ActiveField::EmojiSearch {
                                     this.select_field_end(ActiveField::MessageDraft);
                                 }
@@ -1973,9 +2009,9 @@ impl SeikaApp {
 
         div()
             .absolute()
-            .bottom(px(58.0))
+            .bottom(px(58.0) - self.menus.emoji.shift())
             .right(px(14.0))
-            .child(panel)
+            .child(self.menus.emoji.paint(panel))
     }
 
     pub(super) fn render_share_picker_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Div {

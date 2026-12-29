@@ -131,6 +131,7 @@ fn persist(path: &Path, state: &Saved) -> io::Result<()> {
     tmp.persist(path)?;
     Ok(())
 }
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Popup {
     Paste(Point<Pixels>),
     Message(Point<Pixels>, Uuid),
@@ -268,7 +269,6 @@ pub(crate) struct ChatUi {
     history_error: RetryNotice,
     pub voice: super::voice::State,
     pub waves: super::voice::Waves,
-    pub popup: Option<Popup>,
     pub gallery: Option<Gallery>,
     pub draft: Draft,
     pub dir: PathBuf,
@@ -425,6 +425,7 @@ impl SeikaApp {
             self.selected_chat_id = None;
             self.messages.clear();
             self.message_draft.clear();
+            self.menus.message.clear();
             self.chat = ChatUi {
                 pending: std::mem::take(&mut self.chat.pending),
                 ..Default::default()
@@ -449,6 +450,7 @@ impl SeikaApp {
     pub(super) fn open_chat_state(&mut self, id: Uuid) {
         self.close_photo();
         let pending = std::mem::take(&mut self.chat.pending);
+        self.menus.message.clear();
         self.chat = ChatUi {
             pending,
             ..Default::default()
@@ -513,7 +515,7 @@ impl SeikaApp {
         }
     }
     pub(crate) fn paste(&mut self, cx: &mut Context<Self>) {
-        self.chat.popup = None;
+        self.menus.message.close();
         self.ensure_composer_focused_for_typing();
         let item = cx.read_from_clipboard();
         if self.active_field == ActiveField::MessageDraft
@@ -852,7 +854,7 @@ impl SeikaApp {
                 self.save_chat();
             }
             self.chat.clear_selection();
-            self.chat.popup = None;
+            self.menus.message.clear();
             if self.chat.draft.edit == Some(id) || self.chat.draft.reply == Some(id) {
                 self.cancel_context();
             }

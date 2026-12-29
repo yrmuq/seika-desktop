@@ -52,11 +52,12 @@ impl SeikaApp {
             .absolute()
             .map(|d| {
                 if compact {
-                    d.top(px(super::call_window::TOOLBAR
-                        + 4.
-                        + self.panel_presets_height()))
+                    d.top(
+                        px(super::call_window::TOOLBAR + 4. + self.panel_presets_height())
+                            - self.menus.devices.shift(),
+                    )
                 } else {
-                    d.bottom(px(48.))
+                    d.bottom(px(48.) - self.menus.devices.shift())
                 }
             })
             .left(px(-116.))
@@ -71,6 +72,7 @@ impl SeikaApp {
                         .child(
                             div()
                                 .id("stage-devices")
+                                .map(|list| self.menus.devices.paint(list))
                                 .occlude()
                                 .w(px(272.))
                                 .max_h(px(220.))
@@ -95,7 +97,7 @@ impl SeikaApp {
             .find(|(id, _)| id == self.picked(kind))
             .map(|(_, n)| n)
             .unwrap_or_else(|| self.i18n.t(260).to_string());
-        let open = self.hardware.menu == Some(kind);
+        let open = self.menus.devices.visible() == Some(kind);
         let width = (self.metrics.get(Metric::SettingsWidth) / 2. - 28.).clamp(240., 440.);
         let picker = div()
             .relative()
@@ -118,12 +120,17 @@ impl SeikaApp {
                     .child("⌄")
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.hardware.menu = (!open).then_some(kind);
+                        this.menus.settings.close();
+                        this.menus.devices.toggle(kind);
                         cx.notify();
                     })),
             )
             .when(open, |d| {
-                d.child(dropdown(self.device_list(kind, pal, cx), width))
+                d.child(dropdown(
+                    &self.menus.devices,
+                    self.device_list(kind, pal, cx),
+                    width,
+                ))
             });
         render_settings_row(self.i18n.t(label).into(), picker, pal)
     }

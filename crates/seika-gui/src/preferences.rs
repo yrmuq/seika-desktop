@@ -149,7 +149,7 @@ impl Render for SettingsView {
                 window.resize(size);
             }
             app.prefs.width = f32::from(window.viewport_size().width) - 32.;
-            if app.prefs.popup.animating() {
+            if app.prefs.popup.animating() || app.menus.animating() {
                 app.ensure_anim_loop(cx);
             }
             Some(app.surface(window, true, cx).into_any_element())
@@ -309,8 +309,8 @@ impl SeikaApp {
                                 if !app.prefs.focused {
                                     app.prefs.repeat = None;
                                     app.prefs.drag = None;
-                                    app.open_settings_dropdown = None;
-                                    app.hardware.menu = None;
+                                    app.menus.settings.close();
+                                    app.menus.devices.close();
                                 }
                                 if !app.prefs.focused || !adding {
                                     app.active_field = ActiveField::None;
@@ -373,8 +373,8 @@ impl SeikaApp {
         self.dragging_slider = None;
         self.dragging_color = None;
         self.color_picker_target = None;
-        self.open_settings_dropdown = None;
-        self.hardware.menu = None;
+        self.menus.settings.close();
+        self.menus.devices.close();
         self.hardware.editing = false;
         self.hardware.testing = false;
         self.mic_test = None;
@@ -397,8 +397,8 @@ impl SeikaApp {
         self.prefs.drag = None;
         self.prefs.repeat = None;
         self.prefs.resizing = false;
-        self.open_settings_dropdown = None;
-        self.hardware.menu = None;
+        self.menus.settings.close();
+        self.menus.devices.close();
         if self.color_picker_target.is_some() {
             self.close_color_picker();
         }

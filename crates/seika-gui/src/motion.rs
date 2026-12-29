@@ -318,6 +318,151 @@ pub(crate) enum FoldDialog {
     DeleteChats,
 }
 
+// Keep the last menu available for painting until its exit finishes.
+pub(crate) struct Menu<T = ()> {
+    item: Option<T>,
+    progress: f32,
+    target: Option<T>,
+}
+
+impl<T> Default for Menu<T> {
+    fn default() -> Self {
+        Self {
+            item: None,
+            progress: 0.,
+            target: None,
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> Menu<T> {
+    pub fn show(&mut self, value: T) {
+        self.target = Some(value);
+        if self.progress == 0. {
+            self.item = self.target;
+        }
+    }
+
+    pub fn toggle(&mut self, value: T) {
+        if self.active() == Some(value) {
+            self.close();
+        } else {
+            self.show(value);
+        }
+    }
+
+    pub fn close(&mut self) -> bool {
+        self.target.take().is_some()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn visible(&self) -> Option<T> {
+        self.item
+    }
+
+    pub fn active(&self) -> Option<T> {
+        self.target
+    }
+
+    pub fn animating(&self) -> bool {
+        self.item.is_some() && (self.item != self.target || self.progress < 1.)
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        if !self.animating() {
+            return false;
+        }
+        if self.item != self.target {
+            self.progress = (self.progress - dt / 0.105).max(0.);
+            if self.progress == 0. {
+                // Switch at zero opacity, even when the target changed mid-fade.
+                self.item = self.target;
+            }
+        } else {
+            self.progress = (self.progress + dt / 0.145).min(1.);
+        }
+        true
+    }
+
+    pub fn reveal(&self) -> f32 {
+        let t = self.progress;
+        t * t * (3. - 2. * t)
+    }
+
+    pub fn shift(&self) -> Pixels {
+        px(6. * (1. - self.reveal()))
+    }
+
+    pub fn paint<E: gpui::Styled + gpui::InteractiveElement>(&self, surface: E) -> E {
+        let surface = surface.opacity(self.reveal());
+        if self.item != self.target {
+            // Ignore further clicks on outgoing items, including their children.
+            surface.capture_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        } else {
+            surface
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Menus {
+    pub chat: Menu<(Point<Pixels>, Uuid)>,
+    pub mute: Menu,
+    pub multi_mute: Menu,
+    pub mute_height: std::rc::Rc<std::cell::Cell<Pixels>>,
+    pub multi_mute_height: std::rc::Rc<std::cell::Cell<Pixels>>,
+    pub message: Menu<super::chat::Popup>,
+    pub attachments: Menu,
+    pub emoji: Menu,
+    pub create: Menu,
+    pub settings: Menu<super::SettingsDropdown>,
+    pub devices: Menu<super::hardware::Kind>,
+    pub call: Menu<super::CallPopover>,
+    pub sharing: Menu<super::CallPopover>,
+    pub audio: Menu,
+}
+
+impl Menus {
+    pub fn close_chat(&mut self) {
+        self.chat.close();
+        self.mute.close();
+    }
+
+    pub fn animating(&self) -> bool {
+        self.chat.animating()
+            || self.mute.animating()
+            || self.multi_mute.animating()
+            || self.message.animating()
+            || self.attachments.animating()
+            || self.emoji.animating()
+            || self.create.animating()
+            || self.settings.animating()
+            || self.devices.animating()
+            || self.call.animating()
+            || self.sharing.animating()
+            || self.audio.animating()
+    }
+
+    fn step(&mut self, dt: f32) -> bool {
+        let mut changed = self.chat.step(dt);
+        changed |= self.mute.step(dt);
+        changed |= self.multi_mute.step(dt);
+        changed |= self.message.step(dt);
+        changed |= self.attachments.step(dt);
+        changed |= self.emoji.step(dt);
+        changed |= self.create.step(dt);
+        changed |= self.settings.step(dt);
+        changed |= self.devices.step(dt);
+        changed |= self.call.step(dt);
+        changed |= self.sharing.step(dt);
+        changed |= self.audio.step(dt);
+        changed
+    }
+}
+
 pub(crate) struct FoldUi {
     pub category: &'static str,
     pub sidebar_scroll: ScrollHandle,
@@ -352,12 +497,6 @@ pub(crate) struct FoldUi {
     pub message_search_open: bool,
     pub message_search: String,
     pub selected_chats: Vec<Uuid>,
-    pub select_mute_menu: bool,
-    menu_progress: f32,
-    pub menu_closing: bool,
-    pub chat_context_menu: Option<(Point<Pixels>, Uuid, bool)>,
-    pub composer_plus_menu: bool,
-    pub emoji_picker: bool,
     pub emoji_category: usize,
     pub emoji_search: String,
     pub emoji_scroll: ScrollHandle,
@@ -401,12 +540,6 @@ impl Default for FoldUi {
             message_search_open: false,
             message_search: String::new(),
             selected_chats: Vec::new(),
-            select_mute_menu: false,
-            menu_progress: 0.,
-            menu_closing: false,
-            chat_context_menu: None,
-            composer_plus_menu: false,
-            emoji_picker: false,
             emoji_category: 0,
             emoji_search: String::new(),
             emoji_scroll: ScrollHandle::new(),
@@ -428,40 +561,8 @@ impl FoldUi {
         }
     }
 
-    pub fn open_chat_menu(&mut self, pos: Point<Pixels>, id: Uuid) {
-        self.chat_context_menu = Some((pos, id, false));
-        self.menu_progress = 0.;
-        self.menu_closing = false;
-    }
-
-    pub fn close_chat_menu(&mut self) {
-        self.menu_closing = self.chat_context_menu.is_some();
-    }
-
-    pub fn menu_reveal(&self) -> f32 {
-        let t = self.menu_progress;
-        t * t * (3. - 2. * t)
-    }
-
-    fn step_chat_menu(&mut self, dt: f32) -> bool {
-        if self.chat_context_menu.is_none() || (!self.menu_closing && self.menu_progress >= 1.) {
-            return false;
-        }
-        if self.menu_closing {
-            self.menu_progress = (self.menu_progress - dt / 0.105).max(0.);
-            if self.menu_progress == 0. {
-                self.chat_context_menu = None;
-                self.menu_closing = false;
-            }
-        } else {
-            self.menu_progress = (self.menu_progress + dt / 0.145).min(1.);
-        }
-        true
-    }
-
     pub fn animating(&self) -> bool {
         self.dialog_motion.animating()
-            || (self.chat_context_menu.is_some() && (self.menu_closing || self.menu_progress < 1.))
             || self.pill.active()
             || self.page_x.active_px()
             || self.dir_pill.active()
@@ -481,8 +582,8 @@ impl FoldUi {
         }
     }
 
-    pub fn step_all(&mut self, messages_scroll: &ScrollHandle) -> bool {
-        if !self.animating() {
+    pub fn step_all(&mut self, messages_scroll: &ScrollHandle, menus: &mut Menus) -> bool {
+        if !self.animating() && !menus.animating() {
             self.last_tick = None;
             return false;
         }
@@ -504,7 +605,7 @@ impl FoldUi {
             }
             changed = true;
         }
-        changed |= self.step_chat_menu(dt);
+        changed |= menus.step(dt);
         changed |= self.pill.step(dt, 320.0, 34.0);
         changed |= self.page_x.step_px(dt, 300.0, 34.0);
         changed |= self.dir_pill.step(dt, 320.0, 34.0);
@@ -518,7 +619,7 @@ impl FoldUi {
         changed |= self
             .directory_bounce
             .tick_handle(dt, &self.directory_scroll);
-        if !self.animating() {
+        if !self.animating() && !menus.animating() {
             self.last_tick = None;
         }
         changed
@@ -699,34 +800,120 @@ mod tests {
 
     #[test]
     fn chat_menu_fades_in_and_reverses_without_overshoot() {
-        let mut ui = FoldUi::default();
+        let mut ui = Menus::default();
         let id = Uuid::nil();
-        ui.open_chat_menu(point(px(10.), px(20.)), id);
+        ui.chat.show((point(px(10.), px(20.)), id));
         assert!(ui.animating());
-        let mut prev = ui.menu_reveal();
+        let mut prev = ui.chat.reveal();
         assert_eq!(prev, 0.);
         for _ in 0..10 {
-            ui.step_chat_menu(0.016);
-            let current = ui.menu_reveal();
+            ui.step(0.016);
+            let current = ui.chat.reveal();
             assert!(current >= prev && current <= 1.);
             prev = current;
         }
         assert_eq!(prev, 1.);
         assert!(!ui.animating());
-        ui.close_chat_menu();
-        assert!(ui.step_chat_menu(0.03));
-        assert!(ui.chat_context_menu.is_some());
-        assert!((0.0..1.0).contains(&ui.menu_reveal()));
-        ui.step_chat_menu(0.08);
-        assert!(ui.chat_context_menu.is_none());
+        ui.close_chat();
+        assert!(ui.step(0.03));
+        assert!(ui.chat.visible().is_some());
+        assert!((0.0..1.0).contains(&ui.chat.reveal()));
+        ui.step(0.08);
+        assert!(ui.chat.visible().is_none());
         assert!(!ui.animating());
-        ui.open_chat_menu(Point::default(), id);
-        ui.step_chat_menu(0.04);
-        let half_open = ui.menu_reveal();
-        ui.close_chat_menu();
-        assert_eq!(half_open, ui.menu_reveal());
-        ui.step_chat_menu(0.04);
-        assert!(ui.chat_context_menu.is_none());
+        ui.chat.show((Point::default(), id));
+        ui.step(0.04);
+        let half_open = ui.chat.reveal();
+        ui.close_chat();
+        assert_eq!(half_open, ui.chat.reveal());
+        ui.step(0.04);
+        assert!(ui.chat.visible().is_none());
+    }
+
+    #[test]
+    fn closing_menu_stops_accepting_actions_and_reopens_from_current_position() {
+        let mut menu = Menu::default();
+        menu.toggle(());
+        menu.step(0.1);
+        assert!(menu.close());
+        assert!(!menu.close());
+        assert_eq!(menu.visible(), Some(()));
+        assert_eq!(menu.active(), None);
+        menu.step(0.03);
+        let before = (menu.reveal(), menu.shift());
+        menu.toggle(());
+        assert_eq!((menu.reveal(), menu.shift()), before);
+        assert!(menu.step(0.02));
+        assert!(menu.reveal() > before.0);
+        menu.step(0.15);
+        assert_eq!(menu.shift(), px(0.));
+        assert!(!menu.animating());
+    }
+
+    #[test]
+    fn replacing_a_message_menu_fades_out_before_showing_the_latest_choice() {
+        use super::super::chat::Popup;
+        let mut menus = Menus::default();
+        let id = Uuid::nil();
+        let message = Popup::Message(Point::default(), id);
+        menus.message.show(message);
+        menus.step(0.15);
+        menus.message.show(Popup::Paste(Point::default()));
+        menus.step(0.04);
+        assert!(menus.message.visible() == Some(message));
+        assert!(menus.message.reveal() < 1.);
+        menus.message.show(Popup::Delete(id));
+        menus.step(0.07);
+        assert!(menus.message.visible() == Some(Popup::Delete(id)));
+        assert_eq!(menus.message.reveal(), 0.);
+        assert!(menus.animating());
+        menus.step(0.15);
+        assert!(!menus.animating());
+        menus.message.show(message);
+        menus.message.close();
+        menus.step(0.11);
+        assert!(menus.message.visible().is_none());
+        assert!(!menus.animating());
+    }
+
+    #[test]
+    fn open_menus_and_finished_exits_need_no_more_frames() {
+        use super::super::{CallPopover, SettingsDropdown, hardware::Kind};
+        let mut menus = Menus::default();
+        menus.mute.show(());
+        menus.multi_mute.show(());
+        menus.attachments.show(());
+        menus.emoji.show(());
+        menus.create.show(());
+        menus.settings.show(SettingsDropdown::Language);
+        menus.devices.show(Kind::Input);
+        menus.call.show(CallPopover::Volume);
+        menus.sharing.show(CallPopover::Fps);
+        menus.audio.show(());
+        assert!(menus.animating());
+        for _ in 0..16 {
+            menus.step(0.01);
+        }
+        assert!(!menus.animating());
+        assert!(!menus.step(0.01));
+        menus.close_chat();
+        menus.multi_mute.close();
+        menus.attachments.close();
+        menus.emoji.close();
+        menus.create.close();
+        menus.settings.close();
+        menus.devices.close();
+        menus.call.close();
+        menus.sharing.close();
+        menus.audio.close();
+        assert!(menus.animating());
+        for _ in 0..11 {
+            menus.step(0.01);
+        }
+        assert!(!menus.step(0.01));
+        assert!(!menus.animating());
+        assert!(menus.devices.visible().is_none());
+        assert!(menus.emoji.visible().is_none());
     }
 
     #[test]

@@ -39,26 +39,30 @@ fn message_actions(
 
 impl SeikaApp {
     pub(super) fn chat_popup(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
-        let layer = div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|app, _, _, cx| {
-                    app.chat.popup = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|app, _, _, cx| {
-                    app.chat.popup = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
+        let layer =
+            div()
+                .absolute()
+                .inset_0()
+                .when(self.menus.message.active().is_some(), |layer| {
+                    layer
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|app, _, _, cx| {
+                                app.menus.message.close();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|app, _, _, cx| {
+                                app.menus.message.close();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                });
         let mut menu = div()
             .occlude()
             .min_w(px(174.))
@@ -73,10 +77,10 @@ impl SeikaApp {
             .gap(px(2.))
             .text_size(px(pal.metrics.get(Metric::Menu)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let Some(popup) = self.chat.popup.as_ref() else {
+        let Some(popup) = self.menus.message.visible() else {
             return div();
         };
-        let (position, id, actions) = match *popup {
+        let (position, id, actions) = match popup {
             Popup::Paste(pos) => (pos, Uuid::nil(), vec![289]),
             Popup::Message(pos, id) => {
                 let Some(msg) = self.messages.iter().find(|m| m.id == id) else {
@@ -109,7 +113,7 @@ impl SeikaApp {
                             .cursor_pointer()
                             .child(self.i18n.t(code).to_owned())
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.chat.popup = None;
+                                app.menus.message.close();
                                 if code == 89 {
                                     app.confirm_delete(id);
                                 }
@@ -122,12 +126,16 @@ impl SeikaApp {
                     .items_center()
                     .justify_center()
                     .rounded_b(px(pal.window_radius))
-                    .bg(pal.modal_backdrop)
+                    .bg(pal.modal_backdrop.opacity(self.menus.message.reveal()))
                     .child(
-                        menu.p(px(20.))
-                            .gap(px(18.))
-                            .child(self.i18n.t(295).to_owned())
-                            .child(buttons),
+                        self.menus.message.paint(
+                            menu.relative()
+                                .top(-self.menus.message.shift())
+                                .p(px(20.))
+                                .gap(px(18.))
+                                .child(self.i18n.t(295).to_owned())
+                                .child(buttons),
+                        ),
                     );
             }
         };
@@ -143,7 +151,7 @@ impl SeikaApp {
                     .hover(|b| b.bg(pal.item_hover))
                     .child(self.i18n.t(code).to_owned())
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.chat.popup = None;
+                        app.menus.message.close();
                         match code {
                             289 => app.paste(cx),
                             290 | 292 => app.compose_for(id, code == 292),
@@ -161,7 +169,7 @@ impl SeikaApp {
                                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                                 }
                             }
-                            89 => app.chat.popup = Some(Popup::Delete(id)),
+                            89 => app.menus.message.show(Popup::Delete(id)),
                             _ => {}
                         }
                         cx.notify();
@@ -171,9 +179,9 @@ impl SeikaApp {
         }
         layer.child(
             gpui::anchored()
-                .position(position)
+                .position(position - point(px(0.), self.menus.message.shift()))
                 .snap_to_window()
-                .child(menu),
+                .child(self.menus.message.paint(menu)),
         )
     }
     pub(super) fn chat_tail(

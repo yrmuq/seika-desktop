@@ -20,6 +20,7 @@ pub(crate) struct WindowFrame {
     shown: bool,
     title: SharedString,
     pub(crate) client: bool,
+    pub(crate) pip_controls: motion::Menu,
     drag: Rc<std::cell::Cell<Option<Point<Pixels>>>>,
 }
 
@@ -76,6 +77,7 @@ impl WindowFrame {
             shown: false,
             title,
             client: false,
+            pip_controls: motion::Menu::default(),
             drag: Default::default(),
         }
     }
@@ -158,7 +160,7 @@ impl WindowFrame {
             let drag = self.drag.clone();
             let main = self.style == FrameStyle::Main;
             let overlay = self.style == FrameStyle::Call
-                || (self.style == FrameStyle::Pip && window.is_window_hovered());
+                || (self.style == FrameStyle::Pip && self.pip_controls.visible().is_some());
             let frame = div()
                 .relative()
                 .size_full()
@@ -334,9 +336,11 @@ impl WindowFrame {
                     .border_color(pal.divider)
                     .pr(px(6.)),
                 FrameStyle::Call => bar.absolute().top_0().left_0().h(px(40.)).pr(px(6.)),
-                FrameStyle::Pip => bar
+                FrameStyle::Pip => self
+                    .pip_controls
+                    .paint(bar)
                     .absolute()
-                    .top_0()
+                    .top(-self.pip_controls.shift())
                     .left_0()
                     .h(px(if small { 39. } else { 51. }))
                     .pr(px(if small { 5. } else { 10. })),
