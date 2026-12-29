@@ -7,5 +7,5 @@ test -s "$asset"
 
 expected=Seika
 if [ "${CHANNEL:-test}" = test ]; then expected="Seika dev"; fi
-APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --version | grep -Fq "$expected $(cat VERSION)"
+test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --version)" = "$expected $(cat VERSION)"
 APPIMAGE_EXTRACT_AND_RUN=1 "$asset" --check-media | jq -e '.presets | length == 4' >/dev/null

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 cd "$root"
 
 arch=${ARCH:-$(uname -m)}
@@ -22,8 +22,11 @@ fi
 
 export CC=clang
 export CXX=clang++
+LK_CUSTOM_WEBRTC=$(sh packaging/webrtc.sh)
+export LK_CUSTOM_WEBRTC
 
-export CHANNEL=${CHANNEL:-test}
+export CHANNEL="${CHANNEL:-test}"
+case "$CHANNEL" in test|stable) ;; *) exit 1 ;; esac
 id=io.github.yrmuq.Seika
 if [ "$CHANNEL" = test ]; then
     export SEIKA_DEV=1
@@ -45,6 +48,7 @@ for catalog in English Russian; do
     install -D -m 644 "languages/$catalog.ini" "$app_root/usr/share/seika/languages/$catalog.ini"
 done
 install -D -m 644 LICENSE "$notices/LICENSE"
+install -m 644 "$LK_CUSTOM_WEBRTC/LICENSE.md" "$notices/WebRTC-LICENSE.md"
 cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-unknown-linux-gnu |
     python3 packaging/collect-notices.py > "$notices/THIRD_PARTY_NOTICES"
 
@@ -56,8 +60,8 @@ done
 install -m 644 /usr/share/doc/libxkbcommon-x11-0/copyright "$notices/libxkbcommon-COPYRIGHT"
 install -m 644 /usr/share/doc/libxcb-xkb1/copyright "$notices/libxcb-COPYRIGHT"
 
-patchelf --set-rpath '$ORIGIN/../lib' "$binary"
-patchelf --set-rpath '$ORIGIN/xkb' "$xkb"
+patchelf --set-rpath "\$ORIGIN/../lib" "$binary"
+patchelf --set-rpath "\$ORIGIN/xkb" "$xkb"
 
 install -m 644 packaging/io.github.yrmuq.Seika.desktop "$app_root/$id.desktop"
 install -m 644 assets/io.github.yrmuq.Seika.png "$app_root/$id.png"
@@ -66,5 +70,5 @@ if [ "$CHANNEL" = test ]; then
 fi
 ln -s usr/bin/seika-desktop "$app_root/AppRun"
 
-export APP_NAME=${APP_NAME:-Seika}
+export APP_NAME="${APP_NAME:-Seika}"
 sh shared-ci/desktop/appimage.sh "$app_root"

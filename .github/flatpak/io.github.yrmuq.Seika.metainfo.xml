@@ -2,11 +2,11 @@
 <component type="desktop-application">
   <id>io.github.yrmuq.Seika</id>
   <name>Seika</name>
-  <summary>Native high-FPS voice, video, screen sharing and chat client</summary>
+  <summary>Chat, make calls and share your screen on a Seika server</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
   <description>
-    <p>Seika Desktop is a native GPU-accelerated Linux client built with Rust and GPUI for high-FPS screen sharing, high-bitrate Opus calls, direct and group chats, democratic group voting, and interactive webhook bots.</p>
+    <p>Seika Desktop connects to your Seika server for direct messages, group chats, voice notes and video calls. Share a window or your screen and watch another person's stream in picture-in-picture.</p>
   </description>
   <launchable type="desktop-id">io.github.yrmuq.Seika.desktop</launchable>
   <url type="homepage">https://github.com/yrmuq/seika-desktop</url>
@@ -14,4 +14,6 @@
     <name>yrmuq</name>
   </developer>
   <content_rating type="oars-1.1" />
+  <releases>
+  </releases>
 </component>

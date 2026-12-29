@@ -78,5 +78,6 @@
 
 ## Compatibility Workarounds
 
+- Keep the Linux WebRTC archive in sync with `webrtc-sys-build`. Cargo vendoring omits this native SDK, and Flatpak has no network access at compile time. Supply the verified SDK through `LK_CUSTOM_WEBRTC` until the crate bundles it.
 - For E2EE screen sharing, use hardware H.264 or software VP9. WebRTC a6e4448 encrypts the AV1 OBU headers needed by the RTP packetizer. Re-enable encrypted AV1 only after an SDK upgrade passes a two-client decode test.
 - Normalize H.264 Annex B start codes to four bytes before encryption. WebRTC rebuilds them at the receiver, so mixed lengths invalidate the authenticated header. Retain until both ends preserve the same bytes automatically.

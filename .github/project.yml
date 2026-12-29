@@ -1,17 +1,29 @@
 profile: desktop
+version_status: true
 name: Seika
 id: io.github.yrmuq.Seika
 ecosystem: cargo
 architectures: [x86_64]
 formats: [appimage, flatpak]
-versions: [VERSION, Cargo.toml, Cargo.lock]
+versions: [VERSION, Cargo.toml, Cargo.lock, .github/flatpak/io.github.yrmuq.Seika.metainfo.xml]
 inputs:
   - Cargo.toml
   - Cargo.lock
   - crates/seika-core/Cargo.toml
   - crates/seika-media/Cargo.toml
   - crates/seika-gui/Cargo.toml
+  - crates/seika-media/build.rs
+  - crates/seika-media/src/pw_capture.c
+  - assets/io.github.yrmuq.Seika.png
+  - assets/Lucide-LICENSE.txt
+  - assets/fonts/OFL.txt
+  - assets/fonts/OFL-Inter.txt
+  - assets/fonts/OFL-NotoColorEmoji.txt
+  - languages/English.ini
+  - languages/Russian.ini
+  - LICENSE
   - packaging/check.sh
+  - packaging/webrtc.sh
   - packaging/collect-notices.py
   - packaging/io.github.yrmuq.Seika.desktop
   - packaging/appimage/build.sh
@@ -36,6 +48,6 @@ desktop:
   manifest: .github/flatpak/io.github.yrmuq.Seika.yml
   remote: seika
   key: seika.gpg
-  key_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  key_sha256: "088e4f85864bd44ea9d19234ace45ef20c440ca6430c20aff7365ee294abcd4d"
   url: https://yrmuq.github.io/seika-desktop/
   config: io.github.yrmuq.Seika/config.json
