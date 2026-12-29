@@ -206,7 +206,7 @@ impl WindowFrame {
                             .inset_0()
                             .rounded(px(pal.window_radius))
                             .border_1()
-                            .border_color(pal.text.opacity(0.20)),
+                            .border_color(pal.outline),
                     )
                 })
                 .when(window.is_resizable() && !window.is_maximized(), |root| {

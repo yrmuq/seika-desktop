@@ -418,7 +418,7 @@ impl SeikaApp {
         chat: &ChatSummary,
         title: &str,
         side: f32,
-        online: bool,
+        presence_border: Option<gpui::Rgba>,
         pal: Palette,
     ) -> gpui::AnyElement {
         let me = self.session.as_ref().map(|session| session.user.id);
@@ -467,7 +467,7 @@ impl SeikaApp {
             } else {
                 render_avatar_circle(title, side, false, false, pal).into_any_element()
             })
-            .when(online, |el| {
+            .when_some(presence_border, |el, border| {
                 el.child(
                     div()
                         .absolute()
@@ -477,7 +477,7 @@ impl SeikaApp {
                         .rounded_full()
                         .bg(pal.success)
                         .border_2()
-                        .border_color(pal.sidebar),
+                        .border_color(border),
                 )
             })
             .into_any_element()
@@ -1014,7 +1014,7 @@ impl SeikaApp {
                     })
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_size(px(pal.metrics.get(Metric::ChatTime)))
-                    .text_color(pal.muted)
+                    .text_color(if selected { pal.tint } else { pal.muted })
                     .child(text),
             );
         }
@@ -1061,15 +1061,20 @@ impl SeikaApp {
         }
         let checked = self.fold.selected_chats.contains(&chat_id);
         let highlighted = selected || checked;
+        let row_bg = if highlighted { pal.soft } else { pal.sidebar };
         div()
             .id(SharedString::from(format!("chat-row-{chat_id}")))
             .min_h(px(pal.metrics.get(Metric::ChatRowHeight)))
             .flex_shrink_0()
             .border_l(px(3.))
-            .border_color(if highlighted { pal.tint } else { gpui::rgba(0) })
+            .border_color(if highlighted {
+                pal.selection_fill(pal.sidebar).0
+            } else {
+                gpui::rgba(0)
+            })
             .px(px(if self.sidebar_width < 280. { 10. } else { 20. }))
             .py(px(6.))
-            .bg(if highlighted { pal.soft } else { pal.sidebar })
+            .bg(row_bg)
             .hover(move |s| if highlighted { s } else { s.bg(pal.item_hover) })
             .cursor_pointer()
             .flex()
@@ -1101,7 +1106,7 @@ impl SeikaApp {
                         chat,
                         &title,
                         pal.metrics.get(Metric::ChatAvatar),
-                        online && !checked,
+                        (online && !checked).then_some(row_bg),
                         pal,
                     ))
                     .when(checked, |el| {
@@ -1360,7 +1365,7 @@ impl SeikaApp {
                         chat,
                         &self.chat_display_title(chat),
                         pal.metrics.get(Metric::CallAvatar),
-                        false,
+                        None,
                         pal,
                     ))
                     .child(
@@ -1597,7 +1602,7 @@ impl SeikaApp {
             chat,
             &title,
             pal.metrics.get(Metric::HeaderAvatar),
-            online,
+            online.then_some(pal.surface),
             pal,
         );
 
@@ -1631,11 +1636,7 @@ impl SeikaApp {
                                     .truncate()
                                     .text_size(px(pal.metrics.get(Metric::Status)))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(if online {
-                                        readable_tint(pal.success, pal.surface, pal.text)
-                                    } else {
-                                        pal.muted
-                                    })
+                                    .text_color(if online { pal.online } else { pal.muted })
                                     .child(subtitle),
                             )
                         }),
@@ -1817,7 +1818,7 @@ impl SeikaApp {
                 chat,
                 &title,
                 pal.metrics.get(Metric::HeaderAvatar),
-                false,
+                None,
                 pal,
             ))
             .child(
@@ -3208,7 +3209,7 @@ impl SeikaApp {
                 .child(feed);
         }
 
-        let msg_query = self.fold.message_search.trim().to_ascii_lowercase();
+        let msg_query = self.fold.message_search.trim();
         let bounce_y = self.fold.messages_bounce.bounce.value;
         if bounce_y.abs() > 0.1 {
             feed = feed.top(px(bounce_y));
@@ -3244,30 +3245,35 @@ impl SeikaApp {
         } else {
             None
         };
-        let visible = (blur && msg_query.is_empty() && !self.chat.restore)
-            .then(|| scroll.top_item().saturating_sub(1)..=scroll.bottom_item() + 1);
-        for (index, msg) in self.messages.iter().enumerate() {
-            if visible
-                .as_ref()
-                .is_some_and(|range| !range.contains(&index))
-                && let Some(bounds) = scroll.bounds_for_item(index)
-            {
-                previous_day = Some(msg.created_at.with_timezone(&Local).date_naive());
-                feed = feed.child(div().flex_shrink_0().h(bounds.size.height));
-                continue;
-            }
-            if !msg_query.is_empty()
-                && !msg.body.to_ascii_lowercase().contains(&msg_query)
-                && !msg
-                    .title
-                    .as_deref()
-                    .is_some_and(|t| t.to_ascii_lowercase().contains(&msg_query))
-                && !msg.shares.iter().any(|s| {
-                    s.name
-                        .as_deref()
-                        .is_some_and(|n| n.to_ascii_lowercase().contains(&msg_query))
-                })
-            {
+        let results = self.chat.matches(&self.messages, msg_query);
+        let total = results
+            .as_ref()
+            .map_or(self.messages.len(), |rows| rows.len());
+        let measured =
+            (total > 0 && scroll.children_count() == total && scroll.bounds().size.height > px(0.))
+                .then(|| (scroll.top_item(), scroll.bottom_item()));
+        let focus = if let Some(drag) = self.sidebar_drag {
+            Some(drag.top.map_or(total, |(row, _)| row))
+        } else if results.is_none() && !self.chat.animating && !self.fold.messages_bounce.active() {
+            Some(
+                self.reading_position()
+                    .map_or(total.saturating_sub(1), |(row, _)| row),
+            )
+        } else {
+            None
+        };
+        let visible = feed::rendered_rows(total, measured, focus, self.window_height);
+        for row_index in 0..total {
+            let index = results.as_ref().map_or(row_index, |rows| rows[row_index]);
+            let msg = &self.messages[index];
+            if !visible.contains(&row_index) {
+                if row_index + 1 == visible.start {
+                    previous_day = Some(msg.created_at.with_timezone(&Local).date_naive());
+                }
+                let height = measured
+                    .and_then(|_| scroll.bounds_for_item(row_index))
+                    .map_or(px(66.), |bounds| bounds.size.height);
+                feed = feed.child(div().flex_shrink_0().h(height));
                 continue;
             }
             let local = msg.created_at.with_timezone(&Local);
@@ -3283,7 +3289,7 @@ impl SeikaApp {
                 .gap(px(14.))
                 .flex_shrink_0()
                 .when(previous_day != Some(day), |row| {
-                    let line = || div().flex_1().h(px(1.)).bg(pal.border);
+                    let line = || div().flex_1().h(px(1.)).bg(pal.divider);
                     row.child(
                         div()
                             .flex()
@@ -3415,11 +3421,7 @@ impl SeikaApp {
             let has_buttons = !valid_buttons.is_empty();
 
             let (bg, fg, muted) = if is_mine {
-                (
-                    pal.bubble_out,
-                    pal.bubble_out_text,
-                    pal.bubble_out_text.opacity(0.9),
-                )
+                (pal.bubble_out, pal.bubble_out_text, pal.bubble_out_muted)
             } else {
                 (pal.bubble_in, pal.bubble_in_text, pal.bubble_in_muted)
             };
@@ -3741,8 +3743,10 @@ impl SeikaApp {
                         .relative()
                         .flex_1()
                         .min_w_0()
-                        .px(px(12.0))
-                        .py(px(8.0))
+                        .px(px(11.0))
+                        .py(px(7.0))
+                        .border_1()
+                        .border_color(pal.divider)
                         .bg(pal.attachment_bg)
                         .hover(|s| s.bg(pal.attachment_bg.blend(pal.attachment_text.opacity(0.08))))
                         .text_color(pal.attachment_text)
@@ -3890,6 +3894,43 @@ impl SeikaApp {
             .relative()
             .flex()
             .flex_col()
+            .when(!msg_query.is_empty() && self.chat.more, |view| {
+                let label = self.i18n.t(470).to_owned();
+                view.child(
+                    div()
+                        .flex_shrink_0()
+                        .p(px(6.))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("search-older")
+                                .max_w_full()
+                                .px(px(14.))
+                                .py(px(7.))
+                                .rounded_full()
+                                .bg(pal.surface)
+                                .text_color(pal.text)
+                                .text_size(px(pal.metrics.get(Metric::Time) + 1.))
+                                .aria_label(label.clone())
+                                .truncate()
+                                .when(!self.chat.loading, |button| {
+                                    button
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(pal.item_hover))
+                                        .on_click(cx.listener(|app, _, _, cx| {
+                                            app.search_older();
+                                            cx.notify();
+                                        }))
+                                })
+                                .child(if self.chat.loading {
+                                    "…".to_owned()
+                                } else {
+                                    label
+                                }),
+                        ),
+                )
+            })
             .when_some(position, |view, pos| view.child(pos.before_feed(handle)))
             .child(feed)
             .when(previous_day.is_none() && !msg_query.is_empty(), |view| {
@@ -4087,11 +4128,7 @@ impl SeikaApp {
         row
     }
     fn render_composer(&self, pal: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let record = cfg!(feature = "livekit-rtc")
-            && self.chat.draft.edit.is_none()
-            && self.message_draft.trim().is_empty()
-            && self.chat.draft.files.is_empty()
-            && self.chat.draft.shares.is_empty();
+        let record = self.can_record_voice();
         div()
             .relative()
             .flex_shrink_0()
@@ -4194,8 +4231,10 @@ impl SeikaApp {
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|app, _, _, cx| {
-                            app.press_voice();
+                        cx.listener(move |app, _, _, cx| {
+                            if record {
+                                app.press_voice();
+                            }
                             cx.notify();
                         }),
                     )
@@ -4360,7 +4399,7 @@ impl SeikaApp {
                     .max_h(gpui::relative(0.94))
                     .rounded(px(18.))
             })
-            .bg(if settings { pal.chat_bg } else { pal.surface })
+            .bg(pal.surface)
             .border_1()
             .border_color(pal.divider)
             .shadow(vec![gpui::BoxShadow {
@@ -5112,6 +5151,13 @@ impl SeikaApp {
             )
             .child(self.create_button(false, pal, cx));
 
+        if self.bot_key_pending() {
+            col = col.child(
+                div()
+                    .text_color(pal.muted)
+                    .child(self.i18n.t(477).to_owned()),
+            );
+        }
         if let Some(notice) = &self.last_created_bot_token {
             let copy_str = notice.clone();
             col = col.child(
@@ -5171,7 +5217,7 @@ impl SeikaApp {
             chat,
             &name,
             pal.metrics.get(Metric::ProfileAvatar),
-            online,
+            online.then_some(pal.surface),
             pal,
         );
         self.readonly_profile(avatar, name, login, Some(online), pal, cx)
@@ -5218,11 +5264,7 @@ impl SeikaApp {
                         row.child(
                             div()
                                 .text_size(px(pal.metrics.get(Metric::Status)))
-                                .text_color(if online {
-                                    readable_tint(pal.success, pal.surface, pal.text)
-                                } else {
-                                    pal.muted
-                                })
+                                .text_color(if online { pal.online } else { pal.muted })
                                 .child(self.i18n.t(if online { 336 } else { 337 }).to_owned()),
                         )
                     })
@@ -5307,7 +5349,9 @@ impl SeikaApp {
         let inbound_hook = format!("{}{}", self.config.server_url, bot.webhook_path);
         let inbound_copy = inbound_hook.clone();
 
-        let (token_display, token_copy_opt) = if let Some(full) = &self.bot_profile_token_notice {
+        let (token_display, token_copy_opt) = if self.bot_key_pending() {
+            (self.i18n.t(477).to_owned(), None)
+        } else if let Some(full) = &self.bot_profile_token_notice {
             (full.clone(), Some(full.clone()))
         } else if !bot.token_prefix.is_empty() {
             (format!("{}***", bot.token_prefix), None)
@@ -6458,6 +6502,7 @@ impl SeikaApp {
             content = content.child(audio_box);
         }
 
+        let can_start = self.can_start_screen_share();
         let start_btn = div()
             .id("btn-start-screen-share")
             .min_h(px(40.0))
@@ -6470,11 +6515,13 @@ impl SeikaApp {
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.confirm_start_screen_share();
-                cx.notify();
-            }))
+            .when(!can_start, |b| b.opacity(0.45))
+            .when(can_start, |b| {
+                b.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_start_screen_share();
+                    cx.notify();
+                }))
+            })
             .child(self.i18n.t(114).to_string());
 
         content.child(start_btn)
@@ -6837,29 +6884,49 @@ impl SeikaApp {
                     .child(self.i18n.t(label).to_string())
                     .on_click(cx.listener(move |app, _, _, cx| {
                         use crate::metrics::Metrics;
-                        let dialog = rfd::FileDialog::new().add_filter("JSON", &["json"]);
-                        if export {
-                            if let Some(path) = dialog.set_file_name("Seika-Dev.json").save_file()
-                                && (path == Metrics::path() || app.metrics.export(&path).is_err())
-                            {
-                                app.error_banner =
-                                    Some(format!("[SEIKA-DESK-5012] {}", app.i18n.t(320)));
-                            }
-                        } else if let Some(path) = dialog.pick_file() {
-                            match Metrics::import(&path)
-                                .and_then(|next| next.save(&Metrics::path()).map(|_| next))
-                            {
-                                Ok(next) => {
+                        let metrics = app.metrics;
+                        app.background(async move {
+                            let dialog = rfd::AsyncFileDialog::new().add_filter("JSON", &["json"]);
+                            let file = if export {
+                                dialog.set_file_name("Seika-Dev.json").save_file().await
+                            } else {
+                                dialog.pick_file().await
+                            };
+                            let result = if let Some(file) = file {
+                                tokio::task::spawn_blocking(move || {
+                                    let path = file.path();
+                                    if export {
+                                        if path == Metrics::path() || metrics.export(path).is_err()
+                                        {
+                                            return Err(());
+                                        }
+                                        Ok(None)
+                                    } else {
+                                        Metrics::import(path).map(Some).map_err(|_| ())
+                                    }
+                                })
+                                .await
+                                .unwrap_or(Err(()))
+                            } else {
+                                Ok(None)
+                            };
+                            move |app: &mut Self| match result {
+                                Ok(None) => {}
+                                Ok(Some(next)) if next.save(&Metrics::path()).is_ok() => {
                                     app.metrics = next;
                                     app.dev_invalid = false;
                                     app.reset_numbers();
                                 }
-                                Err(_) => {
-                                    app.error_banner =
-                                        Some(format!("[SEIKA-DESK-5013] {}", app.i18n.t(320)))
+                                _ => {
+                                    let code = if export {
+                                        "SEIKA-DESK-5012"
+                                    } else {
+                                        "SEIKA-DESK-5013"
+                                    };
+                                    app.error_banner = Some(format!("[{code}] {}", app.i18n.t(320)))
                                 }
                             }
-                        }
+                        });
                         cx.notify();
                     })),
             );
@@ -8798,7 +8865,8 @@ fn render_section_header(
                 .line_height(px(pal.metrics.get(Metric::Badge) + 4.))
                 .px(px(5.0))
                 .rounded_full()
-                .text_color(color)
+                .bg(pal.badge_bg)
+                .text_color(readable_tint(color, pal.badge_bg, pal.text))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_size(px(pal.metrics.get(Metric::Badge)))
                 .flex()

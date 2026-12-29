@@ -87,9 +87,9 @@ pub(crate) async fn external(mut url: Url) -> Option<reqwest::Response> {
     None
 }
 
-fn cache_slot(source: &Source) -> Option<(&'static str, String)> {
+fn cache_slot(source: &Source, scope: &str) -> Option<(&'static str, String)> {
     match source {
-        Source::File(id) => Some(("files", id.to_string())),
+        Source::File(id) => Some(("files", format!("{scope}/{id}"))),
         Source::External(url) => Some(("external", url.as_str().to_owned())),
         Source::Local(_) => None,
     }
@@ -113,6 +113,7 @@ pub(crate) async fn initial_sizes(
     rows: &[ChatMessage],
     anchor: Option<Uuid>,
     external: bool,
+    scope: String,
 ) -> HashMap<Source, (f32, f32)> {
     // Limit disk work to the vicinity of the restored viewport, even with a long history.
     const VISIBLE_ROWS: usize = 18;
@@ -142,16 +143,16 @@ pub(crate) async fn initial_sizes(
     if sources.is_empty() {
         return HashMap::new();
     }
-    tokio::task::spawn_blocking(move || cached_sizes(sources))
+    tokio::task::spawn_blocking(move || cached_sizes(sources, &scope))
         .await
         .unwrap_or_default()
 }
 
-fn cached_sizes(sources: Vec<Source>) -> HashMap<Source, (f32, f32)> {
+fn cached_sizes(sources: Vec<Source>, scope: &str) -> HashMap<Source, (f32, f32)> {
     sources
         .into_iter()
         .filter_map(|source| {
-            let (bucket, key) = cache_slot(&source)?;
+            let (bucket, key) = cache_slot(&source, scope)?;
             let (w @ 1..=8192, h @ 1..=8192) = crate::cache::image_dimensions(bucket, &key)? else {
                 return None;
             };
@@ -160,24 +161,62 @@ fn cached_sizes(sources: Vec<Source>) -> HashMap<Source, (f32, f32)> {
         .collect()
 }
 
-async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
+pub(crate) fn cached_preview(
+    bucket: &str,
+    key: &str,
+    limit: usize,
+    full: bool,
+    icon: bool,
+) -> Option<Preview> {
+    let bytes = if bucket == "external" {
+        crate::cache::read_fresh(bucket, key, limit, Duration::from_secs(3600))?
+    } else {
+        crate::cache::read(bucket, key, limit)?
+    };
+    let decoded = decode_image(bytes, full, icon);
+    if decoded.is_none() {
+        crate::cache::remove(bucket, key);
+    }
+    decoded
+}
+
+pub(crate) fn verified_preview(
+    bytes: Vec<u8>,
+    slot: Option<(&str, String)>,
+    full: bool,
+    icon: bool,
+) -> Option<Preview> {
+    let image = decode_slice(&bytes, full, icon)?;
+    if let Some((bucket, key)) = slot {
+        crate::cache::write(bucket, &key, &bytes);
+    }
+    Some(image)
+}
+
+async fn fetch(
+    source: Source,
+    client: Option<SeikaClient>,
+    scope: String,
+    full: bool,
+) -> Option<Preview> {
     const MAX: usize = 16 * 1024 * 1024;
-    let cache_slot = cache_slot(&source);
-    if let Some((bucket, key)) = &cache_slot {
-        let bucket = *bucket;
-        let key = key.clone();
-        if let Ok(Some(cached)) =
-            tokio::task::spawn_blocking(move || crate::cache::read(bucket, &key, MAX)).await
-        {
-            return Some(cached);
-        }
+    let cache_slot = cache_slot(&source, &scope);
+    if let Some((bucket, key)) = cache_slot.clone()
+        && let Ok(Some(image)) =
+            tokio::task::spawn_blocking(move || cached_preview(bucket, &key, MAX, full, false))
+                .await
+    {
+        return Some(image);
     }
     let mut response = match source {
         Source::Local(path) => {
             if tokio::fs::metadata(&path).await.ok()?.len() > MAX as u64 {
                 return None;
             }
-            return tokio::fs::read(path).await.ok();
+            let bytes = tokio::fs::read(path).await.ok()?;
+            return tokio::task::spawn_blocking(move || decode(bytes, full))
+                .await
+                .ok()?;
         }
         Source::File(id) => client?.preview_file(id).await.ok()?,
         Source::External(url) => external(url).await?,
@@ -195,13 +234,9 @@ async fn fetch(source: Source, client: Option<SeikaClient>) -> Option<Vec<u8>> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    if let Some((bucket, key)) = cache_slot
-        && !bytes.is_empty()
-    {
-        let copy = bytes.clone();
-        let _ = tokio::task::spawn_blocking(move || crate::cache::write(bucket, &key, &copy)).await;
-    }
-    Some(bytes)
+    tokio::task::spawn_blocking(move || verified_preview(bytes, cache_slot, full, false))
+        .await
+        .ok()?
 }
 
 pub(crate) type Preview = (Arc<RenderImage>, f32, f32);
@@ -209,6 +244,10 @@ fn decode(bytes: Vec<u8>, full: bool) -> Option<Preview> {
     decode_image(bytes, full, false)
 }
 pub(crate) fn decode_image(bytes: Vec<u8>, full: bool, icon: bool) -> Option<Preview> {
+    decode_slice(&bytes, full, icon)
+}
+
+fn decode_slice(bytes: &[u8], full: bool, icon: bool) -> Option<Preview> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -248,43 +287,141 @@ pub(crate) fn decode_image(bytes: Vec<u8>, full: bool, icon: bool) -> Option<Pre
     ))
 }
 
-enum State {
-    Loading(oneshot::Receiver<Option<Preview>>),
-    Ready(Preview),
+pub(crate) enum State<T = Preview> {
+    Loading(oneshot::Receiver<Option<T>>),
+    Ready(T),
     Failed,
 }
-#[derive(Default)]
-pub(crate) struct Previews {
-    images: RefCell<HashMap<Source, State>>,
-    pub links: crate::links::Cards,
+
+struct Entry<T> {
+    state: State<T>,
+    used: u64,
+    expires: Option<std::time::Instant>,
 }
-impl Previews {
-    pub fn clear(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
-        self.links.clear(retired);
-        for (_, state) in self.images.get_mut().drain() {
-            if let State::Ready((img, ..)) = state {
-                retired.push(img);
+
+pub(crate) struct Recent<K, T> {
+    entries: HashMap<K, Entry<T>>,
+    evicted: Vec<T>,
+    tick: u64,
+}
+impl<K, T> Default for Recent<K, T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            evicted: Vec::new(),
+            tick: 0,
+        }
+    }
+}
+impl<K: Eq + std::hash::Hash + Clone, T> Recent<K, T> {
+    pub fn get(&mut self, key: &K) -> Option<&State<T>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick += 1;
+        entry.used = self.tick;
+        Some(&entry.state)
+    }
+    pub fn start(&mut self, key: K, rx: oneshot::Receiver<Option<T>>) -> bool {
+        if self.entries.len() >= 128 {
+            let Some(old) = self
+                .entries
+                .iter()
+                .filter(|(_, e)| !matches!(e.state, State::Loading(_)))
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| k.clone())
+            else {
+                return false;
+            };
+            self.remove(&old);
+        }
+        self.tick += 1;
+        self.entries.insert(
+            key,
+            Entry {
+                state: State::Loading(rx),
+                used: self.tick,
+                expires: None,
+            },
+        );
+        true
+    }
+    fn remove(&mut self, key: &K) {
+        if let Some(Entry {
+            state: State::Ready(data),
+            ..
+        }) = self.entries.remove(key)
+        {
+            self.evicted.push(data);
+        }
+    }
+    fn clear(&mut self) {
+        for (_, e) in self.entries.drain() {
+            if let State::Ready(value) = e.state {
+                self.evicted.push(value)
             }
         }
     }
+    fn poll(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let mut dirty = false;
+        self.entries.retain(|_, entry| {
+            if entry.expires.is_some_and(|at| now >= at) {
+                if let State::Ready(value) = std::mem::replace(&mut entry.state, State::Failed) {
+                    self.evicted.push(value);
+                }
+                dirty = true;
+                return false;
+            }
+            if let State::Loading(rx) = &mut entry.state {
+                entry.state = match rx.try_recv() {
+                    Ok(Some(data)) => State::Ready(data),
+                    Err(oneshot::error::TryRecvError::Empty) => return true,
+                    _ => State::Failed,
+                };
+                entry.expires = Some(
+                    now + Duration::from_secs(if matches!(entry.state, State::Failed) {
+                        30
+                    } else {
+                        3600
+                    }),
+                );
+                dirty = true;
+            }
+            true
+        });
+        dirty
+    }
+}
+
+type Cards = Recent<(Url, bool), crate::links::Media>;
+#[derive(Default)]
+pub(crate) struct Previews {
+    images: RefCell<Recent<Source, Preview>>,
+    pub links: RefCell<Cards>,
+}
+impl Previews {
+    fn retire(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        retired.extend(self.images.get_mut().evicted.drain(..).map(|v| v.0));
+        for data in self.links.get_mut().evicted.drain(..) {
+            retired.extend(data.image.map(|v| v.0));
+            retired.extend(data.icon);
+        }
+    }
+    pub fn clear(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
+        self.links.get_mut().clear();
+        self.images.get_mut().clear();
+        self.retire(retired);
+    }
     pub fn trim(&mut self, max_entries: usize, retired: &mut Vec<Arc<RenderImage>>) {
-        if self.images.get_mut().len() > max_entries {
+        if self.images.get_mut().entries.len() > max_entries
+            || self.links.get_mut().entries.len() > max_entries
+        {
             self.clear(retired);
         }
     }
-    pub fn poll(&mut self) -> bool {
-        let mut dirty = self.links.poll();
-        for state in self.images.get_mut().values_mut() {
-            if let State::Loading(rx) = state {
-                *state = match rx.try_recv() {
-                    Ok(Some(data)) => State::Ready(data),
-                    Err(oneshot::error::TryRecvError::Empty) => continue,
-                    _ => State::Failed,
-                };
-                dirty = true;
-            }
-        }
-        dirty
+    pub fn poll(&mut self, retired: &mut Vec<Arc<RenderImage>>) -> bool {
+        let changed = self.links.get_mut().poll() | self.images.get_mut().poll();
+        self.retire(retired);
+        changed
     }
 }
 
@@ -292,22 +429,22 @@ impl SeikaApp {
     fn fetch_preview(&self, key: Source) {
         static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
         let mut cache = self.previews.images.borrow_mut();
-        if cache.contains_key(&key) || cache.len() >= 128 {
+        if cache.get(&key).is_some() {
             return;
         }
         let (mut tx, rx) = oneshot::channel();
-        cache.insert(key.clone(), State::Loading(rx));
+        if !cache.start(key.clone(), rx) {
+            return;
+        }
         let client = match key {
             Source::File(_) => self.client.clone(),
             Source::External(_) | Source::Local(_) => None,
         };
+        let scope = self.cache_scope();
         self.rt.spawn(async move {
             let job = async {
                 let _permit = LIMIT.acquire().await.ok()?;
-                let bytes = tokio::time::timeout(Duration::from_secs(20), fetch(key, client))
-                    .await
-                    .ok()??;
-                tokio::task::spawn_blocking(move || decode(bytes, false))
+                tokio::time::timeout(Duration::from_secs(20), fetch(key, client, scope, false))
                     .await
                     .ok()?
             };
@@ -317,14 +454,14 @@ impl SeikaApp {
 
     pub(crate) fn image_loading(&self, source: &Source) -> bool {
         matches!(
-            self.previews.images.borrow().get(source),
+            self.previews.images.borrow_mut().get(source),
             Some(State::Loading(_))
         )
     }
 
     pub(crate) fn image_ready(&self, source: Source) -> Option<Preview> {
         self.fetch_preview(source.clone());
-        match self.previews.images.borrow().get(&source) {
+        match self.previews.images.borrow_mut().get(&source) {
             Some(State::Ready(data)) => Some(data.clone()),
             _ => None,
         }
@@ -376,7 +513,7 @@ impl SeikaApp {
         if automatic {
             self.fetch_preview(key.clone());
         }
-        let cache = self.previews.images.borrow();
+        let mut cache = self.previews.images.borrow_mut();
         match cache.get(&key) {
             Some(State::Ready((data, w, h))) => {
                 let (width, height, fit) = self.preview_frame(*w, *h);
@@ -407,7 +544,7 @@ impl SeikaApp {
             Some(State::Loading(_)) => self
                 .reserved_preview(&key, false)
                 .unwrap_or_else(|| div().child("…")),
-            None if !automatic && cache.len() < 128 => div().child(
+            None if !automatic => div().child(
                 div()
                     .id(SharedString::from(id))
                     .cursor_pointer()
@@ -418,7 +555,21 @@ impl SeikaApp {
                     }))
                     .child(format!("{} {alt}", self.i18n.t(147))),
             ),
-            _ => div().child(format!("[SEIKA-DESK-2007] {} {alt}", self.i18n.t(148))),
+            _ => div().child(
+                div()
+                    .id(SharedString::from(id))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.previews.images.get_mut().remove(&key);
+                        app.fetch_preview(key.clone());
+                        cx.notify();
+                    }))
+                    .child(format!(
+                        "[SEIKA-DESK-2007] {} {alt} · {}",
+                        self.i18n.t(148),
+                        self.i18n.t(478)
+                    )),
+            ),
         }
     }
 }
@@ -456,12 +607,10 @@ impl SeikaApp {
         let client = matches!(key, Source::File(_))
             .then(|| self.client.clone())
             .flatten();
+        let scope = self.cache_scope();
         self.rt.spawn(async move {
             let job = async {
-                let bytes = tokio::time::timeout(Duration::from_secs(30), fetch(key, client))
-                    .await
-                    .ok()??;
-                tokio::task::spawn_blocking(move || decode(bytes, true))
+                tokio::time::timeout(Duration::from_secs(30), fetch(key, client, scope, true))
                     .await
                     .ok()?
             };
@@ -621,6 +770,37 @@ impl SeikaApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_valid_images_may_enter_the_cache_and_files_are_scoped() {
+        let file = Source::File(Uuid::nil());
+        assert_ne!(cache_slot(&file, "first"), cache_slot(&file, "second"));
+        assert!(verified_preview(b"bad response".to_vec(), None, false, false).is_none());
+        assert!(verified_preview(crate::APP_ICON_PNG.to_vec(), None, false, false).is_some());
+    }
+
+    #[test]
+    fn recent_previews_evict_oldest_and_retry_failures() {
+        let mut cache = Recent::default();
+        for key in 0..128 {
+            let (tx, rx) = oneshot::channel();
+            assert!(cache.start(key, rx));
+            tx.send(Some(key)).unwrap();
+        }
+        assert!(cache.poll());
+        assert!(matches!(cache.get(&0), Some(State::Ready(0))));
+        let (tx, rx) = oneshot::channel();
+        assert!(cache.start(128, rx));
+        assert_eq!(cache.evicted, [1]);
+        assert!(cache.get(&1).is_none());
+        tx.send(None).unwrap();
+        assert!(cache.poll());
+        assert!(matches!(cache.get(&128), Some(State::Failed)));
+        cache.entries.get_mut(&128).unwrap().expires = Some(std::time::Instant::now());
+        assert!(cache.poll());
+        assert!(cache.get(&128).is_none());
+        assert!(cache.get(&0).is_some());
+    }
     #[test]
     fn reserve_the_decoded_photo_size_without_upscaling() {
         assert_eq!(display_size(64, 32), (64., 32.));

@@ -1,5 +1,5 @@
 //! Link cards use the same unauthenticated, public-only transport as external images.
-use std::{cell::RefCell, collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::{
     app::SeikaApp,
-    preview::{Preview, decode_image, external, web_url},
+    preview::{Preview, external, web_url},
 };
 
 fn youtube_host(host: &str) -> bool {
@@ -164,13 +164,12 @@ async fn picture(url: Url, icon: bool) -> Option<Preview> {
     let limit = if icon { 512 * 1024 } else { 8 * 1024 * 1024 };
     let key = url.as_str().to_owned();
     let cached_key = key.clone();
-    if let Ok(Some(bytes)) =
-        tokio::task::spawn_blocking(move || crate::cache::read("external", &cached_key, limit))
-            .await
+    if let Ok(Some(image)) = tokio::task::spawn_blocking(move || {
+        crate::preview::cached_preview("external", &cached_key, limit, false, icon)
+    })
+    .await
     {
-        return tokio::task::spawn_blocking(move || decode_image(bytes, false, icon))
-            .await
-            .ok()?;
+        return Some(image);
     }
     decode_response_cached(external(url).await?, icon, Some(key)).await
 }
@@ -189,16 +188,11 @@ async fn decode_response_cached(
         false,
     )
     .await?;
-    if let Some(key) = cache_key
-        && !bytes.is_empty()
-    {
-        let copy = bytes.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || crate::cache::write("external", &key, &copy)).await;
-    }
-    tokio::task::spawn_blocking(move || decode_image(bytes, false, icon))
-        .await
-        .ok()?
+    tokio::task::spawn_blocking(move || {
+        crate::preview::verified_preview(bytes, cache_key.map(|key| ("external", key)), false, icon)
+    })
+    .await
+    .ok()?
 }
 
 async fn page(url: Url) -> Option<(Option<Preview>, Option<Url>)> {
@@ -268,36 +262,7 @@ async fn load(url: Url, single: bool) -> Media {
     }
 }
 
-enum State {
-    Loading(oneshot::Receiver<Media>),
-    Ready(Media),
-}
-#[derive(Default)]
-pub(crate) struct Cards(RefCell<HashMap<(Url, bool), State>>);
-impl Cards {
-    pub fn clear(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
-        for (_, state) in self.0.get_mut().drain() {
-            if let State::Ready(data) = state {
-                retired.extend(data.image.map(|v| v.0));
-                retired.extend(data.icon);
-            }
-        }
-    }
-    pub fn poll(&mut self) -> bool {
-        let mut dirty = false;
-        for state in self.0.get_mut().values_mut() {
-            if let State::Loading(rx) = state {
-                *state = match rx.try_recv() {
-                    Ok(data) => State::Ready(data),
-                    Err(oneshot::error::TryRecvError::Empty) => continue,
-                    Err(_) => State::Ready(Media::default()),
-                };
-                dirty = true;
-            }
-        }
-        dirty
-    }
-}
+use crate::preview::State;
 impl SeikaApp {
     // None means no consent. Loading and unavailable images leave the domain visible.
     pub(crate) fn link_media(&self, mut url: Url, single: bool, manual: bool) -> Option<Media> {
@@ -307,7 +272,7 @@ impl SeikaApp {
             url = url.join("/").ok()?;
         }
         let key = (url.clone(), single);
-        let mut cards = self.previews.links.0.borrow_mut();
+        let mut cards = self.previews.links.borrow_mut();
         if let Some(state) = cards.get(&key) {
             return Some(match state {
                 State::Ready(data) => data.clone(),
@@ -317,19 +282,19 @@ impl SeikaApp {
         if !manual && !self.config.external_images {
             return None;
         }
-        if cards.len() >= 128 {
+        let (mut tx, rx) = oneshot::channel();
+        if !cards.start(key, rx) {
             return Some(Media::default());
         }
-        let (mut tx, rx) = oneshot::channel();
-        cards.insert(key, State::Loading(rx));
         self.rt.spawn(async move {
             let job = async {
                 let _permit = LIMIT.acquire().await.ok()?;
-                Some(load(url, single).await)
+                let media = load(url, single).await;
+                (media.image.is_some() || media.icon.is_some()).then_some(media)
             };
             tokio::select! {
                 _ = tx.closed() => {},
-                data = job => { if let Some(media) = data { let _ = tx.send(media); } }
+                data = job => { let _ = tx.send(data); }
             }
         });
         Some(Media::default())

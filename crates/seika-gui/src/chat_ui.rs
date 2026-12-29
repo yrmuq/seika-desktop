@@ -159,7 +159,7 @@ impl SeikaApp {
                                 let selected = app.chat.selected().or_else(|| {
                                     app.messages.iter().find(|m| m.id == id).map(|m| {
                                         if m.body.is_empty() {
-                                            chat::summary(m)
+                                            chat::summary(m, &app.i18n)
                                         } else {
                                             m.body.clone()
                                         }
@@ -198,14 +198,8 @@ impl SeikaApp {
             .w_full()
             .rounded(px(16.))
             .border_1()
-            .border_color(pal.border.blend(pal.muted.opacity(0.32)))
-            .bg(
-                if self.config.theme.is_rose() || self.effective_dark(self.last_system_dark) {
-                    pal.surface_alt
-                } else {
-                    pal.surface
-                },
-            );
+            .border_color(pal.outline)
+            .bg(pal.surface_alt);
         if self.chat.away {
             let mut arrow = div()
                 .id("jump-latest")
@@ -276,7 +270,7 @@ impl SeikaApp {
                             .truncate()
                             .child(msg.sender_name.clone().unwrap_or_default()),
                     )
-                    .child(div().truncate().child(chat::summary(msg)));
+                    .child(div().truncate().child(chat::summary(msg, &self.i18n)));
             } else {
                 text = text.child(self.i18n.t(294).to_owned());
             }

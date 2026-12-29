@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::theme::BaseColors;
 use image::DynamicImage;
 use image::imageops::FilterType;
 use tokio::sync::oneshot;
@@ -12,26 +13,6 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "jxl", "webp", "avif", "heic", "heif", "bmp", "tiff", "tif", "tga",
     "gif", "ico", "qoi", "svg", "svgz", "exr", "hdr", "pnm", "ppm", "pgm", "pbm", "jp2", "j2k",
 ];
-
-#[derive(Debug, Clone, Copy)]
-pub struct MaterialColors {
-    pub bg: u32,
-    pub chat_bg: u32,
-    pub sidebar: u32,
-    pub surface: u32,
-    pub surface_alt: u32,
-    pub item_hover: u32,
-    pub border: u32,
-    pub divider: u32,
-    pub text: u32,
-    pub muted: u32,
-    pub accent: u32,
-    pub bubble_out: u32,
-    pub bubble_in: u32,
-    pub attachment_bg: u32,
-    pub badge_bg: u32,
-    pub bot_badge: u32,
-}
 
 #[derive(Debug, Clone)]
 pub struct WallpaperProbe {
@@ -164,7 +145,7 @@ impl MaterialState {
     }
 }
 
-pub fn palette_from_seed(seed: u32, dark: bool) -> MaterialColors {
+pub fn palette_from_seed(seed: u32, dark: bool) -> BaseColors {
     let (_, raw_c, raw_h) = rgb_to_oklch(seed);
     let h = if raw_c < 0.015 { 248.0 } else { raw_h };
     let h_tertiary = (h + 60.0).rem_euclid(360.0);
@@ -177,40 +158,28 @@ pub fn palette_from_seed(seed: u32, dark: bool) -> MaterialColors {
     let c_nv = (c_p * 0.19).clamp(0.014, 0.036);
 
     if dark {
-        MaterialColors {
-            bg: oklch_to_rgb(0.15, c_n, h),
-            chat_bg: oklch_to_rgb(0.17, c_n, h),
-            sidebar: oklch_to_rgb(0.18, c_n, h),
-            surface: oklch_to_rgb(0.20, c_n * 1.1, h),
-            surface_alt: oklch_to_rgb(0.25, c_nv, h),
-            item_hover: oklch_to_rgb(0.23, c_nv, h),
-            border: oklch_to_rgb(0.28, c_nv, h),
-            divider: oklch_to_rgb(0.34, c_nv, h),
+        BaseColors {
+            frame: oklch_to_rgb(0.255, c_n, h),
+            chat: oklch_to_rgb(0.21, c_n, h),
+            controls: oklch_to_rgb(0.31, c_nv, h),
             text: oklch_to_rgb(0.93, c_n * 0.5, h),
             muted: oklch_to_rgb(0.73, c_nv * 0.85, h),
             accent: oklch_to_rgb(0.76, c_p.clamp(0.10, 0.16), h),
             bubble_out: oklch_to_rgb(0.34, (c_p * 0.68).clamp(0.06, 0.12), h),
-            bubble_in: oklch_to_rgb(0.24, c_nv, h),
-            attachment_bg: oklch_to_rgb(0.205, c_nv * 1.15, h),
+            bubble_in: oklch_to_rgb(0.30, c_nv, h),
             badge_bg: oklch_to_rgb(0.31, c_nv * 1.25, h),
             bot_badge: oklch_to_rgb(0.62, c_p.clamp(0.10, 0.15), h_tertiary),
         }
     } else {
-        MaterialColors {
-            bg: oklch_to_rgb(0.945, c_n * 0.9, h),
-            chat_bg: oklch_to_rgb(0.925, c_n * 1.1, h),
-            sidebar: oklch_to_rgb(0.98, c_n * 0.6, h),
-            surface: oklch_to_rgb(0.985, c_n * 0.5, h),
-            surface_alt: oklch_to_rgb(0.93, c_nv * 0.85, h),
-            item_hover: oklch_to_rgb(0.92, c_nv * 0.95, h),
-            border: oklch_to_rgb(0.86, c_nv * 0.9, h),
-            divider: oklch_to_rgb(0.79, c_nv, h),
+        BaseColors {
+            frame: oklch_to_rgb(0.955, c_n, h),
+            chat: oklch_to_rgb(0.985, c_n * 0.6, h),
+            controls: oklch_to_rgb(0.915, c_nv * 0.85, h),
             text: oklch_to_rgb(0.20, c_n, h),
             muted: oklch_to_rgb(0.47, c_nv, h),
             accent: oklch_to_rgb(0.52, c_p.clamp(0.11, 0.17), h),
             bubble_out: oklch_to_rgb(0.89, (c_p * 0.55).clamp(0.05, 0.10), h),
-            bubble_in: oklch_to_rgb(0.97, c_n * 0.7, h),
-            attachment_bg: oklch_to_rgb(0.91, c_nv * 0.95, h),
+            bubble_in: oklch_to_rgb(0.94, c_nv, h),
             badge_bg: oklch_to_rgb(0.88, c_p * 0.45, h),
             bot_badge: oklch_to_rgb(0.50, c_p.clamp(0.10, 0.15), h_tertiary),
         }
@@ -935,8 +904,8 @@ mod tests {
     fn material_palette_separates_dark_and_light() {
         let dark = palette_from_seed(0x2e7d32, true);
         let light = palette_from_seed(0x2e7d32, false);
-        assert_ne!(dark.bg, light.bg);
-        assert_ne!(dark.bubble_out, dark.attachment_bg);
-        assert_ne!(light.bubble_in, light.attachment_bg);
+        assert_ne!(dark.chat, light.chat);
+        assert_ne!(dark.bubble_out, dark.chat);
+        assert_ne!(light.bubble_in, light.chat);
     }
 }

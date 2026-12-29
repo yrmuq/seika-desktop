@@ -92,6 +92,57 @@ pub struct ScreenShareRequest {
     pub audio_target: ScreenAudioTarget,
 }
 
+#[cfg(any(feature = "livekit-rtc", test))]
+#[derive(Debug, PartialEq)]
+enum AudioRoute {
+    System,
+    Stream(String),
+    Process(u32),
+}
+
+#[cfg(any(feature = "livekit-rtc", test))]
+impl ScreenShareRequest {
+    fn audio_route(
+        &self,
+        detected_title: Option<&str>,
+        apps: impl FnOnce() -> Vec<AudioAppInfo>,
+    ) -> Option<AudioRoute> {
+        let process = |pid: u32| (pid > 0).then_some(AudioRoute::Process(pid));
+        let stream = |serial: &str| {
+            (!serial.is_empty() && serial.len() < 64).then(|| AudioRoute::Stream(serial.to_owned()))
+        };
+        match &self.audio_target {
+            ScreenAudioTarget::System => Some(AudioRoute::System),
+            ScreenAudioTarget::App { pid, serial, .. } => match serial {
+                Some(id) => stream(id),
+                None => process((*pid)?),
+            },
+            ScreenAudioTarget::Auto if self.mode == ScreenShareMode::Screen => {
+                Some(AudioRoute::System)
+            }
+            ScreenAudioTarget::Auto => {
+                if let Some(pid) = self.source_pid {
+                    return process(pid);
+                }
+                let title = detected_title.or(self.source_title.as_deref())?.trim();
+                if title.is_empty() {
+                    return None;
+                }
+                let mut matches = apps().into_iter().filter(|app| {
+                    [&app.app_name, &app.binary, &app.media_name]
+                        .iter()
+                        .any(|label| label.eq_ignore_ascii_case(title))
+                });
+                let app = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                stream(&app.serial).or_else(|| process(app.pid))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VideoTileFrame {
     pub id: String,
@@ -179,11 +230,63 @@ pub type SharedVideoFrames = Arc<Mutex<HashMap<String, VideoTileFrame>>>;
 pub enum CallConnectError {
     InvalidKey,
     Connection,
+    Audio,
 }
 
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn audio_selection_never_broadens_without_consent() {
+        let mut req = ScreenShareRequest {
+            mode: ScreenShareMode::Window,
+            source_id: None,
+            source_title: None,
+            source_pid: None,
+            preset: ScreenQualityPreset::High,
+            target_fps: 60,
+            capture_audio: true,
+            audio_target: ScreenAudioTarget::Auto,
+        };
+        let player = AudioAppInfo {
+            node_id: 1,
+            serial: "123".into(),
+            pid: 7,
+            app_name: "Player".into(),
+            binary: String::new(),
+            media_name: String::new(),
+        };
+        assert_eq!(req.audio_route(None, || panic!()), None);
+        assert_eq!(
+            req.audio_route(Some("Player Plus"), || vec![player.clone()]),
+            None
+        );
+        assert_eq!(
+            req.audio_route(Some("Player"), || vec![player.clone(), player.clone()]),
+            None
+        );
+        assert_eq!(
+            req.audio_route(Some("Player"), || vec![player]),
+            Some(AudioRoute::Stream("123".into()))
+        );
+        req.source_pid = Some(42);
+        assert_eq!(
+            req.audio_route(Some("Player"), || panic!()),
+            Some(AudioRoute::Process(42))
+        );
+        req.audio_target = ScreenAudioTarget::App {
+            pid: Some(7),
+            serial: Some("55".into()),
+            app_name: Some("Player".into()),
+        };
+        assert_eq!(
+            req.audio_route(None, || panic!()),
+            Some(AudioRoute::Stream("55".into()))
+        );
+        req.audio_target = ScreenAudioTarget::System;
+        assert_eq!(req.audio_route(None, || panic!()), Some(AudioRoute::System));
+    }
 
     #[test]
     fn taking_a_frame_keeps_the_track_without_copying_pixels() {
@@ -222,7 +325,7 @@ mod live {
     use std::time::{Duration, Instant};
 
     use super::{
-        AudioAppInfo, CallParticipantInfo, CallSnapshot, CaptureSourceInfo, ScreenAudioTarget,
+        AudioAppInfo, AudioRoute, CallParticipantInfo, CallSnapshot, CaptureSourceInfo,
         ScreenShareMode, ScreenShareRequest, SharedVideoFrames, VideoTileFrame,
     };
     use crate::audio_dsp::{
@@ -252,7 +355,7 @@ mod live {
     use livekit::webrtc::audio_source::native::NativeAudioSource;
     use livekit::webrtc::audio_stream::native::NativeAudioStream;
     use livekit::webrtc::desktop_capturer::{
-        DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
+        CaptureError, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
     };
     use livekit::webrtc::native::yuv_helper;
     use livekit::webrtc::prelude::{
@@ -262,7 +365,7 @@ mod live {
     use livekit::webrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame};
     use livekit::webrtc::video_source::native::NativeVideoSource;
     use livekit::webrtc::video_stream::native::NativeVideoStream;
-    use tokio::sync::oneshot;
+    use tokio::sync::{oneshot, watch};
     use tokio::task::JoinHandle;
 
     const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -371,21 +474,66 @@ mod live {
         [soft_limit(sum_l), soft_limit(sum_r)]
     }
 
-    struct PlayoutHandle {
-        pw: Option<PwPlayoutStream>,
-        cpal_thread: Option<std::thread::JoinHandle<()>>,
+    struct AudioDevice<T> {
+        pipewire: Option<T>,
+        close: Option<oneshot::Sender<()>>,
+        worker: Option<std::thread::JoinHandle<()>>,
     }
 
-    impl PlayoutHandle {
-        async fn shutdown(mut self) {
-            drop(self.pw.take());
-            if let Some(th) = self.cpal_thread.take() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = th.join();
+    impl<T> AudioDevice<T> {
+        async fn pipewire(stream: T, ready: oneshot::Receiver<()>) -> Result<Self, String> {
+            await_audio_ready(ready).await?;
+            Ok(Self {
+                pipewire: Some(stream),
+                close: None,
+                worker: None,
+            })
+        }
+
+        async fn cpal(
+            open: impl FnOnce() -> Option<(cpal::Stream, oneshot::Receiver<()>)> + Send + 'static,
+        ) -> Result<Self, String> {
+            let (started, ready) = oneshot::channel();
+            let (close, wait) = oneshot::channel();
+            let worker = std::thread::Builder::new()
+                .name("seika-audio".into())
+                .spawn(move || {
+                    if let Some((_stream, first_frame)) = open()
+                        && started.send(first_frame).is_ok()
+                    {
+                        let _ = wait.blocking_recv();
+                    }
                 })
-                .await;
+                .map_err(|error| error.to_string())?;
+            let first_frame = await_audio_ready(ready).await?;
+            await_audio_ready(first_frame).await?;
+            Ok(Self {
+                pipewire: None,
+                close: Some(close),
+                worker: Some(worker),
+            })
+        }
+
+        async fn shutdown(self) {
+            drop(self.pipewire);
+            drop(self.close);
+            if let Some(worker) = self.worker {
+                let _ = tokio::task::spawn_blocking(move || worker.join()).await;
             }
         }
+    }
+
+    async fn await_audio_ready<T>(ready: oneshot::Receiver<T>) -> Result<T, String> {
+        tokio::time::timeout(Duration::from_secs(4), ready)
+            .await
+            .map_err(|_| "Audio device startup timed out")?
+            .map_err(|_| "Audio device could not start".to_string())
+    }
+
+    struct MicTrack {
+        track: StopHandle,
+        input: AudioDevice<PwMicStream>,
+        feed: tokio::sync::mpsc::Sender<Vec<i16>>,
     }
 
     struct StopHandle {
@@ -397,7 +545,6 @@ mod live {
         aux_thread: Option<std::thread::JoinHandle<()>>,
         pw_video: Option<PwVideoStream>,
         pw_audio: Option<PwAudioStream>,
-        pw_mic: Option<PwMicStream>,
         portal_close: Option<oneshot::Sender<()>>,
     }
 
@@ -410,7 +557,6 @@ mod live {
             // Stop PipeWire loops first so callbacks cannot fire into aborted tasks.
             drop(self.pw_video.take());
             drop(self.pw_audio.take());
-            drop(self.pw_mic.take());
             if let Some(close_tx) = self.portal_close.take() {
                 let _ = close_tx.send(());
             }
@@ -515,13 +661,55 @@ mod live {
         }
     }
 
+    struct ActiveShare {
+        end: watch::Sender<bool>,
+        cleanup: JoinHandle<()>,
+    }
+
+    impl Drop for ActiveShare {
+        fn drop(&mut self) {
+            self.end.send_replace(true);
+        }
+    }
+
+    pub struct PreparedShare {
+        request: ScreenShareRequest,
+        end: watch::Sender<bool>,
+        portal: Option<PortalSource>,
+    }
+
+    struct PortalSource {
+        fd: std::os::fd::OwnedFd,
+        node_id: u32,
+        size: (u32, u32),
+        close: oneshot::Sender<()>,
+    }
+
+    impl ScreenShareRequest {
+        pub async fn prepare(self) -> Result<PreparedShare, String> {
+            let end = watch::Sender::new(false);
+            let portal = if detect_display_backend() == DisplayBackend::Wayland {
+                Some(select_portal_source(&self, end.clone()).await?)
+            } else {
+                if self.source_id.is_none() {
+                    return Err("Missing capture source".into());
+                }
+                None
+            };
+            Ok(PreparedShare {
+                request: self,
+                end,
+                portal,
+            })
+        }
+    }
+
     pub struct LiveCallSession {
         pub stream_volumes: super::StreamVolumes,
         room: Arc<Room>,
         room_events_task: JoinHandle<()>,
         indicators: tokio::sync::watch::Sender<[bool; 2]>,
         mixer: SharedAudioMixer,
-        output_stop: Arc<AtomicBool>,
         audio_stop: Arc<AtomicBool>,
         mic_enabled: Arc<AtomicBool>,
         mic_gain_x100: Arc<AtomicU32>,
@@ -530,15 +718,14 @@ mod live {
         click_suppression: Arc<AtomicU8>,
         local_speaking: Arc<AtomicBool>,
         audio_settings: AudioSettings,
-        mic_handle: Option<StopHandle>,
+        mic_handle: Option<MicTrack>,
         cam_handle: Option<StopHandle>,
-        screen_handle: Option<StopHandle>,
-        screen_audio_handle: Option<StopHandle>,
+        share: Option<ActiveShare>,
         active_screen_preset: Arc<Mutex<ScreenQualityPreset>>,
         active_screen_fps: Arc<AtomicU32>,
         frames: SharedVideoFrames,
         snapshot: Arc<Mutex<CallSnapshot>>,
-        playout: Option<PlayoutHandle>,
+        playout: Option<AudioDevice<PwPlayoutStream>>,
     }
 
     fn call_key(encoded: &str) -> Result<Vec<u8>, super::CallConnectError> {
@@ -604,12 +791,14 @@ mod live {
             let mixer_tracks: SharedAudioMixer = Arc::new(Mutex::new(HashMap::new()));
             let remote_audio_tasks: RemoteTaskMap = Arc::new(Mutex::new(HashMap::new()));
 
-            let output_stop = Arc::new(AtomicBool::new(false));
-            let playout = start_audio_playout(
-                mixer_tracks.clone(),
-                call_volume_x100.clone(),
-                output_stop.clone(),
-            );
+            let playout =
+                match start_audio_playout(mixer_tracks.clone(), call_volume_x100.clone()).await {
+                    Ok(playout) => playout,
+                    Err(_) => {
+                        let _ = room.close().await;
+                        return Err(super::CallConnectError::Audio);
+                    }
+                };
 
             let ev_frames = frames.clone();
             let ev_snapshot = snapshot.clone();
@@ -1074,7 +1263,6 @@ mod live {
                 indicators,
                 stream_volumes,
                 mixer: mixer_tracks,
-                output_stop,
                 audio_stop,
                 mic_enabled,
                 mic_gain_x100,
@@ -1085,8 +1273,7 @@ mod live {
                 audio_settings,
                 mic_handle: None,
                 cam_handle: None,
-                screen_handle: None,
-                screen_audio_handle: None,
+                share: None,
                 active_screen_preset: Arc::new(Mutex::new(initial_preset)),
                 active_screen_fps,
                 frames,
@@ -1124,11 +1311,16 @@ mod live {
                 .unwrap_or_default()
         }
 
-        pub fn set_mic_enabled(&self, enabled: bool) {
-            self.mic_enabled.store(enabled, Ordering::Relaxed);
-            self.indicators.send_modify(|state| state[0] = !enabled);
-            if let Ok(mut s) = self.snapshot.lock() {
-                s.mic_enabled = enabled;
+        pub fn mic_control(&self) -> impl Fn(bool) + Send + Sync + 'static {
+            let mic = self.mic_enabled.clone();
+            let indicators = self.indicators.clone();
+            let snapshot = self.snapshot.clone();
+            move |enabled| {
+                mic.store(enabled, Ordering::Release);
+                indicators.send_modify(|state| state[0] = !enabled);
+                if let Ok(mut s) = snapshot.lock() {
+                    s.mic_enabled = enabled;
+                }
             }
         }
 
@@ -1280,83 +1472,144 @@ mod live {
         }
 
         pub async fn stop_screen_sharing(&mut self) {
-            if let Some(h) = self.screen_audio_handle.take() {
-                h.shutdown(&self.room).await;
-            }
-            if let Some(h) = self.screen_handle.take() {
-                h.shutdown(&self.room).await;
-            }
-            if let Ok(mut f) = self.frames.lock() {
-                f.remove("local:screen");
-            }
-            if let Ok(mut s) = self.snapshot.lock() {
-                s.screen_sharing = false;
-                s.screen_audio_enabled = false;
+            if let Some(mut share) = self.share.take() {
+                share.end.send_replace(true);
+                let _ = (&mut share.cleanup).await;
             }
         }
 
         pub async fn start_screen_sharing(
             &mut self,
-            req: ScreenShareRequest,
+            prepared: PreparedShare,
+            cancelled: impl Future<Output = ()>,
         ) -> Result<(), String> {
+            let end = prepared.end.clone();
+            let startup = self.publish_share(prepared);
+            tokio::pin!(startup);
+            tokio::select! {
+                biased;
+                _ = cancelled => {
+                    // Finish any pending publication so its resources can be released.
+                    end.send_replace(true);
+                    let _ = startup.await;
+                    Err("Screen share cancelled".into())
+                },
+                result = &mut startup => result,
+            }
+        }
+
+        async fn publish_share(&mut self, prepared: PreparedShare) -> Result<(), String> {
             self.stop_screen_sharing().await;
+            let PreparedShare {
+                request: req,
+                end,
+                portal,
+            } = prepared;
+            if *end.borrow() {
+                return Err("Screen share cancelled".into());
+            }
             let target_fps = req.target_fps.clamp(30, 144);
             if let Ok(mut p) = self.active_screen_preset.lock() {
                 *p = req.preset;
             }
             self.active_screen_fps.store(target_fps, Ordering::Relaxed);
 
-            let (video_handle, detected_title) = start_screen_publisher(
-                self.room.clone(),
-                self.frames.clone(),
-                &req,
-                self.active_screen_preset.clone(),
-                self.active_screen_fps.clone(),
-            )
-            .await?;
-
-            // The remote peer can request a stop while system audio is still starting.
-            self.screen_handle = Some(video_handle);
+            let (video, title) = if let Some(source) = portal {
+                start_wayland_screen_publisher(
+                    self.room.clone(),
+                    self.frames.clone(),
+                    &req,
+                    self.active_screen_preset.clone(),
+                    self.active_screen_fps.clone(),
+                    source,
+                    end.clone(),
+                )
+                .await?
+            } else {
+                let video = start_x11_screen_publisher(
+                    self.room.clone(),
+                    self.frames.clone(),
+                    &req,
+                    self.active_screen_preset.clone(),
+                    self.active_screen_fps.clone(),
+                    end.clone(),
+                )
+                .await?;
+                (video, req.source_title.clone())
+            };
             if let Ok(mut s) = self.snapshot.lock() {
                 s.screen_sharing = true;
-            }
-            let mut audio_active = false;
-            let mut audio_warning: Option<String> = None;
-            if req.capture_audio {
-                self.stream_volumes.set("local", 100);
-                match start_screen_audio_publisher(
-                    self.room.clone(),
-                    self.stream_volumes.level("local"),
-                    &req,
-                    detected_title.as_deref(),
-                )
-                .await
-                {
-                    Ok(ah) => {
-                        self.screen_audio_handle = Some(ah);
-                        audio_active = true;
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "screen audio capture unavailable");
-                        audio_warning = Some(e);
-                    }
-                }
-            }
-
-            if let Ok(mut s) = self.snapshot.lock() {
-                s.screen_audio_enabled = audio_active;
                 s.screen_mode = req.mode;
                 s.active_preset = req.preset;
                 s.active_fps = target_fps;
-                s.error_text = audio_warning;
+                s.error_text = None;
             }
+
+            let mut audio = None;
+            if req.capture_audio && !*end.borrow() {
+                self.stream_volumes.set("local", 100);
+                let result = start_screen_audio_publisher(
+                    self.room.clone(),
+                    self.stream_volumes.level("local"),
+                    &req,
+                    title.as_deref(),
+                    end.subscribe(),
+                )
+                .await;
+                match result {
+                    Ok(handle) => audio = Some(handle),
+                    Err(error) => {
+                        tracing::warn!(%error, "screen audio capture unavailable");
+                        if let Ok(mut s) = self.snapshot.lock() {
+                            s.error_text = Some(error);
+                        }
+                    }
+                }
+            }
+            if let Ok(mut s) = self.snapshot.lock() {
+                s.screen_audio_enabled = audio.is_some() && !*end.borrow();
+            }
+
+            // OS, capture and call controls all terminate this same pair of tracks.
+            let room = self.room.clone();
+            let frames = self.frames.clone();
+            let snapshot = self.snapshot.clone();
+            let mut ended = end.subscribe();
+            let cleanup = tokio::spawn(async move {
+                let _ = ended.wait_for(|done| *done).await;
+                if let Ok(mut s) = snapshot.lock() {
+                    s.screen_sharing = false;
+                    s.screen_audio_enabled = false;
+                    s.remote_stop_screen_requested = false;
+                }
+                let stop_audio = async {
+                    if let Some(audio) = audio {
+                        audio.shutdown(&room).await;
+                    }
+                };
+                tokio::join!(video.shutdown(&room), stop_audio);
+                if let Ok(mut f) = frames.lock() {
+                    f.remove("local:screen");
+                }
+            });
+            self.share = Some(ActiveShare { end, cleanup });
             Ok(())
         }
 
         pub async fn switch_audio(&mut self, input: bool) -> Result<(), String> {
             if input {
-                if let Some(h) = self.mic_handle.take() {
-                    h.shutdown(&self.room).await;
+                if let Some(mic) = &mut self.mic_handle {
+                    let next = start_capture(
+                        self.mic_enabled.clone(),
+                        self.mic_gain_x100.clone(),
+                        self.ns_level.clone(),
+                        self.click_suppression.clone(),
+                        self.local_speaking.clone(),
+                        mic.feed.clone(),
+                    )
+                    .await?;
+                    std::mem::replace(&mut mic.input, next).shutdown().await;
+                    return Ok(());
                 }
                 self.mic_handle = Some(
                     start_mic_publisher(
@@ -1371,33 +1624,24 @@ mod live {
                     .await?,
                 );
             } else {
-                self.output_stop.store(true, Ordering::Relaxed);
-                if let Some(output) = self.playout.take() {
+                let next =
+                    start_audio_playout(self.mixer.clone(), self.call_volume_x100.clone()).await?;
+                if let Some(output) = self.playout.replace(next) {
                     output.shutdown().await;
                 }
-                self.output_stop = Arc::new(AtomicBool::new(false));
-                self.playout = Some(start_audio_playout(
-                    self.mixer.clone(),
-                    self.call_volume_x100.clone(),
-                    self.output_stop.clone(),
-                ));
             }
             Ok(())
         }
         pub async fn disconnect(mut self) {
-            if let Some(h) = self.screen_audio_handle.take() {
-                h.shutdown(&self.room).await;
-            }
-            if let Some(h) = self.screen_handle.take() {
-                h.shutdown(&self.room).await;
-            }
+            self.mic_enabled.store(false, Ordering::Release);
+            self.stop_screen_sharing().await;
             if let Some(h) = self.cam_handle.take() {
                 h.shutdown(&self.room).await;
             }
             if let Some(h) = self.mic_handle.take() {
-                h.shutdown(&self.room).await;
+                h.input.shutdown().await;
+                h.track.shutdown(&self.room).await;
             }
-            self.output_stop.store(true, Ordering::Relaxed);
             self.audio_stop.store(true, Ordering::Relaxed);
             self.room_events_task.abort();
             let _ = self.room.close().await;
@@ -1407,15 +1651,19 @@ mod live {
         }
     }
 
-    fn start_audio_playout(
+    async fn start_audio_playout(
         mixer: SharedAudioMixer,
         call_volume_x100: Arc<AtomicU32>,
-        stop: Arc<AtomicBool>,
-    ) -> PlayoutHandle {
-        if pipewire::is_available() {
+    ) -> Result<AudioDevice<PwPlayoutStream>, String> {
+        if pipewire::is_available() && !crate::devices::uses_alsa(false) {
+            let (started, ready) = oneshot::channel();
+            let mut first = Some(started);
             let pw_mixer = mixer.clone();
             let pw_vol = call_volume_x100.clone();
             match PwPlayoutStream::start(move |out: &mut [f32], max_frames: u32| -> u32 {
+                if let Some(tx) = first.take() {
+                    let _ = tx.send(());
+                }
                 let frames = max_frames as usize;
                 let Ok(mut tracks) = pw_mixer.lock() else {
                     let end = (frames * 2).min(out.len());
@@ -1435,10 +1683,9 @@ mod live {
             }) {
                 Ok(pw_stream) => {
                     tracing::info!("audio playout backend: native PipeWire (48 kHz stereo)");
-                    return PlayoutHandle {
-                        pw: Some(pw_stream),
-                        cpal_thread: None,
-                    };
+                    if let Ok(device) = AudioDevice::pipewire(pw_stream, ready).await {
+                        return Ok(device);
+                    }
                 }
                 Err(err) => {
                     tracing::info!(
@@ -1449,11 +1696,11 @@ mod live {
             }
         }
 
-        let th = std::thread::spawn(move || {
+        AudioDevice::cpal(move || {
             let host = cpal::default_host();
             let Some(device) = crate::devices::fallback(&host, false) else {
                 tracing::warn!("no default audio output device found");
-                return;
+                return None;
             };
 
             let native_cfg = cpal::StreamConfig {
@@ -1471,53 +1718,60 @@ mod live {
                 let mut phase: f64 = 0.0;
                 let mut cur_frame: [f32; 2] = [0.0, 0.0];
                 let mut next_frame: [f32; 2] = [0.0, 0.0];
+                let (started, ready) = oneshot::channel();
+                let mut first = Some(started);
 
-                device.build_output_stream(
-                    cfg,
-                    move |data: &mut [f32], _| {
-                        let Ok(mut tracks) = mixer_cb.lock() else {
-                            data.fill(0.0);
-                            return;
-                        };
-                        let vol = playback_gain(vol_cb.load(Ordering::Relaxed) as u16);
-                        let frames_out = data.len() / out_channels;
-                        if out_rate == AUDIO_SAMPLE_RATE {
-                            for i in 0..frames_out {
-                                let [l, r] = pop_mixed_frame(&mut tracks, vol);
-                                let base = i * out_channels;
-                                if out_channels == 1 {
-                                    data[base] = (l + r) * 0.5;
-                                } else {
-                                    data[base] = l;
-                                    data[base + 1] = r;
-                                    data[base + 2..base + out_channels].fill(0.0);
+                device
+                    .build_output_stream(
+                        cfg,
+                        move |data: &mut [f32], _| {
+                            if let Some(tx) = first.take() {
+                                let _ = tx.send(());
+                            }
+                            let Ok(mut tracks) = mixer_cb.lock() else {
+                                data.fill(0.0);
+                                return;
+                            };
+                            let vol = playback_gain(vol_cb.load(Ordering::Relaxed) as u16);
+                            let frames_out = data.len() / out_channels;
+                            if out_rate == AUDIO_SAMPLE_RATE {
+                                for i in 0..frames_out {
+                                    let [l, r] = pop_mixed_frame(&mut tracks, vol);
+                                    let base = i * out_channels;
+                                    if out_channels == 1 {
+                                        data[base] = (l + r) * 0.5;
+                                    } else {
+                                        data[base] = l;
+                                        data[base + 1] = r;
+                                        data[base + 2..base + out_channels].fill(0.0);
+                                    }
+                                }
+                            } else {
+                                for i in 0..frames_out {
+                                    while phase >= 1.0 {
+                                        phase -= 1.0;
+                                        cur_frame = next_frame;
+                                        next_frame = pop_mixed_frame(&mut tracks, vol);
+                                    }
+                                    let t = phase as f32;
+                                    let l = cur_frame[0] + (next_frame[0] - cur_frame[0]) * t;
+                                    let r = cur_frame[1] + (next_frame[1] - cur_frame[1]) * t;
+                                    phase += ratio;
+                                    let base = i * out_channels;
+                                    if out_channels == 1 {
+                                        data[base] = (l + r) * 0.5;
+                                    } else {
+                                        data[base] = l;
+                                        data[base + 1] = r;
+                                        data[base + 2..base + out_channels].fill(0.0);
+                                    }
                                 }
                             }
-                        } else {
-                            for i in 0..frames_out {
-                                while phase >= 1.0 {
-                                    phase -= 1.0;
-                                    cur_frame = next_frame;
-                                    next_frame = pop_mixed_frame(&mut tracks, vol);
-                                }
-                                let t = phase as f32;
-                                let l = cur_frame[0] + (next_frame[0] - cur_frame[0]) * t;
-                                let r = cur_frame[1] + (next_frame[1] - cur_frame[1]) * t;
-                                phase += ratio;
-                                let base = i * out_channels;
-                                if out_channels == 1 {
-                                    data[base] = (l + r) * 0.5;
-                                } else {
-                                    data[base] = l;
-                                    data[base + 1] = r;
-                                    data[base + 2..base + out_channels].fill(0.0);
-                                }
-                            }
-                        }
-                    },
-                    |err| tracing::warn!(error = %err, "audio playout stream error"),
-                    None,
-                )
+                        },
+                        |err| tracing::warn!(error = %err, "audio playout stream error"),
+                        None,
+                    )
+                    .map(|stream| (stream, ready))
             };
 
             let stream = build_for(native_cfg).or_else(|_| {
@@ -1527,24 +1781,12 @@ mod live {
                 build_for(fallback.into()).map_err(|e| format!("output stream failed: {e}"))
             });
 
-            let Ok(stream) = stream else {
-                tracing::warn!("failed to open audio output stream");
-                return;
-            };
-            if stream.play().is_err() {
-                return;
-            }
+            let (stream, ready) = stream.ok()?;
+            stream.play().ok()?;
             tracing::info!("audio playout backend: cpal");
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            drop(stream);
-        });
-
-        PlayoutHandle {
-            pw: None,
-            cpal_thread: Some(th),
-        }
+            Some((stream, ready))
+        })
+        .await
     }
 
     struct MicDspProcessor {
@@ -1704,19 +1946,17 @@ mod live {
         }
     }
 
-    fn start_capture(
-        stop: Arc<AtomicBool>,
+    async fn start_capture(
         mic_enabled: Arc<AtomicBool>,
         mic_gain_x100: Arc<AtomicU32>,
         ns_level: Arc<AtomicU8>,
         click_suppression: Arc<AtomicU8>,
         local_speaking: Arc<AtomicBool>,
         tx: tokio::sync::mpsc::Sender<Vec<i16>>,
-    ) -> (Option<PwMicStream>, Option<std::thread::JoinHandle<()>>) {
-        let mut pw_mic_handle: Option<PwMicStream> = None;
-        let mut cpal_thread: Option<std::thread::JoinHandle<()>> = None;
-
-        if pipewire::is_available() {
+    ) -> Result<AudioDevice<PwMicStream>, String> {
+        if pipewire::is_available() && !crate::devices::uses_alsa(true) {
+            let (started, ready) = oneshot::channel();
+            let mut first = Some(started);
             let pw_mic_on = mic_enabled.clone();
             let pw_gain = mic_gain_x100.clone();
             let pw_ns = ns_level.clone();
@@ -1726,7 +1966,10 @@ mod live {
             let mut dsp = MicDspProcessor::new();
 
             match PwMicStream::start(move |samples: &[f32], _frames: u32, channels: u32| {
-                let muted = !pw_mic_on.load(Ordering::Relaxed);
+                if let Some(tx) = first.take() {
+                    let _ = tx.send(());
+                }
+                let muted = !pw_mic_on.load(Ordering::Acquire);
                 let vol = pw_gain.load(Ordering::Relaxed) as u8;
                 let ns = pw_ns.load(Ordering::Relaxed);
                 let click = pw_click.load(Ordering::Relaxed);
@@ -1746,7 +1989,9 @@ mod live {
                     tracing::info!(
                         "microphone backend: native PipeWire (48 kHz stereo, 510 kbps Opus, RNNoise + studio leveler)"
                     );
-                    pw_mic_handle = Some(stream);
+                    if let Ok(device) = AudioDevice::pipewire(stream, ready).await {
+                        return Ok(device);
+                    }
                 }
                 Err(err) => {
                     tracing::info!(
@@ -1757,98 +2002,82 @@ mod live {
             }
         }
 
-        if pw_mic_handle.is_none() {
-            let thread_stop = stop.clone();
-            let thread_mic_on = mic_enabled.clone();
-            let thread_gain = mic_gain_x100.clone();
-            let thread_ns = ns_level.clone();
-            let thread_click = click_suppression.clone();
-            let thread_speak = local_speaking.clone();
-            let thread_tx = tx.clone();
+        AudioDevice::cpal(move || {
+            let host = cpal::default_host();
+            let device = crate::devices::fallback(&host, true)?;
+            let candidates: Vec<cpal::StreamConfig> = {
+                let mut v = vec![
+                    cpal::StreamConfig {
+                        channels: 1,
+                        sample_rate: AUDIO_SAMPLE_RATE,
+                        buffer_size: cpal::BufferSize::Default,
+                    },
+                    cpal::StreamConfig {
+                        channels: 2,
+                        sample_rate: AUDIO_SAMPLE_RATE,
+                        buffer_size: cpal::BufferSize::Default,
+                    },
+                ];
+                if let Ok(def) = device.default_input_config() {
+                    v.push(def.into());
+                }
+                v
+            };
 
-            cpal_thread = Some(std::thread::spawn(move || {
-                let host = cpal::default_host();
-                let Some(device) = crate::devices::fallback(&host, true) else {
-                    return;
-                };
+            let mut opened_stream = None;
+            for cfg in candidates {
+                let in_channels = usize::from(cfg.channels).max(1);
+                let in_rate = cfg.sample_rate.max(1);
 
-                let candidates: Vec<cpal::StreamConfig> = {
-                    let mut v = vec![
-                        cpal::StreamConfig {
-                            channels: 1,
-                            sample_rate: AUDIO_SAMPLE_RATE,
-                            buffer_size: cpal::BufferSize::Default,
-                        },
-                        cpal::StreamConfig {
-                            channels: 2,
-                            sample_rate: AUDIO_SAMPLE_RATE,
-                            buffer_size: cpal::BufferSize::Default,
-                        },
-                    ];
-                    if let Ok(def) = device.default_input_config() {
-                        v.push(def.into());
-                    }
-                    v
-                };
+                let stop_on_muted = mic_enabled.clone();
+                let gain_ref = mic_gain_x100.clone();
+                let ns_ref = ns_level.clone();
+                let click_ref = click_suppression.clone();
+                let speak_ref = local_speaking.clone();
+                let tx_cb = tx.clone();
+                let mut dsp = MicDspProcessor::new();
+                let (started, ready) = oneshot::channel();
+                let mut first = Some(started);
 
-                let mut opened_stream = None;
-                for cfg in candidates {
-                    let in_channels = usize::from(cfg.channels).max(1);
-                    let in_rate = cfg.sample_rate.max(1);
-
-                    let stop_on_muted = thread_mic_on.clone();
-                    let gain_ref = thread_gain.clone();
-                    let ns_ref = thread_ns.clone();
-                    let click_ref = thread_click.clone();
-                    let speak_ref = thread_speak.clone();
-                    let tx_cb = thread_tx.clone();
-                    let mut dsp = MicDspProcessor::new();
-
-                    if let Ok(stream) = device.build_input_stream(
-                        cfg,
-                        move |data: &[f32], _| {
-                            let muted = !stop_on_muted.load(Ordering::Relaxed);
-                            let vol = gain_ref.load(Ordering::Relaxed) as u8;
-                            let ns = ns_ref.load(Ordering::Relaxed);
-                            let click = click_ref.load(Ordering::Relaxed);
-                            dsp.process_interleaved(
-                                data,
-                                in_channels,
-                                in_rate,
-                                muted,
-                                vol,
-                                ns,
-                                click,
-                                &speak_ref,
-                                &tx_cb,
-                            );
-                        },
-                        |err| tracing::warn!(error = %err, "mic input stream error"),
-                        None,
-                    ) && stream.play().is_ok()
-                    {
-                        tracing::info!(
-                            channels = in_channels,
-                            rate = in_rate,
-                            "microphone backend: cpal (510 kbps Opus, RNNoise + studio leveler)"
+                if let Ok(stream) = device.build_input_stream(
+                    cfg,
+                    move |data: &[f32], _| {
+                        if let Some(tx) = first.take() {
+                            let _ = tx.send(());
+                        }
+                        let muted = !stop_on_muted.load(Ordering::Acquire);
+                        let vol = gain_ref.load(Ordering::Relaxed) as u8;
+                        let ns = ns_ref.load(Ordering::Relaxed);
+                        let click = click_ref.load(Ordering::Relaxed);
+                        dsp.process_interleaved(
+                            data,
+                            in_channels,
+                            in_rate,
+                            muted,
+                            vol,
+                            ns,
+                            click,
+                            &speak_ref,
+                            &tx_cb,
                         );
-                        opened_stream = Some(stream);
-                        break;
-                    }
+                    },
+                    |err| tracing::warn!(error = %err, "mic input stream error"),
+                    None,
+                ) && stream.play().is_ok()
+                {
+                    tracing::info!(
+                        channels = in_channels,
+                        rate = in_rate,
+                        "microphone backend: cpal (510 kbps Opus, RNNoise + studio leveler)"
+                    );
+                    opened_stream = Some((stream, ready));
+                    break;
                 }
+            }
 
-                let Some(stream) = opened_stream else {
-                    tracing::warn!("failed to open any microphone input stream");
-                    return;
-                };
-                while !thread_stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                drop(stream);
-            }));
-        }
-
-        (pw_mic_handle, cpal_thread)
+            opened_stream
+        })
+        .await
     }
 
     pub mod voice {
@@ -1871,8 +2100,7 @@ mod live {
             let clicks = Arc::new(AtomicU8::new(audio.click_suppression));
             let delay = Arc::new(AtomicU32::new(u32::from(delay)));
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-            let (mic, thread) = start_capture(
-                stop.clone(),
+            let input = start_capture(
                 Arc::new(AtomicBool::new(true)),
                 gain.clone(),
                 noise.clone(),
@@ -1881,17 +2109,19 @@ mod live {
                 tx,
             );
             let mixer = Arc::new(Mutex::new(HashMap::new()));
-            let output =
-                start_audio_playout(mixer.clone(), Arc::new(AtomicU32::new(100)), stop.clone());
+            let output = start_audio_playout(mixer.clone(), Arc::new(AtomicU32::new(100)));
             let lag = delay.clone();
             let stopped = stop.clone();
             let task = tokio::spawn(async move {
+                let (Ok(mic), Ok(output)) = tokio::join!(input, output) else {
+                    return;
+                };
                 let mut queue = VecDeque::new();
                 while let Ok(Some(packet)) =
                     tokio::time::timeout(Duration::from_secs(3), rx.recv()).await
                 {
                     if stopped.load(Ordering::Relaxed)
-                        || output.cpal_thread.as_ref().is_some_and(|t| t.is_finished())
+                        || output.worker.as_ref().is_some_and(|t| t.is_finished())
                     {
                         break;
                     }
@@ -1915,10 +2145,7 @@ mod live {
                     }
                 }
                 stopped.store(true, Ordering::Relaxed);
-                drop(mic);
-                if let Some(thread) = thread {
-                    let _ = tokio::task::spawn_blocking(move || thread.join()).await;
-                }
+                mic.shutdown().await;
                 output.shutdown().await;
             });
             Self {
@@ -1958,7 +2185,7 @@ mod live {
         click_suppression: Arc<AtomicU8>,
         local_speaking: Arc<AtomicBool>,
         snapshot: Arc<Mutex<CallSnapshot>>,
-    ) -> Result<StopHandle, String> {
+    ) -> Result<MicTrack, String> {
         // Disable WebRTC APM completely: playout runs natively outside WebRTC APM, and our
         // 48 kHz RNNoise + click suppressor + StudioVoiceLeveler DSP runs cleanly pre-Opus.
         let src_opts = AudioSourceOptions {
@@ -1984,34 +2211,39 @@ mod live {
             ..Default::default()
         };
 
-        let pub_res = room
-            .local_participant()
-            .publish_track(LocalTrack::Audio(track.clone()), publish_opts)
-            .await
-            .map_err(|e| format!("failed to publish microphone: {e}"))?;
-
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
-
-        let (pw_mic_handle, cpal_thread) = start_capture(
-            stop.clone(),
-            mic_enabled,
+        let (feed, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
+        let input = start_capture(
+            mic_enabled.clone(),
             mic_gain_x100,
             ns_level,
             click_suppression,
             local_speaking.clone(),
-            tx,
-        );
+            feed.clone(),
+        )
+        .await?;
+
+        let pub_res = room
+            .local_participant()
+            .publish_track(LocalTrack::Audio(track), publish_opts)
+            .await
+            .map_err(|e| format!("failed to publish microphone: {e}"))?;
+        // Never publish samples collected before the track was ready.
+        while rx.try_recv().is_ok() {}
         let task_stop = stop.clone();
         let task_speak = local_speaking;
         let task = tokio::spawn(async move {
             let samples_per_channel = AUDIO_SAMPLE_RATE / 100;
             let mut last_speak = false;
-            while let Some(pcm) = rx.recv().await {
+            while let Some(mut pcm) = rx.recv().await {
                 if task_stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let cur_speak = task_speak.load(Ordering::Relaxed);
+                let unmuted = mic_enabled.load(Ordering::Acquire);
+                if !unmuted {
+                    pcm.fill(0);
+                }
+                let cur_speak = unmuted && task_speak.load(Ordering::Relaxed);
                 if cur_speak != last_speak {
                     last_speak = cur_speak;
                     if let Ok(mut s) = snapshot.lock() {
@@ -2031,17 +2263,20 @@ mod live {
             }
         });
 
-        Ok(StopHandle {
-            stop,
-            wake_slot: None,
-            track_sid: Some(pub_res.sid()),
-            task: Some(task),
-            thread: cpal_thread,
-            aux_thread: None,
-            pw_video: None,
-            pw_audio: None,
-            pw_mic: pw_mic_handle,
-            portal_close: None,
+        Ok(MicTrack {
+            input,
+            feed,
+            track: StopHandle {
+                stop,
+                wake_slot: None,
+                track_sid: Some(pub_res.sid()),
+                task: Some(task),
+                thread: None,
+                aux_thread: None,
+                pw_video: None,
+                pw_audio: None,
+                portal_close: None,
+            },
         })
     }
 
@@ -2050,6 +2285,7 @@ mod live {
         level: super::StreamLevel,
         req: &ScreenShareRequest,
         detected_video_title: Option<&str>,
+        ended: watch::Receiver<bool>,
     ) -> Result<StopHandle, String> {
         if !pipewire::is_available() {
             return Err("PipeWire audio capture unavailable".to_string());
@@ -2070,7 +2306,11 @@ mod live {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<i16>>(64);
         let mut accum: Vec<i16> = Vec::with_capacity(chunk_samples * 2);
 
+        let capture_ended = ended.clone();
         let audio_cb = move |samples: &[f32], _frames: u32, _channels: u32| {
+            if *capture_ended.borrow() {
+                return;
+            }
             for &s in samples {
                 accum.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
                 if accum.len() >= chunk_samples {
@@ -2080,30 +2320,16 @@ mod live {
             }
         };
 
-        let pw_audio = match (&req.mode, &req.audio_target) {
-            (_, ScreenAudioTarget::System) | (ScreenShareMode::Screen, ScreenAudioTarget::Auto) => {
-                PwAudioStream::start_system_excluding_self(audio_cb)?
-            }
-            (
-                _,
-                ScreenAudioTarget::App {
-                    pid,
-                    serial,
-                    app_name,
-                },
-            ) => PwAudioStream::start_app(*pid, serial.as_deref(), app_name.as_deref(), audio_cb)?,
-            (ScreenShareMode::Window, ScreenAudioTarget::Auto) => {
-                let candidate_title = detected_video_title
-                    .filter(|s| !s.trim().is_empty())
-                    .or(req.source_title.as_deref());
-                if req.source_pid.is_some() || candidate_title.is_some() {
-                    PwAudioStream::start_app(req.source_pid, None, candidate_title, audio_cb)?
-                } else {
-                    // Wayland portal hid the window title/PID; fall back to system audio (excl. Seika)
-                    // rather than silent capture.
-                    PwAudioStream::start_system_excluding_self(audio_cb)?
-                }
-            }
+        let route = req
+            .audio_route(detected_video_title, list_audio_apps)
+            .ok_or("Unable to isolate window audio")?;
+        if *ended.borrow() {
+            return Err("Screen share cancelled".into());
+        }
+        let pw_audio = match route {
+            AudioRoute::System => PwAudioStream::start_system_excluding_self(audio_cb)?,
+            AudioRoute::Stream(serial) => PwAudioStream::start_app(None, Some(&serial), audio_cb)?,
+            AudioRoute::Process(pid) => PwAudioStream::start_app(Some(pid), None, audio_cb)?,
         };
 
         let publish_opts = TrackPublishOptions {
@@ -2127,7 +2353,7 @@ mod live {
         let task = tokio::spawn(async move {
             let samples_per_channel = AUDIO_SAMPLE_RATE / 100;
             while let Some(mut pcm) = rx.recv().await {
-                if task_stop.load(Ordering::Relaxed) {
+                if task_stop.load(Ordering::Relaxed) || *ended.borrow() {
                     break;
                 }
                 crate::audio_dsp::apply_share_volume(&mut pcm, level.load(Ordering::Relaxed));
@@ -2150,7 +2376,6 @@ mod live {
             aux_thread: None,
             pw_video: None,
             pw_audio: Some(pw_audio),
-            pw_mic: None,
             portal_close: None,
         })
     }
@@ -2695,30 +2920,10 @@ mod live {
         })
     }
 
-    async fn start_screen_publisher(
-        room: Arc<Room>,
-        frames: SharedVideoFrames,
+    async fn select_portal_source(
         req: &ScreenShareRequest,
-        active_preset: Arc<Mutex<ScreenQualityPreset>>,
-        active_fps: Arc<AtomicU32>,
-    ) -> Result<(StopHandle, Option<String>), String> {
-        let display = detect_display_backend();
-        if display == DisplayBackend::Wayland {
-            return start_wayland_screen_publisher(room, frames, req, active_preset, active_fps)
-                .await;
-        }
-        let handle =
-            start_x11_screen_publisher(room, frames, req, active_preset, active_fps).await?;
-        Ok((handle, req.source_title.clone()))
-    }
-
-    async fn start_wayland_screen_publisher(
-        room: Arc<Room>,
-        frames: SharedVideoFrames,
-        req: &ScreenShareRequest,
-        active_preset: Arc<Mutex<ScreenQualityPreset>>,
-        active_fps: Arc<AtomicU32>,
-    ) -> Result<(StopHandle, Option<String>), String> {
+        end: watch::Sender<bool>,
+    ) -> Result<PortalSource, String> {
         if !pipewire::is_available() {
             return Err(
                 "PipeWire (libpipewire-0.3.so.0) is required for Wayland screen sharing"
@@ -2735,6 +2940,28 @@ mod live {
             .create_session(Default::default())
             .await
             .map_err(|e| format!("Failed to create portal session: {e}"))?;
+
+        let session = Arc::new(session);
+        let monitor = session.clone();
+        let (close, close_rx) = oneshot::channel::<()>();
+        let (ready, ready_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok(closed) = monitor.receive_closed().await {
+                tokio::pin!(closed);
+                let _ = ready.send(());
+                tokio::select! {
+                    _ = close_rx => {},
+                    _ = closed.next() => {
+                        end.send_replace(true);
+                        return;
+                    }
+                }
+            }
+            let _ = monitor.close().await;
+        });
+        ready_rx
+            .await
+            .map_err(|_| "Cannot monitor portal lifetime")?;
 
         let portal_sources = match req.mode {
             ScreenShareMode::Screen => SourceType::MONITOR,
@@ -2762,7 +2989,6 @@ mod live {
             .map_err(|e| format!("Screen share cancelled: {e}"))?;
 
         let Some(pw_stream_info) = start_resp.streams().first() else {
-            let _ = session.close().await;
             return Err("No screen or window was selected".to_string());
         };
         let node_id = pw_stream_info.pipe_wire_node_id();
@@ -2779,22 +3005,61 @@ mod live {
             .await
             .map_err(|e| format!("Failed to open PipeWire remote fd: {e}"))?;
 
-        let published = match publish_screen_track(
+        Ok(PortalSource {
+            fd: pw_fd,
+            node_id,
+            size: (init_w, init_h),
+            close,
+        })
+    }
+
+    async fn first_frame_ready(
+        first: oneshot::Receiver<()>,
+        mut ended: watch::Receiver<bool>,
+    ) -> bool {
+        tokio::select! {
+            biased;
+            _ = ended.wait_for(|done| *done) => false,
+            first = tokio::time::timeout(Duration::from_secs(8), first) => matches!(first, Ok(Ok(()))),
+        }
+    }
+
+    async fn wait_for_video(
+        room: &Room,
+        frames: &SharedVideoFrames,
+        handle: StopHandle,
+        first: oneshot::Receiver<()>,
+        ended: watch::Receiver<bool>,
+    ) -> Result<StopHandle, String> {
+        if first_frame_ready(first, ended).await {
+            Ok(handle)
+        } else {
+            handle.shutdown(room).await;
+            if let Ok(mut f) = frames.lock() {
+                f.remove("local:screen");
+            }
+            Err("Screen capture ended before its first frame".into())
+        }
+    }
+
+    async fn start_wayland_screen_publisher(
+        room: Arc<Room>,
+        frames: SharedVideoFrames,
+        req: &ScreenShareRequest,
+        active_preset: Arc<Mutex<ScreenQualityPreset>>,
+        active_fps: Arc<AtomicU32>,
+        source: PortalSource,
+        end: watch::Sender<bool>,
+    ) -> Result<(StopHandle, Option<String>), String> {
+        let published = publish_screen_track(
             &room,
-            init_w,
-            init_h,
+            source.size.0,
+            source.size.1,
             req.preset,
             active_preset.clone(),
             active_fps.clone(),
         )
-        .await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = session.close().await;
-                return Err(e);
-            }
-        };
+        .await?;
 
         let sink_for_cb = published.sink.clone();
         let frames_for_cb = frames.clone();
@@ -2805,68 +3070,54 @@ mod live {
 
         // Request up to 144 FPS from PipeWire so live FPS changes (30/60/120/144) take effect
         // immediately without reopening the XDG Desktop Portal session.
-        let pw_video = match PwVideoStream::start(pw_fd, node_id, 144, move |w, h, stride, bgra| {
-            sink_for_cb.push_bgra(
-                w,
-                h,
-                stride,
-                bgra,
-                &frames_for_cb,
-                &preset_for_cb,
-                &fps_for_cb,
-                &mut last_sent,
-                &mut last_preview,
-            );
-        }) {
-            Ok(v) => v,
-            Err(e) => {
-                published.stop.store(true, Ordering::Relaxed);
-                if let Some(slot) = &published.wake_slot {
-                    slot.1.notify_all();
-                }
-                if let Some(th) = published.enc_thread {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = th.join();
-                    })
-                    .await;
-                }
-                let _ = room
-                    .local_participant()
-                    .unpublish_track(&published.track_sid)
-                    .await;
-                let _ = session.close().await;
-                return Err(e);
-            }
+        let (first_tx, first_rx) = oneshot::channel();
+        let mut first = Some(first_tx);
+        let ended = end.subscribe();
+        let mut handle = StopHandle {
+            stop: published.stop,
+            wake_slot: published.wake_slot,
+            track_sid: Some(published.track_sid),
+            task: None,
+            thread: published.enc_thread,
+            aux_thread: None,
+            pw_video: None,
+            pw_audio: None,
+            portal_close: Some(source.close),
         };
-
-        // Brief wait so PipeWire registry can report the window title (for auto per-window audio).
-        if req.mode == ScreenShareMode::Window {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+        let stream =
+            PwVideoStream::start(source.fd, source.node_id, 144, move |w, h, stride, bgra| {
+                if bgra.is_empty() {
+                    end.send_replace(true);
+                    return;
+                }
+                if *end.borrow() {
+                    return;
+                }
+                if let Some(tx) = first.take() {
+                    let _ = tx.send(());
+                }
+                sink_for_cb.push_bgra(
+                    w,
+                    h,
+                    stride,
+                    bgra,
+                    &frames_for_cb,
+                    &preset_for_cb,
+                    &fps_for_cb,
+                    &mut last_sent,
+                    &mut last_preview,
+                );
+            });
+        match stream {
+            Ok(stream) => handle.pw_video = Some(stream),
+            Err(error) => {
+                handle.shutdown(&room).await;
+                return Err(error);
+            }
         }
-        let detected_title = pw_video.node_title();
-
-        // Keep the XDG Desktop Portal session alive until `portal_close` fires on shutdown.
-        let (close_tx, close_rx) = oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let _ = close_rx.await;
-            let _ = session.close().await;
-        });
-
-        Ok((
-            StopHandle {
-                stop: published.stop,
-                wake_slot: published.wake_slot,
-                track_sid: Some(published.track_sid),
-                task: None,
-                thread: published.enc_thread,
-                aux_thread: None,
-                pw_video: Some(pw_video),
-                pw_audio: None,
-                pw_mic: None,
-                portal_close: Some(close_tx),
-            },
-            detected_title,
-        ))
+        let handle = wait_for_video(&room, &frames, handle, first_rx, ended).await?;
+        let title = handle.pw_video.as_ref().and_then(PwVideoStream::node_title);
+        Ok((handle, title))
     }
 
     async fn start_x11_screen_publisher(
@@ -2875,7 +3126,10 @@ mod live {
         req: &ScreenShareRequest,
         active_preset: Arc<Mutex<ScreenQualityPreset>>,
         active_fps: Arc<AtomicU32>,
+        end: watch::Sender<bool>,
     ) -> Result<StopHandle, String> {
+        let wanted_id = req.source_id.ok_or("Missing X11 capture source")?;
+        let wanted_pid = req.source_pid;
         let spec = req.preset.spec();
         let init_w = spec.width.unwrap_or(1920);
         let init_h = spec.height.unwrap_or(1080);
@@ -2892,9 +3146,10 @@ mod live {
 
         let stop = published.stop.clone();
         let thread_stop = stop.clone();
-        let (init_tx, init_rx) = oneshot::channel::<Result<(), String>>();
+        let (init_tx, init_rx) = oneshot::channel();
         let mode = req.mode;
-        let wanted_id = req.source_id;
+        let frames_for_cb = frames.clone();
+        let ended = end.subscribe();
         let sink_for_cb = published.sink.clone();
         let loop_fps = active_fps.clone();
 
@@ -2906,33 +3161,54 @@ mod live {
             let mut dc_opts = DesktopCapturerOptions::new(source_type);
             dc_opts.set_include_cursor(true);
             let Some(mut capturer) = DesktopCapturer::new(dc_opts) else {
-                let _ = init_tx.send(Err(
-                    "DesktopCapturer unavailable on this session".to_string()
-                ));
                 return;
             };
-
-            let sources = capturer.get_source_list();
-            let selected_source = if let Some(target_id) = wanted_id {
-                sources.into_iter().find(|s| s.id() == target_id)
-            } else {
-                sources.into_iter().next()
+            let Some(source) = capturer
+                .get_source_list()
+                .into_iter()
+                .find(|s| s.id() == wanted_id)
+            else {
+                return;
             };
+            if mode == ScreenShareMode::Window
+                && wanted_pid.is_some()
+                && query_x11_window_pid(wanted_id) != wanted_pid
+            {
+                return;
+            }
 
-            let frames_for_cb = frames.clone();
             let preset_for_cb = active_preset.clone();
             let fps_for_cb = active_fps.clone();
             let mut last_sent = FramePacer::default();
             let mut last_preview = FramePacer::default();
 
-            capturer.start_capture(selected_source, move |res| {
-                let Ok(frame) = res else {
-                    return;
+            let mut first = Some(init_tx);
+            let mut last_good_frame = Instant::now();
+            let lost = end.clone();
+            capturer.start_capture(Some(source), move |res| {
+                let frame = match res {
+                    Ok(frame) if !*lost.borrow() => frame,
+                    Err(CaptureError::Temporary)
+                        if last_good_frame.elapsed() < Duration::from_secs(2) =>
+                    {
+                        return;
+                    }
+                    _ => {
+                        lost.send_replace(true);
+                        return;
+                    }
                 };
                 let w = frame.width();
                 let h = frame.height();
                 if w <= 0 || h <= 0 {
+                    if last_good_frame.elapsed() >= Duration::from_secs(2) {
+                        lost.send_replace(true);
+                    }
                     return;
+                }
+                last_good_frame = Instant::now();
+                if let Some(tx) = first.take() {
+                    let _ = tx.send(());
                 }
                 sink_for_cb.push_bgra(
                     w as u32,
@@ -2947,8 +3223,7 @@ mod live {
                 );
             });
 
-            let _ = init_tx.send(Ok(()));
-            while !thread_stop.load(Ordering::Relaxed) {
+            while !thread_stop.load(Ordering::Relaxed) && !*end.borrow() {
                 let cur_fps = loop_fps.load(Ordering::Relaxed).clamp(30, 144);
                 let frame_interval = Duration::from_micros(1_000_000 / u64::from(cur_fps));
                 let tick_start = Instant::now();
@@ -2959,54 +3234,18 @@ mod live {
             }
         });
 
-        match init_rx.await {
-            Ok(Ok(())) => Ok(StopHandle {
-                stop,
-                wake_slot: published.wake_slot,
-                track_sid: Some(published.track_sid),
-                task: None,
-                thread: Some(cap_thread),
-                aux_thread: published.enc_thread,
-                pw_video: None,
-                pw_audio: None,
-                pw_mic: None,
-                portal_close: None,
-            }),
-            Ok(Err(e)) => {
-                stop.store(true, Ordering::Relaxed);
-                if let Some(slot) = &published.wake_slot {
-                    slot.1.notify_all();
-                }
-                if let Some(th) = published.enc_thread {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = th.join();
-                    })
-                    .await;
-                }
-                let _ = room
-                    .local_participant()
-                    .unpublish_track(&published.track_sid)
-                    .await;
-                Err(e)
-            }
-            Err(_) => {
-                stop.store(true, Ordering::Relaxed);
-                if let Some(slot) = &published.wake_slot {
-                    slot.1.notify_all();
-                }
-                if let Some(th) = published.enc_thread {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = th.join();
-                    })
-                    .await;
-                }
-                let _ = room
-                    .local_participant()
-                    .unpublish_track(&published.track_sid)
-                    .await;
-                Err("Screen capture thread exited unexpectedly".to_string())
-            }
-        }
+        let handle = StopHandle {
+            stop,
+            wake_slot: published.wake_slot,
+            track_sid: Some(published.track_sid),
+            task: None,
+            thread: Some(cap_thread),
+            aux_thread: published.enc_thread,
+            pw_video: None,
+            pw_audio: None,
+            portal_close: None,
+        };
+        wait_for_video(&room, &frames, handle, init_rx, ended).await
     }
 
     async fn start_webcam_publisher(
@@ -3121,7 +3360,6 @@ mod live {
                 aux_thread: None,
                 pw_video: None,
                 pw_audio: None,
-                pw_mic: None,
                 portal_close: None,
             }),
             Ok(Err(e)) => {
@@ -3143,6 +3381,33 @@ mod live {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[tokio::test]
+        async fn audio_startup_does_not_report_success_for_a_missing_device() {
+            let failed = AudioDevice::<PwMicStream>::cpal(|| None).await;
+            assert!(failed.is_err());
+            let (tx, rx) = oneshot::channel();
+            drop(tx);
+            assert!(AudioDevice::pipewire((), rx).await.is_err());
+            let (tx, rx) = oneshot::channel();
+            tx.send(()).unwrap();
+            assert!(AudioDevice::pipewire((), rx).await.is_ok());
+        }
+
+        #[tokio::test]
+        async fn video_start_requires_a_frame_and_a_live_source() {
+            let end = watch::Sender::new(false);
+            let (frame, ready) = oneshot::channel();
+            drop(frame);
+            assert!(!first_frame_ready(ready, end.subscribe()).await);
+            let (frame, ready) = oneshot::channel();
+            frame.send(()).unwrap();
+            assert!(first_frame_ready(ready, end.subscribe()).await);
+            let (frame, ready) = oneshot::channel();
+            frame.send(()).unwrap();
+            end.send_replace(true);
+            assert!(!first_frame_ready(ready, end.subscribe()).await);
+        }
 
         #[test]
         fn call_key_requires_exactly_32_decoded_bytes() {
@@ -3233,6 +3498,12 @@ mod stub {
     };
     use crate::{AudioSettings, ScreenQualityPreset};
 
+    impl ScreenShareRequest {
+        pub async fn prepare(self) -> Result<Self, String> {
+            Ok(self)
+        }
+    }
+
     pub struct MicTest;
     impl MicTest {
         pub fn start(_: &AudioSettings, _: u16) -> Self {
@@ -3299,7 +3570,14 @@ mod stub {
             Vec::new()
         }
 
-        pub fn set_mic_enabled(&self, _enabled: bool) {}
+        pub fn mic_control(&self) -> impl Fn(bool) + Send + Sync + 'static {
+            let snapshot = self.snapshot.clone();
+            move |enabled| {
+                if let Ok(mut s) = snapshot.lock() {
+                    s.mic_enabled = enabled;
+                }
+            }
+        }
 
         pub fn set_mic_volume(&mut self, _percent: u8) {}
 
@@ -3366,6 +3644,7 @@ mod stub {
         pub async fn start_screen_sharing(
             &mut self,
             req: ScreenShareRequest,
+            _cancelled: impl Future<Output = ()>,
         ) -> Result<(), String> {
             if let Ok(mut s) = self.snapshot.lock() {
                 s.screen_sharing = true;

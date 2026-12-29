@@ -44,7 +44,7 @@ pub(crate) struct Hardware {
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     drag: Option<Drag>,
     pub camera_rx: Option<oneshot::Receiver<Result<(), String>>>,
-    pub audio_rx: Option<oneshot::Receiver<bool>>,
+    audio_switch: Option<(Kind, String, oneshot::Receiver<bool>)>,
 }
 pub(crate) struct Preview {
     pub raw: Arc<RenderImage>,
@@ -173,35 +173,50 @@ impl SeikaApp {
             self.config.camera_id = id;
             self.sync_camera();
         } else {
+            if self.hardware.audio_switch.is_some() {
+                return;
+            }
             let input = kind == Kind::Input;
             devices::select(input, &id);
-            if input {
-                self.config.input_device = id;
-            } else {
-                self.config.output_device = id;
-                if self.ringtone.is_some() {
-                    self.ringtone = Some(RingtoneHandle::start());
-                }
-            }
-            if self.mic_test.take().is_some() {
-                let _guard = self.rt.enter();
-                self.mic_test = Some(seika_media::rtc::MicTest::start(
-                    &self.audio,
-                    self.config.test_delay,
-                ));
-            }
             if let Some(session) = self.live_session.clone() {
                 let (tx, rx) = oneshot::channel();
-                self.hardware.audio_rx = Some(rx);
+                self.hardware.audio_switch = Some((kind, id, rx));
                 self.rt.spawn(async move {
                     let mut guard = session.lock().await;
-                    if let Some(call) = guard.as_mut() {
+                    if !tx.is_closed()
+                        && let Some(call) = guard.as_mut()
+                    {
                         let _ = tx.send(call.switch_audio(input).await.is_ok());
                     }
                 });
+                return;
             }
+            self.apply_audio_device(kind, id);
         }
         let _ = self.config.save();
+    }
+    fn apply_audio_device(&mut self, kind: Kind, id: String) {
+        if kind == Kind::Input {
+            self.config.input_device = id;
+        } else {
+            self.config.output_device = id;
+            if self.ringtone.is_some() {
+                self.ringtone = Some(RingtoneHandle::start());
+            }
+        }
+        if self.mic_test.take().is_some() {
+            let _guard = self.rt.enter();
+            self.mic_test = Some(seika_media::rtc::MicTest::start(
+                &self.audio,
+                self.config.test_delay,
+            ));
+        }
+    }
+
+    pub(crate) fn cancel_audio_switch(&mut self) {
+        if let Some((kind, _, _)) = self.hardware.audio_switch.take() {
+            devices::select(kind == Kind::Input, self.picked(kind));
+        }
     }
     pub(crate) fn press_device(&mut self, kind: Kind) {
         self.menus.devices.close();
@@ -247,15 +262,19 @@ impl SeikaApp {
                 dirty = true;
             }
         }
-        if let Some(rx) = &mut self.hardware.audio_rx
+        if let Some((_, _, rx)) = &mut self.hardware.audio_switch
             && let result = rx.try_recv()
             && !matches!(result, Err(TryRecvError::Empty))
         {
-            self.hardware.audio_rx = None;
-            if !matches!(result, Ok(true)) {
+            if matches!(result, Ok(true)) {
+                let (kind, id, _) = self.hardware.audio_switch.take().unwrap();
+                self.apply_audio_device(kind, id);
+                let _ = self.config.save();
+            } else {
+                self.cancel_audio_switch();
                 self.error_banner = Some(format!("[SEIKA-DESK-4004] {}", self.i18n.t(277)));
-                dirty = true;
             }
+            dirty = true;
         }
         if let Some((kind, start)) = self.hardware.hold
             && start.elapsed() >= Duration::from_secs(1)

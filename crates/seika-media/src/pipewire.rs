@@ -61,7 +61,6 @@ mod imp {
             mode: c_int,
             target_pid: u32,
             target_serial: *const c_char,
-            target_app_name: *const c_char,
             exclude_pid: u32,
             cb: AudioCb,
             userdata: *mut c_void,
@@ -98,12 +97,17 @@ mod imp {
         bgra: *const u8,
         userdata: *mut c_void,
     ) {
-        if bgra.is_null() || userdata.is_null() || width == 0 || height == 0 || stride == 0 {
+        if userdata.is_null() {
+            return;
+        }
+        let handler = unsafe { &mut *(userdata as *mut BoxedVideoHandler) };
+        // The PipeWire loop reports node removal and stream failure with an empty frame.
+        if bgra.is_null() || width == 0 || height == 0 || stride == 0 {
+            handler(0, 0, 0, &[]);
             return;
         }
         let byte_len = (stride as usize).saturating_mul(height as usize);
         let slice = unsafe { std::slice::from_raw_parts(bgra, byte_len) };
-        let handler = unsafe { &mut *(userdata as *mut BoxedVideoHandler) };
         handler(width, height, stride, slice);
     }
 
@@ -243,26 +247,24 @@ mod imp {
         where
             F: FnMut(&[f32], u32, u32) + Send + 'static,
         {
-            Self::start_inner(0, 0, None, None, handler)
+            Self::start_inner(0, 0, None, handler)
         }
 
         pub fn start_app<F>(
             pid: Option<u32>,
             serial: Option<&str>,
-            app_name: Option<&str>,
             handler: F,
         ) -> Result<Self, String>
         where
             F: FnMut(&[f32], u32, u32) + Send + 'static,
         {
-            Self::start_inner(1, pid.unwrap_or(0), serial, app_name, handler)
+            Self::start_inner(1, pid.unwrap_or(0), serial, handler)
         }
 
         fn start_inner<F>(
             mode: c_int,
             target_pid: u32,
             target_serial: Option<&str>,
-            target_app_name: Option<&str>,
             handler: F,
         ) -> Result<Self, String>
         where
@@ -271,8 +273,10 @@ mod imp {
             if !is_available() {
                 return Err("libpipewire-0.3.so.0 is not available on this system".to_string());
             }
-            let c_serial = target_serial.and_then(|s| CString::new(s).ok());
-            let c_app = target_app_name.and_then(|s| CString::new(s).ok());
+            let c_serial = target_serial
+                .map(CString::new)
+                .transpose()
+                .map_err(|_| "Invalid audio stream serial")?;
             let boxed: Box<BoxedAudioHandler> = Box::new(Box::new(handler));
             let handler_ptr = Box::into_raw(boxed);
 
@@ -281,7 +285,6 @@ mod imp {
                     mode,
                     target_pid,
                     c_serial.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-                    c_app.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                     std::process::id(),
                     audio_trampoline,
                     handler_ptr as *mut c_void,
@@ -493,7 +496,6 @@ mod imp {
         pub fn start_app<F>(
             _pid: Option<u32>,
             _serial: Option<&str>,
-            _app_name: Option<&str>,
             _handler: F,
         ) -> Result<Self, String>
         where

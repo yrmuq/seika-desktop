@@ -496,7 +496,7 @@ impl SeikaApp {
                     .gap(px(6.))
                     .rounded(px(10.))
                     .h(px(54.))
-                    .bg(sample.sidebar)
+                    .bg(sample.chat_bg)
                     .overflow_hidden()
                     .when(pref == System, |d| {
                         d.child(
@@ -507,7 +507,7 @@ impl SeikaApp {
                                 .w_1_2()
                                 .h_full()
                                 .rounded_r(px(9.))
-                                .bg(dark.sidebar),
+                                .bg(dark.chat_bg),
                         )
                         .flex()
                         .items_center()
@@ -522,7 +522,7 @@ impl SeikaApp {
                         d.child(
                             div()
                                 .rounded_full()
-                                .bg(sample.attachment_bg)
+                                .bg(sample.bubble_in)
                                 .w(gpui::relative(0.55))
                                 .h(px(16.)),
                         )
@@ -530,7 +530,7 @@ impl SeikaApp {
                             div().flex().justify_end().child(
                                 div()
                                     .rounded_full()
-                                    .bg(sample.accent)
+                                    .bg(sample.bubble_out)
                                     .w(gpui::relative(0.7))
                                     .h(px(16.)),
                             ),

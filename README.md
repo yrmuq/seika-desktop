@@ -49,7 +49,9 @@ Seika Desktop is a native Linux client built in Rust with GPUI (`gpui` + `gpui_p
 | Divider below the call | Drag to resize the call area. The controls stay below the participants. |
 | Speaker in a call | Adjust voice playback from 0% to 200%. Hold to choose the output device. |
 | Monitor with a speaker beside Stop or Hide | Adjust only that participant's screen audio from 0% to 200% for this call. Update both clients when sharing sound from Android. |
-| Hold Send | Record a voice note, release to attach it, or press Escape to cancel. |
+| Hold the microphone in an empty composer | Record a voice note. Release to attach it or press Escape to cancel. Click Send separately to publish it. |
+| Share a window with audio | Select an audio source. If automatic detection cannot isolate the app, the stream starts without sound. Choose system audio explicitly to include other applications. |
+| Search in a chat | Search loaded messages regardless of case, then select Search older messages to continue through earlier pages. |
 | Voice waveform | Click or drag to seek. Toggle pause with the play button or select 1×, 1.5× or 2× playback. |
 | My Account → Settings | Open a separate window. Close it with the top-right button or `Escape`. |
 | Settings → About | Check the installed version, including the build number for development versions. |

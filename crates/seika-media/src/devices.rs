@@ -13,15 +13,22 @@ pub(crate) fn target(input: bool) -> std::ffi::CString {
 }
 
 #[cfg(feature = "livekit-rtc")]
+pub(crate) fn uses_alsa(input: bool) -> bool {
+    (if input { &INPUT } else { &OUTPUT })
+        .lock()
+        .unwrap()
+        .starts_with("alsa:")
+}
+
+#[cfg(feature = "livekit-rtc")]
 pub(crate) fn fallback(host: &cpal::Host, input: bool) -> Option<cpal::Device> {
     use cpal::traits::HostTrait;
     let id = (if input { &INPUT } else { &OUTPUT }).lock().unwrap();
-    if let Some(device) = id
-        .strip_prefix("alsa:")
-        .and_then(|s| s.parse().ok())
-        .and_then(|id| host.device_by_id(&id))
-    {
-        return Some(device);
+    if !id.is_empty() {
+        return id
+            .strip_prefix("alsa:")
+            .and_then(|s| s.parse().ok())
+            .and_then(|id| host.device_by_id(&id));
     }
     if input {
         host.default_input_device()

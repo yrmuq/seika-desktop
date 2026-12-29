@@ -320,7 +320,7 @@ impl SeikaApp {
             (name, image)
         } else if let Some(chat) = chat {
             let name = self.chat_display_title(chat);
-            let image = self.chat_avatar(chat, &name, 30., false, pal);
+            let image = self.chat_avatar(chat, &name, 30., None, pal);
             (name, image)
         } else {
             let name = self.i18n.t(244).to_string();

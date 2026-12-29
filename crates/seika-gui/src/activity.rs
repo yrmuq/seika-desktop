@@ -137,6 +137,7 @@ impl SeikaApp {
                     })
                     .count() as i64,
             );
+            self.lists.touch(chat.id);
             self.sync_taskbar_badge();
         }
     }
@@ -268,6 +269,7 @@ impl SeikaApp {
             let (tx, rx) = oneshot::channel();
             self.activity.fetching.insert(id, rx);
             let c = client.clone();
+            let scope = self.cache_scope();
             self.rt.spawn(async move {
                 static LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
                 let Ok(_permit) = LIMIT.acquire().await else {
@@ -289,7 +291,7 @@ impl SeikaApp {
                         return;
                     }
                 };
-                let cache_key = format!("user-{id}");
+                let cache_key = format!("{scope}/user-{id}");
                 let ck_read = cache_key.clone();
                 let cached = tokio::task::spawn_blocking(move || {
                     crate::cache::read_fresh(

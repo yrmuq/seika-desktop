@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::client::normalize_server_url;
 use crate::errors::{ClientError, ClientResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -53,8 +54,18 @@ impl std::fmt::Debug for SavedAccount {
         f.write_str("SavedAccount(..)")
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfigState {
+    #[default]
+    Normal,
+    Recovered,
+    Blocked,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[serde(skip)]
+    pub state: ConfigState,
     #[serde(default = "default_server_url")]
     pub server_url: String,
     #[serde(default)]
@@ -142,6 +153,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub saved_username: String,
     #[serde(default)]
+    pub active_user: Option<uuid::Uuid>,
+    #[serde(default)]
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub accounts: Vec<SavedAccount>,
@@ -199,6 +212,7 @@ fn default_preview_lines() -> u8 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            state: ConfigState::Normal,
             server_url: default_server_url(),
             language: LanguagePref::Auto,
             theme: ThemePref::System,
@@ -242,6 +256,7 @@ impl Default for AppConfig {
             notifications_enabled: true,
             notification_preview: 0,
             saved_username: String::new(),
+            active_user: None,
             refresh_token: None,
             accounts: vec![],
         }
@@ -290,7 +305,35 @@ impl AppConfig {
     }
 
     pub fn set_server_url(&mut self, raw: &str) {
-        self.server_url = raw.trim().trim_end_matches('/').to_string();
+        let Ok(next) = normalize_server_url(raw) else {
+            return;
+        };
+        if self.server_url != next {
+            self.park_active();
+            self.server_url = next;
+        }
+    }
+
+    pub fn park_active(&mut self) {
+        let Some(token) = self.refresh_token.take().filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        // Old settings had no active user ID until the first successful renewal.
+        let user = self.active_user.take().unwrap_or_default();
+        self.accounts.retain(|a| {
+            a.server != self.server_url
+                || if user.is_nil() {
+                    a.username != self.saved_username
+                } else {
+                    a.user != user
+                }
+        });
+        self.accounts.push(SavedAccount {
+            server: self.server_url.clone(),
+            user,
+            username: std::mem::take(&mut self.saved_username),
+            token,
+        });
     }
 
     pub fn config_path() -> PathBuf {
@@ -302,19 +345,115 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        Self::load_from(&path).unwrap_or_default()
+        Self::load_preserving(&Self::config_path())
+    }
+
+    fn load_preserving(path: &Path) -> Self {
+        let blocked = || Self {
+            state: ConfigState::Blocked,
+            ..Self::default()
+        };
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => return blocked(),
+        };
+        if let Ok(config) = Self::decode(&bytes) {
+            return config;
+        }
+
+        // Only the recovery file may change while the original is damaged.
+        let mut config = match fs::read(path.with_file_name("config.recovery.json")) {
+            Ok(raw) => match Self::decode(&raw) {
+                Ok(config) => config,
+                Err(_) => return blocked(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::recover_fields(&bytes),
+            Err(_) => return blocked(),
+        };
+        config.state = ConfigState::Recovered;
+        config
+    }
+
+    fn decode(bytes: &[u8]) -> ClientResult<Self> {
+        let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+            ClientError::new("SEIKA-DESK-5001", format!("parse config failed: {e}"))
+        })?;
+        let has_server = raw.get("server_url").is_some();
+        if !raw.is_object() {
+            return Err(ClientError::new("SEIKA-DESK-5001", "Invalid preferences"));
+        }
+        let mut config: Self = serde_json::from_value(raw).map_err(|e| {
+            ClientError::new("SEIKA-DESK-5001", format!("parse config failed: {e}"))
+        })?;
+        if let Ok(server) = normalize_server_url(&config.server_url) {
+            config.server_url = server;
+        } else if config.refresh_token.is_some() {
+            return Err(ClientError::new(
+                "SEIKA-DESK-5001",
+                "Invalid session server",
+            ));
+        }
+        if !has_server && config.refresh_token.is_some() {
+            return Err(ClientError::new(
+                "SEIKA-DESK-5001",
+                "Missing session server",
+            ));
+        }
+        for account in &mut config.accounts {
+            if let Ok(server) = normalize_server_url(&account.server) {
+                account.server = server;
+            }
+        }
+        Ok(config)
+    }
+
+    fn recover_fields(bytes: &[u8]) -> Self {
+        let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_slice(bytes) else {
+            return Self::default();
+        };
+        if let Some(serde_json::Value::Array(accounts)) = fields.get_mut("accounts") {
+            accounts.retain(|a| serde_json::from_value::<SavedAccount>(a.clone()).is_ok());
+        }
+        fields.retain(|key, value| {
+            serde_json::from_value::<Self>(serde_json::json!({(key):value})).is_ok()
+        });
+        if fields
+            .get("server_url")
+            .and_then(|v| v.as_str())
+            .and_then(|s| normalize_server_url(s).ok())
+            .is_none()
+        {
+            fields.remove("refresh_token");
+            fields.remove("active_user");
+        }
+        serde_json::to_vec(&fields)
+            .ok()
+            .and_then(|raw| Self::decode(&raw).ok())
+            .unwrap_or_default()
     }
 
     pub fn load_from(path: &Path) -> ClientResult<Self> {
-        let raw = fs::read_to_string(path)
+        let raw = fs::read(path)
             .map_err(|e| ClientError::new("SEIKA-DESK-5001", format!("read config failed: {e}")))?;
-        serde_json::from_str(&raw)
-            .map_err(|e| ClientError::new("SEIKA-DESK-5001", format!("parse config failed: {e}")))
+        Self::decode(&raw)
     }
 
     pub fn save(&self) -> ClientResult<()> {
-        let path = Self::config_path();
+        self.save_to(&Self::config_path())
+    }
+
+    fn save_to(&self, path: &Path) -> ClientResult<()> {
+        let path = match self.state {
+            ConfigState::Normal => path.to_owned(),
+            ConfigState::Recovered => path.with_file_name("config.recovery.json"),
+            ConfigState::Blocked => {
+                return Err(ClientError::new(
+                    "SEIKA-DESK-5001",
+                    "Preferences are read-only",
+                ));
+            }
+        };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 ClientError::new("SEIKA-DESK-5001", format!("create config dir failed: {e}"))
@@ -344,6 +483,73 @@ fn default_cue_volume() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changing_server_preserves_but_never_reuses_previous_session() {
+        let id = uuid::Uuid::now_v7();
+        let mut cfg = AppConfig {
+            server_url: "https://first.example".into(),
+            saved_username: "alice".into(),
+            refresh_token: Some("first".into()),
+            active_user: Some(id),
+            ..Default::default()
+        };
+        cfg.set_server_url("HTTPS://FIRST.EXAMPLE/");
+        assert_eq!(cfg.refresh_token.as_deref(), Some("first"));
+        cfg.set_server_url("https://second.example");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        cfg.save_to(&path).unwrap();
+        let cfg = AppConfig::load_preserving(&path);
+        assert!(cfg.active_user.is_none() && cfg.refresh_token.is_none());
+        assert_eq!(cfg.accounts[0].server, "https://first.example");
+        assert_eq!(cfg.accounts[0].user, id);
+    }
+
+    #[test]
+    fn recoverable_settings_keep_accounts_and_protect_original_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = serde_json::json!({
+            "server_url": "HTTPS://first.example", "saved_username": "alice", "refresh_token": "first",
+            "accounts": [{"user": uuid::Uuid::now_v7(),"username":"bob","token":"second","server":"https://two.example"},{}],
+            "theme":"future-theme"
+        }).to_string();
+        fs::write(&path, &original).unwrap();
+        let mut cfg = AppConfig::load_preserving(&path);
+        assert_eq!(cfg.state, ConfigState::Recovered);
+        assert_eq!(cfg.accounts.len(), 1);
+        assert_eq!(cfg.saved_username, "alice");
+        assert_eq!(cfg.refresh_token.as_deref(), Some("first"));
+        cfg.theme = ThemePref::Dark;
+        cfg.save_to(&path).unwrap();
+        let next = AppConfig::load_preserving(&path);
+        assert_eq!(next.theme, ThemePref::Dark);
+        assert_eq!(next.accounts[0].username, "bob");
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn corrupt_and_unreadable_files_never_accept_destructive_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert_eq!(AppConfig::load_preserving(&path).state, ConfigState::Normal);
+        assert!(
+            AppConfig::load_preserving(dir.path())
+                .save_to(dir.path())
+                .is_err()
+        );
+        fs::write(&path, r#"{"refresh_token":"unbound"}"#).unwrap();
+        let cfg = AppConfig::load_preserving(&path);
+        assert!(cfg.refresh_token.is_none());
+        assert_eq!(cfg.state, ConfigState::Recovered);
+        fs::write(&path, b"{").unwrap();
+        fs::write(path.with_file_name("config.recovery.json"), b"{").unwrap();
+        let cfg = AppConfig::load_preserving(&path);
+        assert_eq!(cfg.state, ConfigState::Blocked);
+        assert!(cfg.save_to(&path).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"{");
+    }
+
     #[test]
     fn sidebar_adapts_without_overwriting_a_manual_width() {
         let mut cfg = AppConfig::default();

@@ -107,9 +107,25 @@ impl State {
     }
 }
 
+fn empty_composer(draft: &super::chat::Draft, text: &str) -> bool {
+    draft.edit.is_none()
+        && text.trim().is_empty()
+        && draft.files.is_empty()
+        && draft.shares.is_empty()
+}
+
 impl SeikaApp {
+    pub(crate) fn can_record_voice(&self) -> bool {
+        cfg!(feature = "livekit-rtc")
+            && self.selected_chat_id.is_some()
+            && !self.busy()
+            && !self.chat.voice.recording()
+            && empty_composer(&self.chat.draft, &self.message_draft)
+    }
+
     pub(crate) fn press_voice(&mut self) {
-        if cfg!(feature = "livekit-rtc") && !self.busy() && !self.chat.voice.recording() {
+        self.chat.voice.press = None;
+        if self.can_record_voice() {
             self.chat.voice.press = Some(Instant::now());
             self.chat.voice.held = false;
         }
@@ -209,6 +225,10 @@ impl SeikaApp {
             self.shape(file);
         }
         #[cfg(feature = "livekit-rtc")]
+        if self.chat.voice.press.is_some() && !self.can_record_voice() {
+            self.chat.voice.press = None;
+        }
+        #[cfg(feature = "livekit-rtc")]
         if self
             .chat
             .voice
@@ -262,5 +282,21 @@ impl SeikaApp {
         }
         self.error_banner = Some(format!("[SEIKA-DESK-5010] {}", self.i18n.t(316)));
         true
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    #[test]
+    fn only_a_blank_non_editing_composer_can_arm_the_mic() {
+        let mut draft = super::super::chat::Draft::default();
+        assert!(empty_composer(&draft, ""));
+        assert!(!empty_composer(&draft, "текст"));
+        draft.edit = Some(Uuid::nil());
+        assert!(!empty_composer(&draft, ""));
+        draft.edit = None;
+        draft.files.push(File::Voice(Uuid::nil()));
+        assert!(!empty_composer(&draft, ""));
     }
 }

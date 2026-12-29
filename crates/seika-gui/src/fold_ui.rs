@@ -57,12 +57,23 @@ impl SeikaApp {
     }
 
     pub(crate) fn close_message_search(&mut self) {
+        if !self.fold.message_search.is_empty() {
+            self.reset_message_scroll();
+        }
         self.fold.message_search_open = false;
         self.fold.msg_search_reveal.target = 0.0;
         self.fold.message_search.clear();
         if self.active_field == ActiveField::MessageSearch {
             self.active_field = ActiveField::None;
         }
+    }
+
+    pub(crate) fn reset_message_scroll(&mut self) {
+        self.messages_scroll_handle = gpui::ScrollHandle::new();
+        self.fold.messages_bounce.reset();
+        self.chat.last_position = None;
+        self.chat.restore = true;
+        self.chat.animating = false;
     }
 
     pub(crate) fn open_directory(&mut self) {
@@ -87,12 +98,20 @@ impl SeikaApp {
     }
 
     pub(crate) fn close_directory(&mut self) {
+        if self.bot_key_pending() {
+            return;
+        }
+        self.modal_generation += 1;
         self.fold.close_dialog();
         self.active_field = ActiveField::None;
         self.dragging_field = None;
     }
 
     pub(crate) fn back_to_directory(&mut self) {
+        if self.bot_key_pending() {
+            return;
+        }
+        self.modal_generation += 1;
         self.fold.right_create = None;
         self.active_field = ActiveField::None;
         self.dragging_field = None;
@@ -258,8 +277,13 @@ impl SeikaApp {
         }
         let action = action.to_owned();
         let selected = self.fold.selected_chats.clone();
-        self.request(
-            ("chat-action", ids[0]),
+        let key = if action == "delete" {
+            "remove-chat"
+        } else {
+            "chat-action"
+        };
+        self.request_with_keys(
+            ids.iter().map(|&id| (key, id)).collect(),
             async move {
                 client.chat_actions(&ids, &action, seconds).await?;
                 Ok((ids, action))
@@ -554,7 +578,7 @@ impl SeikaApp {
                 (index as f32 / count as f32, 1. / count as f32)
             }
         };
-        let pill_color = pal.accent;
+        let (pill_color, pill_text) = pal.selection_fill(pal.tabs);
         let inactive = readable_tint(pal.muted, pal.tabs, pal.text);
         let pos_clamped = position.clamp(0.0, (count - 1) as f32);
         let cb = std::rc::Rc::new(on_pick);
@@ -576,7 +600,7 @@ impl SeikaApp {
                     .font_family("Manrope")
                     .text_size(px(label_size))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if active { pal.accent_text } else { inactive })
+                    .text_color(if active { pill_text } else { inactive })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cb(this, i, cx);
                         cx.notify();

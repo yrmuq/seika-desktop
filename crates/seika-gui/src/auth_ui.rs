@@ -217,6 +217,9 @@ impl SeikaApp {
         if self.pending_auth_rx.is_some() {
             return;
         }
+        if self.session.is_none() {
+            self.renewal = accounts::Renewal::default();
+        }
         self.auth_step = step;
         self.password_visible = false;
         if step == AuthStep::Register {
@@ -321,6 +324,15 @@ impl SeikaApp {
                         .on_click(cx.listener(|this, _, window, cx| this.auth_back(window, cx))),
                 );
         } else if choosing {
+            if self.session.is_none() && self.config.refresh_token.is_some() {
+                card = card.child(
+                    self.auth_control("btn-retry-session", 252, false, pal)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.try_restore_session();
+                            cx.notify();
+                        })),
+                );
+            }
             card = card
                 .child(self.account_list(pal, cx, false))
                 .child(

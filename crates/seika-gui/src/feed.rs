@@ -6,6 +6,24 @@ use gpui::{
 use std::cell::Cell;
 use std::rc::Rc;
 
+// Keep one layout slot per row, but build expensive text, images and controls only near the view.
+pub(super) fn rendered_rows(
+    total: usize,
+    measured: Option<(usize, usize)>,
+    focus: Option<usize>,
+    height: f32,
+) -> std::ops::Range<usize> {
+    const EXTRA: usize = 6;
+    if let Some((top, bottom)) = measured
+        && focus.is_none_or(|i| (top..=bottom).contains(&i))
+    {
+        return top.saturating_sub(EXTRA)..total.min(bottom.saturating_add(EXTRA + 1));
+    }
+    let rows = (height / 24.).ceil() as usize + EXTRA;
+    let focus = focus.unwrap_or(0).min(total);
+    focus.saturating_sub(rows)..total.min(focus.saturating_add(rows + 1))
+}
+
 pub(super) struct ReadingPosition {
     index: usize,
     offset: Pixels,
@@ -102,5 +120,22 @@ impl Element for TrackedRow {
         cx: &mut App,
     ) {
         self.row.paint(window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_feeds_limit_rich_rows_but_always_render_the_target() {
+        let browsing = rendered_rows(10_000, Some((800, 813)), None, 1080.);
+        assert!(browsing.contains(&800) && browsing.contains(&813));
+        assert!(browsing.len() < 32);
+        let jump = rendered_rows(10_000, Some((800, 813)), Some(4_000), 1080.);
+        assert!(jump.contains(&4_000));
+        assert!(jump.len() < 128);
+        let bottom = rendered_rows(10_000, None, Some(9_999), 1080.);
+        assert_eq!(bottom.end, 10_000);
     }
 }

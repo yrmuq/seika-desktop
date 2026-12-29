@@ -1,7 +1,40 @@
 use super::*;
-use seika_core::config::SavedAccount;
 
-type Pending = oneshot::Receiver<Option<AuthSession>>;
+pub(super) type Pending = oneshot::Receiver<seika_core::errors::ClientResult<AuthSession>>;
+
+// Wall-clock deadlines include time spent suspended on Linux.
+#[derive(Default)]
+pub(super) struct Renewal {
+    next: Option<SystemTime>,
+    expires: Option<SystemTime>,
+    backoff: u64,
+}
+
+impl Renewal {
+    pub(super) fn granted(expires_in: i64, now: SystemTime) -> Self {
+        let seconds = expires_in.clamp(1, 86_400) as u64;
+        Self {
+            next: Some(now + Duration::from_secs((seconds * 3 / 4).max(1))),
+            expires: Some(now + Duration::from_secs(seconds)),
+            backoff: 0,
+        }
+    }
+
+    pub(super) fn failed(&mut self, transient: bool, now: SystemTime) {
+        self.next = transient.then(|| {
+            self.backoff = (self.backoff * 2).clamp(2, 15);
+            now + Duration::from_secs(self.backoff)
+        });
+    }
+
+    pub(super) fn expired(&self, now: SystemTime) -> bool {
+        self.expires.is_some_and(|at| now >= at)
+    }
+
+    pub(super) fn due(&self, now: SystemTime) -> bool {
+        self.next.is_some_and(|at| now >= at)
+    }
+}
 #[derive(Default)]
 pub(crate) struct Idle {
     pending: Option<Pending>,
@@ -10,7 +43,7 @@ pub(crate) struct Idle {
     recount: bool,
     recount_after: Option<Instant>,
     socket: Option<UnboundedReceiver<WsEvent>>,
-    retry: Option<Instant>,
+    renewal: Renewal,
     pub unread: u64,
     pub ring: Option<(Instant, WsEvent, RingtoneHandle)>,
 }
@@ -23,33 +56,23 @@ pub(super) struct AddingAccount {
     pub verified: Option<(SeikaClient, AuthSession)>,
 }
 
-fn park_current(config: &mut AppConfig, session: &AuthSession) {
-    config
-        .accounts
-        .retain(|a| a.server != config.server_url || a.user != session.user.id);
-    config.accounts.push(SavedAccount {
-        server: config.server_url.clone(),
-        user: session.user.id,
-        username: session.user.username.clone(),
-        token: config
-            .refresh_token
-            .clone()
-            .unwrap_or_else(|| session.refresh_token.clone()),
-    });
-}
-
 fn activate(config: &mut AppConfig, server: &str, session: &AuthSession) {
+    config.park_active();
     config.set_server_url(server);
-    config
-        .accounts
-        .retain(|a| a.server != config.server_url || a.user != session.user.id);
+    config.accounts.retain(|a| {
+        a.server != config.server_url
+            || (a.user != session.user.id
+                && !(a.user.is_nil() && a.username == session.user.username))
+    });
     config.saved_username = session.user.username.clone();
     config.refresh_token = Some(session.refresh_token.clone());
+    config.active_user = Some(session.user.id);
 }
 
 impl SeikaApp {
     fn switch_busy(&self) -> bool {
-        self.refreshing
+        self.refreshing.is_some()
+            || self.bot_key_pending()
             || self.active_call.is_some()
             || self.is_connecting_call()
             || !self.chat.pending.is_empty()
@@ -122,15 +145,14 @@ impl SeikaApp {
         session: AuthSession,
         meta: Option<ServerMeta>,
     ) {
-        let Some(previous) = &self.session else {
+        if self.session.is_none() {
             return;
-        };
+        }
         if self.switch_busy() {
             self.error_banner = Some(format!("[SEIKA-DESK-5014] {}", self.i18n.t(322)));
             return;
         }
         let mut next = self.config.clone();
-        park_current(&mut next, previous);
         activate(&mut next, client.base_url(), &session);
         if !self.save_before_switch() {
             return;
@@ -155,10 +177,10 @@ impl SeikaApp {
             .and_then(|state| state.ring.map(|(_, ev, _)| ev));
         self.ws_rx = client.spawn_websocket(&self.rt).ok();
         self.client = Some(client);
+        self.renewal = Renewal::granted(session.expires_in, SystemTime::now());
         self.session = Some(session);
-        self.token_refreshed_at = Some(Instant::now());
         self.reset_account_form();
-        self.error_banner = None;
+        self.error_banner = self.config_warning();
         self.active_field = ActiveField::MessageDraft;
         self.refresh_workspace();
         if let Some(ring) = ring {
@@ -172,12 +194,12 @@ impl SeikaApp {
             self.close_settings();
         } else if self.session.is_some() {
             // A saved account can rotate its token even if the current chat becomes busy.
-            if let Some(saved) = self
-                .config
-                .accounts
-                .iter_mut()
-                .find(|a| a.server == client.base_url() && a.user == session.user.id)
-            {
+            if let Some(saved) = self.config.accounts.iter_mut().find(|a| {
+                a.server == client.base_url()
+                    && (a.user == session.user.id
+                        || (a.user.is_nil() && a.username == session.user.username))
+            }) {
+                saved.user = session.user.id;
                 saved.token.clone_from(&session.refresh_token);
                 self.persist_session();
             }
@@ -213,33 +235,56 @@ impl SeikaApp {
             }
         };
         self.close_modal();
-        self.restore_session(client, account.token, Some(account.user));
+        if self.session.is_none() {
+            self.renewal = Renewal::default();
+        }
+        self.restore_session(
+            client,
+            account.token,
+            (!account.user.is_nil()).then_some(account.user),
+            false,
+        );
     }
 
     pub(super) fn tick_accounts(&mut self) -> bool {
         let mut changed = false;
         let mut save = false;
+        let now = SystemTime::now();
         for a in &mut self.config.accounts {
-            let state = self.idle.entry((a.server.clone(), a.user)).or_default();
-            if self.pending_auth_rx.is_none()
-                && state.pending.is_none()
-                && state.retry.is_none_or(|t| Instant::now() >= t)
-            {
+            if a.user.is_nil() {
+                continue;
+            }
+            let state = self
+                .idle
+                .entry((a.server.clone(), a.user))
+                .or_insert_with(|| Idle {
+                    renewal: Renewal {
+                        next: Some(now),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            if state.renewal.expired(now) {
+                state.socket = None;
+                state.client = None;
+            }
+            if self.pending_auth_rx.is_none() && state.pending.is_none() && state.renewal.due(now) {
                 let Ok(client) = SeikaClient::new(&a.server) else {
+                    state.renewal.failed(false, now);
                     continue;
                 };
                 let token = a.token.clone();
                 let (tx, rx) = oneshot::channel();
                 state.pending = Some(rx);
                 self.rt.spawn(async move {
-                    let res = client.refresh(&token).await.ok();
+                    let res = client.refresh(&token).await;
                     let _ = tx.send(res);
                 });
             }
             if let Some(rx) = &mut state.pending {
                 match rx.try_recv() {
                     Err(TryRecvError::Empty) => continue,
-                    Ok(Some(session)) if session.user.id == a.user => {
+                    Ok(Ok(session)) if session.user.id == a.user => {
                         a.token = session.refresh_token;
                         save = true;
                         state.recount = true;
@@ -248,9 +293,10 @@ impl SeikaApp {
                             state.socket = client.spawn_websocket(&self.rt).ok();
                             state.client = Some(client);
                         }
-                        state.retry = Some(Instant::now() + Duration::from_secs(2700));
+                        state.renewal = Renewal::granted(session.expires_in, now);
                     }
-                    _ => state.retry = Some(Instant::now() + Duration::from_secs(60)),
+                    Ok(Err(err)) => state.renewal.failed(err.code == "SEIKA-DESK-1007", now),
+                    _ => state.renewal.failed(false, now),
                 }
                 state.pending = None;
                 changed = true;
@@ -446,6 +492,44 @@ mod tests {
     }
 
     #[test]
+    fn offline_start_preserves_legacy_account_when_switching_to_a_saved_one() {
+        let a = session(1, "alice");
+        let b = session(2, "bob");
+        let mut cfg = AppConfig::default();
+        activate(&mut cfg, "https://two.example", &b);
+        activate(&mut cfg, "https://one.example", &a);
+        cfg.active_user = None;
+        let mut restarted: AppConfig =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        activate(&mut restarted, "https://two.example", &b);
+        assert_eq!(restarted.accounts.len(), 1);
+        assert!(restarted.accounts[0].user.is_nil());
+        assert_eq!(restarted.accounts[0].token, a.refresh_token);
+        activate(&mut restarted, "https://one.example", &a);
+        assert_eq!(restarted.accounts.len(), 1);
+        assert_eq!(restarted.accounts[0].user, b.user.id);
+        assert_eq!(restarted.active_user, Some(a.user.id));
+    }
+
+    #[test]
+    fn expiry_and_retry_follow_session_lifetime_and_wall_time() {
+        let now = SystemTime::UNIX_EPOCH;
+        let mut state = Renewal::granted(80, now);
+        assert!(!state.due(now + Duration::from_secs(59)));
+        assert!(state.due(now + Duration::from_secs(60)));
+        let after_sleep = now + Duration::from_secs(3600);
+        assert!(state.expired(after_sleep));
+        state.failed(true, after_sleep);
+        assert!(!state.due(after_sleep + Duration::from_secs(1)));
+        assert!(state.due(after_sleep + Duration::from_secs(2)));
+        state.failed(true, after_sleep);
+        assert!(!state.due(after_sleep + Duration::from_secs(3)));
+        assert!(state.due(after_sleep + Duration::from_secs(4)));
+        state.failed(false, after_sleep);
+        assert!(!state.due(after_sleep + Duration::from_secs(600)));
+    }
+
+    #[test]
     fn second_login_preserves_the_latest_token_for_the_first_account() {
         let a = session(1, "alice");
         let b = session(2, "bob");
@@ -453,7 +537,6 @@ mod tests {
         activate(&mut config, "https://first.example", &a);
         config.refresh_token = Some("renewed".into());
         let mut next = config.clone();
-        park_current(&mut next, &a);
         activate(&mut next, "https://second.example", &b);
         assert_eq!(config.saved_username, "alice");
         assert!(config.accounts.is_empty());
@@ -461,7 +544,6 @@ mod tests {
         assert_eq!(next.accounts.len(), 1);
         assert_eq!(next.accounts[0].token, "renewed");
         assert_eq!(next.accounts[0].server, "https://first.example");
-        park_current(&mut next, &b);
         activate(&mut next, "https://first.example", &a);
         assert_eq!(next.accounts.len(), 1);
         assert_eq!(next.accounts[0].user, b.user.id);
@@ -472,9 +554,7 @@ mod tests {
         let a = session(1, "alice");
         let mut config = AppConfig::default();
         activate(&mut config, "https://one.example", &a);
-        park_current(&mut config, &a);
         activate(&mut config, "https://two.example", &a);
-        park_current(&mut config, &a);
         activate(&mut config, "https://two.example/", &a);
         assert_eq!(config.accounts.len(), 1);
         assert_eq!(config.accounts[0].server, "https://one.example");

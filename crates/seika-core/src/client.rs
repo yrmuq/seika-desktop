@@ -16,6 +16,25 @@ use crate::models::{
     GroupVote, MessageAttachment, ServerMeta, UserInfo, WsEvent,
 };
 
+pub fn normalize_server_url(raw: &str) -> ClientResult<String> {
+    let invalid = || ClientError::new("SEIKA-DESK-1001", "Invalid server URL");
+    let raw = raw.trim();
+    let url = Url::parse(raw).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !raw
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(url.scheme()))
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
 fn livekit_base_url(raw: &str) -> ClientResult<String> {
     let invalid = || ClientError::new("SEIKA-DESK-4001", "Invalid LiveKit URL");
     let mut url = Url::parse(raw.trim()).map_err(|_| invalid())?;
@@ -61,22 +80,26 @@ pub struct SeikaClient {
 
 impl SeikaClient {
     pub fn new(base_url: &str) -> ClientResult<Self> {
-        let trimmed = base_url.trim().trim_end_matches('/');
-        let parsed = Url::parse(trimmed)
-            .map_err(|_| ClientError::new("SEIKA-DESK-1001", "Invalid server URL"))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(ClientError::new(
-                "SEIKA-DESK-1001",
-                "Server URL must start with https:// or http://",
-            ));
-        }
+        let base_url = normalize_server_url(base_url)?;
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|redirect| {
+                if redirect.previous().len() < 10
+                    && redirect
+                        .previous()
+                        .first()
+                        .is_some_and(|from| from.origin() == redirect.url().origin())
+                {
+                    redirect.follow()
+                } else {
+                    redirect.stop()
+                }
+            }))
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .build()
-            .unwrap_or_else(|_| Client::new());
+            .map_err(|e| ClientError::new("SEIKA-DESK-1001", e.to_string()))?;
         Ok(Self {
-            base_url: trimmed.to_string(),
+            base_url,
             access_token: None,
             http,
         })
@@ -210,17 +233,42 @@ impl SeikaClient {
             .json(&serde_json::json!({ "refresh_token": refresh_token }))
             .send()
             .await
-            .map_err(|e| ClientError::new("SEIKA-DESK-1002", e.to_string()))?;
-        self.decode_response(resp, "SEIKA-DESK-1002").await
+            .map_err(|e| ClientError::new("SEIKA-DESK-1007", e.to_string()))?;
+        if resp.status().is_server_error() || matches!(resp.status().as_u16(), 408 | 429) {
+            return Err(ClientError::new(
+                "SEIKA-DESK-1007",
+                resp.status().to_string(),
+            ));
+        }
+        if !resp.status().is_success() {
+            return self.decode_response(resp, "SEIKA-DESK-1002").await;
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-1007", e.to_string()))?;
+        serde_json::from_slice(&body)
+            .map_err(|e| ClientError::new("SEIKA-DESK-1002", e.to_string()))
     }
 
     pub async fn logout(&self, refresh_token: &str) -> ClientResult<()> {
-        let _ = self
+        let response = self
             .http
             .post(self.url("/api/v1/auth/logout"))
             .json(&serde_json::json!({ "refresh_token": refresh_token }))
             .send()
-            .await;
+            .await
+            .map_err(|e| ClientError::new("SEIKA-DESK-1006", e.to_string()))?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        let result: serde_json::Value = self.decode_response(response, "SEIKA-DESK-1006").await?;
+        if result.get("status").and_then(|v| v.as_str()) != Some("logged_out") {
+            return Err(ClientError::new(
+                "SEIKA-DESK-1006",
+                "Server did not confirm sign-out",
+            ));
+        }
         Ok(())
     }
 
@@ -638,6 +686,19 @@ impl SeikaClient {
         shares: &[(String, Uuid)],
         operation: MessageWrite,
     ) -> ClientResult<Option<ChatMessage>> {
+        self.write_draft_checked(chat_id, body, attachments, shares, operation, None)
+            .await
+    }
+
+    pub async fn write_draft_checked(
+        &self,
+        chat_id: Uuid,
+        body: &str,
+        attachments: &[Uuid],
+        shares: &[(String, Uuid)],
+        operation: MessageWrite,
+        expected_cleared_at: Option<&str>,
+    ) -> ClientResult<Option<ChatMessage>> {
         let path = format!("/api/v1/chats/{chat_id}/messages");
         let (req, client_id, reply) = match operation {
             MessageWrite::Edit(id) => (
@@ -661,6 +722,7 @@ impl SeikaClient {
                 "shares": share_json,
                 "client_id": client_id,
                 "reply": reply,
+                "expected_cleared_at": expected_cleared_at,
             }))
             .send()
             .await
@@ -1129,6 +1191,80 @@ impl SeikaClient {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
+
+    #[test]
+    fn server_scheme_and_host_are_normalized_without_changing_path_case() {
+        for raw in [
+            "HTTPS://Example.test/Proxy",
+            "https://example.test/Proxy/",
+            " Https://example.test:443/Proxy ",
+        ] {
+            let client = SeikaClient::new(raw).unwrap();
+            assert_eq!(client.base_url(), "https://example.test/Proxy");
+        }
+        for raw in [
+            "https:example.test",
+            "https://user@example.test",
+            "file:///tmp",
+            "https://example.test/?p=1",
+        ] {
+            assert!(SeikaClient::new(raw).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_needs_confirmation_and_invalid_credentials_are_not_retryable() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client =
+            SeikaClient::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            for (status, body) in [
+                ("503 Unavailable", ""),
+                ("200 OK", "{}"),
+                ("200 OK", r#"{"status":"logged_out"}"#),
+                ("503 Unavailable", ""),
+                ("401 Unauthorized", "{}"),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut length = 0;
+                for line in reader
+                    .by_ref()
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                {
+                    if let Some(size) = line.to_lowercase().strip_prefix("content-length: ") {
+                        length = size.parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        for _ in 0..2 {
+            assert_eq!(
+                client.logout("dummy").await.unwrap_err().code,
+                "SEIKA-DESK-1006"
+            );
+        }
+        client.logout("dummy").await.unwrap();
+        assert_eq!(
+            client.refresh("dummy").await.unwrap_err().code,
+            "SEIKA-DESK-1007"
+        );
+        assert_eq!(
+            client.refresh("dummy").await.unwrap_err().code,
+            "SEIKA-DESK-1002"
+        );
+        server.join().unwrap();
+    }
 
     #[test]
     fn livekit_signaling_path_is_appended_once_after_the_proxy_prefix() {

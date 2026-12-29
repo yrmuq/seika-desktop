@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -19,7 +19,7 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use seika_core::client::SeikaClient;
-use seika_core::config::{AppConfig, LanguagePref, ThemePref};
+use seika_core::config::{AppConfig, ConfigState, LanguagePref, ThemePref};
 use seika_core::i18n::Localizer;
 use seika_core::models::{
     AuthChallenge, AuthSession, BotInfo, CallJoinInfo, ChatMessage, ChatSummary, GroupVote,
@@ -215,8 +215,11 @@ enum AuthTaskResult {
     Challenge {
         client: SeikaClient,
         meta: Option<ServerMeta>,
-        username: String,
         challenge: AuthChallenge,
+    },
+    Restored {
+        client: SeikaClient,
+        result: seika_core::errors::ClientResult<AuthSession>,
     },
     Session {
         client: SeikaClient,
@@ -290,6 +293,80 @@ pub(crate) struct SidebarDrag {
     pub top: Option<(usize, Pixels)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum List {
+    Chats,
+    Users,
+    Bots,
+}
+
+enum Snapshot {
+    Chats(Vec<ChatSummary>),
+    Users(Vec<UserInfo>),
+    Bots(Vec<BotInfo>),
+}
+
+#[derive(Default)]
+struct ListSync {
+    pending: HashSet<List>,
+    queued: HashSet<List>,
+    failed: HashMap<List, Instant>,
+    notice: Option<String>,
+    changed: HashSet<Uuid>,
+}
+
+impl ListSync {
+    fn begin(&mut self, list: List) -> bool {
+        if self.pending.insert(list) {
+            true
+        } else {
+            self.queued.insert(list);
+            false
+        }
+    }
+
+    fn touch(&mut self, id: Uuid) {
+        if self.pending.contains(&List::Chats) {
+            self.changed.insert(id);
+            self.queued.insert(List::Chats);
+        }
+    }
+
+    fn retry_due(&self, list: List, now: Instant) -> bool {
+        !self.pending.contains(&list) && self.failed.get(&list).is_some_and(|at| now >= *at)
+    }
+
+    fn finish(&mut self, list: List, success: bool, now: Instant) -> bool {
+        self.pending.remove(&list);
+        let again = self.queued.remove(&list);
+        if success {
+            self.failed.remove(&list);
+            again
+        } else {
+            self.failed.insert(list, now + Duration::from_secs(5));
+            if list == List::Chats {
+                self.changed.clear();
+            }
+            false
+        }
+    }
+
+    fn reconcile(&mut self, current: &[ChatSummary], incoming: &mut Vec<ChatSummary>) {
+        if self.changed.is_empty() {
+            return;
+        }
+        // Keep only locally newer rows until the already queued request catches up.
+        incoming.retain(|c| !self.changed.contains(&c.id));
+        incoming.extend(
+            current
+                .iter()
+                .filter(|c| self.changed.contains(&c.id))
+                .cloned(),
+        );
+        self.changed.clear();
+    }
+}
+
 pub struct SeikaApp {
     pub(crate) window_width: f32,
     pub(crate) window_height: f32,
@@ -297,16 +374,15 @@ pub struct SeikaApp {
     pub(crate) frame: titlebar::WindowFrame,
     background_jobs: Vec<oneshot::Receiver<Completion>>,
     pending_actions: HashSet<(&'static str, Uuid)>,
-    workspace_pending: bool,
-    workspace_again: bool,
-    refreshing: bool,
+    lists: ListSync,
+    refreshing: Option<accounts::Pending>,
     config_retry: Option<Instant>,
     history_generation: u64,
     pub(crate) navigation: u64,
+    pub(crate) modal_generation: u64,
     pub(crate) directory_generation: u64,
     history_cancel: Option<oneshot::Sender<()>>,
     votes_generation: u64,
-    list_generation: u64,
     pub(crate) fold: motion::FoldUi,
     pub(crate) menus: motion::Menus,
     pub(crate) prefs: preferences::Preferences,
@@ -329,6 +405,7 @@ pub struct SeikaApp {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) config: AppConfig,
     pub(crate) i18n: Localizer,
+    legacy_chats: HashMap<Uuid, String>,
     pub(crate) audio: AudioSettings,
     requested_volume: Arc<AtomicU16>,
     pub(crate) stream_volumes: seika_media::rtc::StreamVolumes,
@@ -370,7 +447,8 @@ pub struct SeikaApp {
     downloads: HashMap<Uuid, oneshot::Receiver<seika_core::errors::ClientResult<()>>>,
     pending_auth_rx: Option<oneshot::Receiver<AuthTaskResult>>,
     pending_call_rx: Option<oneshot::Receiver<CallConnectResult>>,
-    token_refreshed_at: Option<Instant>,
+    renewal: accounts::Renewal,
+    pending_sign_out: Vec<oneshot::Receiver<bool>>,
     pub(crate) status_banner: Option<String>,
     pub(crate) error_banner: Option<String>,
 
@@ -451,6 +529,7 @@ pub struct SeikaApp {
     // Live WebRTC call & GPU video rendering state
     pub(crate) active_call: Option<CallJoinInfo>,
     pub(crate) live_session: Option<Arc<tokio::sync::Mutex<Option<LiveCallSession>>>>,
+    mic_control: Option<Box<dyn Fn(bool) + Send + Sync>>,
     call_snapshot_shared: Option<Arc<std::sync::Mutex<CallSnapshot>>>,
     call_frames_shared: Option<SharedVideoFrames>,
     pub(crate) call_snapshot: CallSnapshot,
@@ -643,7 +722,13 @@ impl SeikaApp {
         .detach();
         cx.on_release(|app, _| app.save_chat()).detach();
         let saved_material_seed = config.material_seed.as_deref().and_then(parse_hex_rgb);
+        let legacy_chats =
+            chat::legacy_owners(&AppConfig::config_path().with_file_name("chats"), &config);
         let app_init = Self {
+            legacy_chats: legacy_chats.unwrap_or_else(|_| {
+                tracing::warn!("[SEIKA-DESK-5017] Could not assign legacy drafts");
+                HashMap::new()
+            }),
             window_width: window.viewport_size().width.into(),
             window_height: window.viewport_size().height.into(),
             editing_profile: false,
@@ -710,18 +795,18 @@ impl SeikaApp {
             pending_auth_rx: None,
             background_jobs: Vec::new(),
             pending_actions: HashSet::new(),
-            workspace_pending: false,
-            workspace_again: false,
-            refreshing: false,
+            lists: ListSync::default(),
+            refreshing: None,
             config_retry: None,
             history_generation: 0,
             navigation: 0,
+            modal_generation: 0,
             directory_generation: 0,
             history_cancel: None,
             votes_generation: 0,
-            list_generation: 0,
             pending_call_rx: None,
-            token_refreshed_at: None,
+            renewal: accounts::Renewal::default(),
+            pending_sign_out: Vec::new(),
             status_banner: None,
             error_banner: None,
             active_modal: None,
@@ -796,6 +881,7 @@ impl SeikaApp {
             show_owner_leave_prompt: false,
             active_call: None,
             live_session: None,
+            mic_control: None,
             stream_volumes: Default::default(),
             requested_volume: Arc::new(AtomicU16::new(call_vol)),
             call_snapshot_shared: None,
@@ -816,11 +902,23 @@ impl SeikaApp {
             pending_sources_rx: None,
         };
         let mut app = app_init;
+        app.error_banner = app.config_warning();
         app.try_restore_session();
         app
     }
 
+    fn config_warning(&self) -> Option<String> {
+        match self.config.state {
+            ConfigState::Normal => None,
+            ConfigState::Recovered => Some(format!("[SEIKA-DESK-5016] {}", self.i18n.t(472))),
+            ConfigState::Blocked => Some(format!("[SEIKA-DESK-5001] {}", self.i18n.t(474))),
+        }
+    }
+
     fn try_restore_session(&mut self) {
+        if self.pending_auth_rx.is_some() || self.session.is_some() || self.challenge.is_some() {
+            return;
+        }
         let Some(rtok) = self
             .config
             .refresh_token
@@ -833,33 +931,50 @@ impl SeikaApp {
             return;
         }
         if let Ok(client) = SeikaClient::new(&self.config.server_url) {
-            self.restore_session(client, rtok, None);
+            self.restore_session(client, rtok, self.config.active_user, true);
         }
     }
 
-    fn restore_session(&mut self, client: SeikaClient, token: String, expected: Option<Uuid>) {
+    fn restore_session(
+        &mut self,
+        client: SeikaClient,
+        token: String,
+        expected: Option<Uuid>,
+        automatic: bool,
+    ) {
         let (tx, rx) = oneshot::channel();
         self.pending_auth_rx = Some(rx);
         let unexpected_account = self.i18n.t(467).to_owned();
         self.rt.spawn(async move {
-            let result = match client.refresh(&token).await {
-                Ok(session) if expected.is_some_and(|id| id != session.user.id) => {
-                    AuthTaskResult::Err {
-                        code: "SEIKA-DESK-1002",
-                        message: unexpected_account,
-                    }
+            let result = client.refresh(&token).await.and_then(|session| {
+                if expected.is_some_and(|id| id != session.user.id) {
+                    return Err(seika_core::errors::ClientError::new(
+                        "SEIKA-DESK-1002",
+                        unexpected_account,
+                    ));
                 }
-                Ok(session) => AuthTaskResult::Session { client, session },
-                Err(e) => AuthTaskResult::Err {
-                    code: e.code,
-                    message: e.message,
-                },
+                Ok(session)
+            });
+            let result = if automatic {
+                AuthTaskResult::Restored { client, result }
+            } else {
+                match result {
+                    Ok(session) => AuthTaskResult::Session { client, session },
+                    Err(e) => AuthTaskResult::Err {
+                        code: e.code,
+                        message: e.message,
+                    },
+                }
             };
             let _ = tx.send(result);
         });
     }
 
     fn persist_session(&mut self) {
+        if self.config.state == ConfigState::Blocked {
+            self.error_banner = self.config_warning();
+            return;
+        }
         if let Err(e) = self.config.save() {
             self.config_retry = Some(Instant::now() + Duration::from_secs(3));
             self.error_banner = Some(e.to_string());
@@ -889,13 +1004,30 @@ impl SeikaApp {
         work: impl std::future::Future<Output = seika_core::errors::ClientResult<T>> + Send + 'static,
         apply: impl FnOnce(&mut Self, T) + Send + 'static,
     ) {
-        if !self.pending_actions.insert(key) {
+        self.request_with_keys(vec![key], work, apply);
+    }
+
+    pub(crate) fn request_with_keys<T: Send + 'static>(
+        &mut self,
+        keys: Vec<(&'static str, Uuid)>,
+        work: impl std::future::Future<Output = seika_core::errors::ClientResult<T>> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) + Send + 'static,
+    ) {
+        if keys.iter().any(|key| self.pending_actions.contains(key)) {
             return;
+        }
+        for &key in &keys {
+            if key.0 == "remove-chat" {
+                self.chat.pending.remove(&key.1);
+            }
+            self.pending_actions.insert(key);
         }
         self.background(async move {
             let result = work.await;
             move |app: &mut Self| {
-                app.pending_actions.remove(&key);
+                for key in keys {
+                    app.pending_actions.remove(&key);
+                }
                 match result {
                     Ok(value) => apply(app, value),
                     Err(e) => {
@@ -910,6 +1042,11 @@ impl SeikaApp {
     }
 
     fn poll_background(&mut self) -> bool {
+        for list in [List::Users, List::Chats, List::Bots] {
+            if self.lists.retry_due(list, Instant::now()) {
+                self.refresh_list(list);
+            }
+        }
         if self.config_retry.is_some_and(|at| Instant::now() >= at) {
             self.persist_session()
         }
@@ -927,49 +1064,80 @@ impl SeikaApp {
         changed
     }
 
-    fn maybe_refresh_access_token(&mut self) {
-        let Some(last) = self.token_refreshed_at else {
-            return;
-        };
-        if last.elapsed() < Duration::from_secs(45 * 60) {
-            return;
+    fn poll_renewal(&mut self) -> bool {
+        let now = SystemTime::now();
+        if self.renewal.expired(now) {
+            self.ws_rx = None;
         }
-        let Some(rtok) = self.config.refresh_token.clone() else {
-            return;
-        };
-        let Some(mut client) = self.client.clone() else {
-            return;
-        };
-        if self.refreshing {
-            return;
-        }
-        self.refreshing = true;
-        self.background(async move {
-            let result = client.refresh(&rtok).await;
-            move |app: &mut Self| {
-                app.refreshing = false;
-                match result {
-                    Ok(session) => {
-                        client.set_access_token(Some(session.access_token.clone()));
-                        app.config.refresh_token = Some(session.refresh_token.clone());
-                        app.persist_session();
-                        app.ws_rx = client.spawn_websocket(&app.rt).ok();
-                        app.client = Some(client);
-                        app.session = Some(session);
-                        app.token_refreshed_at = Some(Instant::now());
-                    }
-                    Err(e) => {
-                        app.error_banner = Some(e.to_string());
-                        app.token_refreshed_at =
-                            Some(Instant::now() - Duration::from_secs(40 * 60));
+        if let Some(rx) = &mut self.refreshing {
+            let result = match rx.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Closed) => Err(seika_core::errors::ClientError::new(
+                    "SEIKA-DESK-1007",
+                    "Session refresh interrupted",
+                )),
+                Ok(result) => result,
+            };
+            self.refreshing = None;
+            match result {
+                Ok(session)
+                    if self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.user.id == session.user.id) =>
+                {
+                    let Some(client) = self.client.as_mut() else {
+                        return false;
+                    };
+                    client.set_access_token(Some(session.access_token.clone()));
+                    self.ws_rx = client.spawn_websocket(&self.rt).ok();
+                    self.config.refresh_token = Some(session.refresh_token.clone());
+                    self.persist_session();
+                    self.renewal = accounts::Renewal::granted(session.expires_in, now);
+                    self.session = Some(session);
+                    if self
+                        .error_banner
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("[SEIKA-DESK-1007]"))
+                    {
+                        self.error_banner = None;
                     }
                 }
+                Ok(_) => {
+                    self.renewal.failed(false, now);
+                    self.error_banner = Some(format!("[SEIKA-DESK-1002] {}", self.i18n.t(467)));
+                }
+                Err(e) => self.renewal_failed(e),
             }
+            return true;
+        }
+        if self.renewal.due(now)
+            && let (Some(client), Some(token)) =
+                (self.client.clone(), self.config.refresh_token.clone())
+        {
+            let (tx, rx) = oneshot::channel();
+            self.refreshing = Some(rx);
+            self.rt.spawn(async move {
+                let _ = tx.send(client.refresh(&token).await);
+            });
+        }
+        false
+    }
+
+    fn renewal_failed(&mut self, e: seika_core::errors::ClientError) {
+        let transient = e.code == "SEIKA-DESK-1007";
+        self.renewal.failed(transient, SystemTime::now());
+        self.error_banner = Some(if transient {
+            format!("[{}] {}", e.code, self.i18n.t(473))
+        } else {
+            e.to_string()
         });
     }
 
     fn poll_live_state(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut changed = self.previews.poll() | self.rich.poll() | self.poll_background();
+        let mut changed = self.previews.poll(&mut self.retired_images)
+            | self.rich.poll()
+            | self.poll_background();
         let dark = self.effective_dark(self.last_system_dark);
         let (mat_changed, uploaded_seed) =
             self.material
@@ -1024,6 +1192,28 @@ impl SeikaApp {
             false
         });
 
+        let mut sign_out_failed = false;
+        self.pending_sign_out.retain_mut(|rx| match rx.try_recv() {
+            Err(TryRecvError::Empty) => true,
+            Ok(true) => false,
+            _ => {
+                sign_out_failed = true;
+                false
+            }
+        });
+        if sign_out_failed {
+            self.error_banner = Some(format!("[SEIKA-DESK-1006] {}", self.i18n.t(471)));
+            changed = true;
+        }
+        if self.session.is_none()
+            && self.auth_step == AuthStep::Choose
+            && self.pending_auth_rx.is_none()
+            && self.renewal.due(SystemTime::now())
+        {
+            self.try_restore_session();
+            changed = true;
+        }
+
         // -2. Poll non-blocking auth / TOTP task
         if let Some(rx) = self.pending_auth_rx.as_mut() {
             match rx.try_recv() {
@@ -1034,7 +1224,6 @@ impl SeikaApp {
                         AuthTaskResult::Challenge {
                             client,
                             meta,
-                            username,
                             challenge,
                         } => {
                             if let Some(form) = &mut self.prefs.adding {
@@ -1045,8 +1234,6 @@ impl SeikaApp {
                                 if meta.is_some() {
                                     self.server_meta = meta;
                                 }
-                                self.config.saved_username = username;
-                                let _ = self.config.save();
                             }
                             if let Some(old) = self.totp_qr_image.take() {
                                 self.retired_images.push(old);
@@ -1064,6 +1251,18 @@ impl SeikaApp {
                         AuthTaskResult::Session { client, session } => {
                             self.authenticated(client, session);
                         }
+                        AuthTaskResult::Restored { client, result } => match result {
+                            Ok(session) => {
+                                self.config.refresh_token = None;
+                                self.authenticated(client, session);
+                            }
+                            Err(e) => {
+                                if e.code != "SEIKA-DESK-1007" {
+                                    self.auth_step = AuthStep::Login;
+                                }
+                                self.renewal_failed(e);
+                            }
+                        },
                         AuthTaskResult::Err { code, message } => {
                             if self.challenge.is_none() && self.session.is_none() {
                                 self.auth_step = AuthStep::Login;
@@ -1099,6 +1298,7 @@ impl SeikaApp {
                             self.call_snapshot = session.snapshot();
                             self.stream_volumes = session.stream_volumes.clone();
                             self.call_snapshot_shared = Some(session.shared_snapshot());
+                            self.mic_control = Some(Box::new(session.mic_control()));
                             self.call_frames_shared = Some(session.shared_frames());
                             let session_arc = Arc::new(tokio::sync::Mutex::new(Some(session)));
                             let fps = self.screen_fps;
@@ -1163,13 +1363,10 @@ impl SeikaApp {
                 Ok((sources, apps)) => {
                     self.pending_sources_rx = None;
                     self.screen_sources = sources;
-                    if !self
-                        .selected_screen_source_id
-                        .map(|id| self.screen_sources.iter().any(|s| s.id == id))
-                        .unwrap_or(false)
-                    {
-                        self.selected_screen_source_id = self.screen_sources.first().map(|s| s.id);
-                    }
+                    self.selected_screen_source_id = match self.screen_sources.as_slice() {
+                        [s] if s.mode == ScreenShareMode::Screen => Some(s.id),
+                        _ => None,
+                    };
                     self.audio_apps = apps;
                     changed = true;
                 }
@@ -1187,10 +1384,13 @@ impl SeikaApp {
                     if let Err(e) = res
                         && !e.to_ascii_lowercase().contains("cancel")
                     {
-                        self.error_banner = Some(
-                            self.i18n
-                                .t_fmt(58, &[("code", "SEIKA-DESK-4002"), ("message", &e)]),
-                        );
+                        self.error_banner = Some(format!("[SEIKA-DESK-4002] {}", self.i18n.t(476)));
+                    } else if self.call_snapshot_shared.as_ref().is_some_and(|shared| {
+                        shared
+                            .lock()
+                            .is_ok_and(|s| s.screen_sharing && s.error_text.is_some())
+                    }) {
+                        self.error_banner = Some(format!("[SEIKA-DESK-4014] {}", self.i18n.t(475)));
                     }
                     changed = true;
                 }
@@ -1204,7 +1404,7 @@ impl SeikaApp {
 
         // 0. Keep access token fresh during long sessions
         if self.session.is_some() {
-            self.maybe_refresh_access_token();
+            changed |= self.poll_renewal();
         }
 
         // 1. Drain live WebSocket events
@@ -1363,10 +1563,15 @@ impl SeikaApp {
     }
 
     fn apply_ws_event(&mut self, ev: WsEvent) {
-        if self.workspace_pending
-            && (ev.event_type.starts_with("message.") || ev.event_type.starts_with("call."))
+        if (ev.event_type.starts_with("message.")
+            || ev.event_type.starts_with("call.")
+            || ev.event_type == "chat.read")
+            && let Some(chat) = ev.payload["chat_id"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+            && self.chats.iter().any(|c| c.id == chat)
         {
-            self.workspace_again = true;
+            self.lists.touch(chat);
         }
         match ev.event_type.as_str() {
             "sync.required" => self.refresh_workspace(),
@@ -1442,7 +1647,10 @@ impl SeikaApp {
                 let bypass = priority == "critical" && ev.payload["bypass_mute"] == true;
                 if let Ok(msg) = serde_json::from_value::<ChatMessage>(ev.payload) {
                     let my_id = self.session.as_ref().map(|s| s.user.id);
-                    let preview = chat::summary(&msg).chars().take(80).collect::<String>();
+                    let preview = chat::summary(&msg, &self.i18n)
+                        .chars()
+                        .take(80)
+                        .collect::<String>();
                     let is_mine = msg.sender_user_id.is_some() && msg.sender_user_id == my_id;
                     let is_open = self.selected_chat_id == Some(msg.chat_id);
                     let is_muted = priority == "silent"
@@ -2298,9 +2506,10 @@ impl SeikaApp {
 
     fn sync_active_field(&mut self) {
         if self.active_field == ActiveField::MessageDraft {
-            self.save_chat();
+            self.draft_changed();
         }
         match self.active_field {
+            ActiveField::MessageSearch => self.reset_message_scroll(),
             ActiveField::EmojiSearch => self.fold.emoji_scroll.set_offset(point(px(0.), px(0.))),
             ActiveField::Number(key) => {
                 let Some(v) = self.numbers.get(&key).and_then(|v| v.parse::<u16>().ok()) else {
@@ -3256,28 +3465,16 @@ impl SeikaApp {
             return;
         }
         self.set_auth_error(None);
-        let url_trimmed = self
-            .server_url_input
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        if url_trimmed.is_empty()
-            || (!url_trimmed.starts_with("https://") && !url_trimmed.starts_with("http://"))
-        {
+        let Ok(url_trimmed) = seika_core::client::normalize_server_url(&self.server_url_input)
+        else {
             self.set_auth_error(Some(self.i18n.t_fmt(
                 58,
                 &[("code", "SEIKA-DESK-1001"), ("message", self.i18n.t(468))],
             )));
             return;
-        }
-        let url_changed = self.config.server_url != url_trimmed;
-        let adding = self.prefs.adding.is_some();
-        if !adding {
-            if url_changed {
-                self.client = None;
-            }
-            self.config.set_server_url(&url_trimmed);
-            let _ = self.config.save();
+        };
+        if self.session.is_none() {
+            self.renewal = accounts::Renewal::default();
         }
 
         let username = self.username_input.trim().to_string();
@@ -3292,11 +3489,11 @@ impl SeikaApp {
             )));
             return;
         }
-        let existing_client = if adding || url_changed {
-            None
-        } else {
-            self.client.clone()
-        };
+        let existing_client = self
+            .client
+            .as_ref()
+            .filter(|client| self.prefs.adding.is_none() && client.base_url() == url_trimmed)
+            .cloned();
 
         let (tx, rx) = oneshot::channel();
         self.pending_auth_rx = Some(rx);
@@ -3347,7 +3544,6 @@ impl SeikaApp {
                 Ok(challenge) => AuthTaskResult::Challenge {
                     client,
                     meta,
-                    username,
                     challenge,
                 },
                 Err(e) => AuthTaskResult::Err {
@@ -3390,62 +3586,62 @@ impl SeikaApp {
     }
 
     pub(crate) fn refresh_workspace(&mut self) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        if self.workspace_pending {
-            self.workspace_again = true;
-            return;
+        self.refresh_list(List::Users);
+        self.refresh_list(List::Chats);
+        self.refresh_list(List::Bots);
+        if self.my_avatar_image.is_none() {
+            self.load_my_avatar();
         }
-        self.workspace_pending = true;
-        self.list_generation += 1;
-        let generation = self.list_generation;
-        self.background(async move {
-            let (users, chats, bots) = tokio::join!(
-                client.list_users(""),
-                client.list_chats(),
-                client.list_bots()
-            );
-            move |app: &mut Self| {
-                app.workspace_pending = false;
-                if let Ok(users) = users {
-                    app.users = users
-                }
-                if generation == app.list_generation
-                    && let Ok(chats) = chats
-                {
-                    app.replace_chats(chats)
-                }
-                if let Ok(bots) = bots {
-                    app.bots = bots
-                }
-                if app.my_avatar_image.is_none() {
-                    app.load_my_avatar()
-                }
-                app.load_missing_bot_avatars();
-                app.refresh_selected_chat();
-                app.sync_taskbar_badge();
-                if std::mem::take(&mut app.workspace_again) {
-                    app.refresh_workspace()
-                }
-            }
-        });
+        self.refresh_selected_chat();
     }
 
     fn refresh_chat_list(&mut self) {
+        self.refresh_list(List::Chats);
+    }
+
+    fn refresh_list(&mut self, list: List) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.list_generation += 1;
-        let generation = self.list_generation;
+        if !self.lists.begin(list) {
+            return;
+        }
         self.background(async move {
-            let chats = client.list_chats().await;
+            let result = match list {
+                List::Users => client.list_users("").await.map(Snapshot::Users),
+                List::Chats => client.list_chats().await.map(Snapshot::Chats),
+                List::Bots => client.list_bots().await.map(Snapshot::Bots),
+            };
             move |app: &mut Self| {
-                if generation == app.list_generation
-                    && let Ok(chats) = chats
-                {
-                    app.replace_chats(chats);
-                    app.sync_taskbar_badge();
+                let again = app.lists.finish(list, result.is_ok(), Instant::now());
+                match result {
+                    Ok(Snapshot::Chats(mut chats)) => {
+                        app.lists.reconcile(&app.chats, &mut chats);
+                        app.replace_chats(chats);
+                        app.sync_taskbar_badge();
+                    }
+                    Ok(Snapshot::Users(users)) => app.users = users,
+                    Ok(Snapshot::Bots(bots)) => {
+                        app.bots = bots;
+                        app.load_missing_bot_avatars();
+                    }
+                    Err(err) => {
+                        let label = match list {
+                            List::Users => 65,
+                            List::Bots => 17,
+                            List::Chats => 406,
+                        };
+                        let notice =
+                            format!("[{}] {} · {}", err.code, app.i18n.t(label), app.i18n.t(469));
+                        app.lists.notice = Some(notice.clone());
+                        app.error_banner = Some(notice);
+                    }
+                }
+                if app.lists.failed.is_empty() && app.lists.notice.take() == app.error_banner {
+                    app.error_banner = None;
+                }
+                if again {
+                    app.refresh_list(list);
                 }
             }
         });
@@ -3474,6 +3670,7 @@ impl SeikaApp {
             && let Some(client) = self.client.clone()
         {
             chat.manual_unread = false;
+            self.lists.touch(chat_id);
             self.background(async move {
                 let result = client.clear_unread_marker(chat_id).await;
                 move |app: &mut Self| {
@@ -3545,15 +3742,26 @@ impl SeikaApp {
         let filename = std::path::Path::new(&att.filename)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("file.bin");
-        let Some(path) = rfd::FileDialog::new().set_file_name(filename).save_file() else {
-            return;
-        };
+            .unwrap_or("file.bin")
+            .to_owned();
         let size = att.size_bytes;
         let (tx, rx) = oneshot::channel();
         self.downloads.insert(id, rx);
         self.rt.spawn(async move {
-            let _ = tx.send(client.download_file(id, size, &path).await);
+            let mut tx = tx;
+            let path = tokio::select! {
+                _ = tx.closed() => return,
+                path = rfd::AsyncFileDialog::new().set_file_name(filename).save_file() => path
+            };
+            let result = if let Some(file) = path {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    result = client.download_file(id, size, file.path()) => result,
+                }
+            } else {
+                Ok(())
+            };
+            let _ = tx.send(result);
         });
     }
 
@@ -3568,6 +3776,33 @@ impl SeikaApp {
         self.reset_caret();
     }
 
+    pub(crate) fn cache_scope(&self) -> String {
+        let user = self.session.as_ref().map(|s| s.user.id).unwrap_or_default();
+        format!("{}/{user}", crate::cache::hash_key(&self.config.server_url))
+    }
+
+    fn pick_avatar(&mut self, apply: impl FnOnce(&mut Self, PathBuf) + Send + 'static) {
+        let modal = self.active_modal;
+        let nav = self.navigation;
+        let generation = self.modal_generation;
+        let label = self.i18n.t(479).to_owned();
+        self.background(async move {
+            let file = rfd::AsyncFileDialog::new()
+                .add_filter(label, &["png", "jpg", "jpeg", "webp"])
+                .pick_file()
+                .await;
+            move |app: &mut Self| {
+                if app.active_modal == modal
+                    && app.navigation == nav
+                    && app.modal_generation == generation
+                    && let Some(file) = file
+                {
+                    apply(app, file.path().to_owned());
+                }
+            }
+        });
+    }
+
     pub(crate) fn load_my_avatar(&mut self) {
         let (Some(client), Some(session)) = (self.client.clone(), self.session.as_ref()) else {
             return;
@@ -3576,8 +3811,8 @@ impl SeikaApp {
             return;
         }
         let uid = session.user.id;
+        let cache_key = format!("{}/user-{uid}", self.cache_scope());
         self.background(async move {
-            let cache_key = format!("user-{uid}");
             let bytes = crate::cache::read_fresh(
                 "avatars",
                 &cache_key,
@@ -3597,9 +3832,9 @@ impl SeikaApp {
                     }
                 }
             };
+            let image = prepare_avatar(bytes, None).await;
             move |app: &mut Self| {
-                if let Some(bytes) = bytes
-                    && let Some(img) = build_avatar_image(&bytes)
+                if let Some(img) = image
                     && let Some(old) = app.my_avatar_image.replace(img)
                 {
                     old.retire(&mut app.retired_images);
@@ -3813,41 +4048,36 @@ impl SeikaApp {
     }
 
     pub(crate) fn upload_user_avatar(&mut self) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-            .pick_file()
-        else {
-            return;
-        };
-        self.request(
-            ("avatar", Uuid::nil()),
-            async move {
-                let val = client.upload_my_avatar(&path).await?;
-                Ok((val, tokio::fs::read(path).await.ok()))
-            },
-            |app, (val, bytes)| {
-                if let Some(sess) = app.session.as_mut()
-                    && let Some(url) = val.get("avatar_url").and_then(|v| v.as_str())
-                {
-                    sess.user.avatar_url = Some(url.to_string());
-                }
-                if let Some(bytes) = bytes
-                    && let Some(sess) = app.session.as_ref()
-                {
-                    crate::cache::write("avatars", &format!("user-{}", sess.user.id), &bytes);
-                    if let Some(img) = build_avatar_image(&bytes) {
+        self.pick_avatar(|app, path| {
+            let (Some(client), Some(session)) = (app.client.clone(), app.session.as_ref()) else {
+                return;
+            };
+            let key = format!("{}/user-{}", app.cache_scope(), session.user.id);
+            app.request(
+                ("avatar", Uuid::nil()),
+                async move {
+                    let val = client.upload_my_avatar(&path).await?;
+                    Ok((
+                        val,
+                        prepare_avatar(tokio::fs::read(path).await.ok(), Some(key)).await,
+                    ))
+                },
+                |app, (val, image)| {
+                    if let Some(sess) = app.session.as_mut()
+                        && let Some(url) = val.get("avatar_url").and_then(|v| v.as_str())
+                    {
+                        sess.user.avatar_url = Some(url.to_string());
+                    }
+                    if let Some(img) = image {
                         if let Some(old) = app.my_avatar_image.replace(img) {
                             old.retire(&mut app.retired_images);
                         }
-                        return;
+                    } else {
+                        app.load_my_avatar();
                     }
-                }
-                app.load_my_avatar();
-            },
-        );
+                },
+            );
+        });
     }
 
     pub(crate) fn open_or_create_dm(&mut self, peer_user_id: Uuid) {
@@ -3866,7 +4096,7 @@ impl SeikaApp {
                     Ok(chat) => {
                         let id = chat.id;
                         if !app.chats.iter().any(|c| c.id == id) {
-                            app.list_generation += 1;
+                            app.lists.touch(id);
                             app.chats.insert(0, chat);
                             app.refresh_chat_list();
                         }
@@ -3906,7 +4136,7 @@ impl SeikaApp {
             },
             move |app, (chat, name, mode, members, bots)| {
                 let id = chat.id;
-                app.list_generation += 1;
+                app.lists.touch(id);
                 if !app.chats.iter().any(|c| c.id == id) {
                     app.chats.insert(0, chat);
                 }
@@ -4012,7 +4242,7 @@ impl SeikaApp {
         };
         let action = action.map(str::to_owned);
         self.request(
-            ("leave", chat_id),
+            ("remove-chat", chat_id),
             async move {
                 client
                     .leave_group(chat_id, action.as_deref(), successor)
@@ -4026,19 +4256,37 @@ impl SeikaApp {
         );
     }
 
+    pub(crate) fn bot_key_pending(&self) -> bool {
+        self.pending_actions
+            .iter()
+            .any(|(name, _)| matches!(*name, "rotate-bot" | "create-bot"))
+    }
+
     pub(crate) fn show_modal(&mut self, modal: ActiveModal) {
+        if self.bot_key_pending() {
+            return;
+        }
+        self.modal_generation += 1;
         self.active_field = ActiveField::None;
         self.modal_motion.open();
         self.active_modal = Some(modal);
     }
 
     pub(crate) fn close_modal(&mut self) {
+        if self.bot_key_pending() {
+            return;
+        }
+        self.modal_generation += 1;
         if self.active_modal.is_some() {
             self.modal_motion.close();
         }
     }
 
     fn finish_modal(&mut self) {
+        if self.bot_key_pending() {
+            return;
+        }
+        self.modal_generation += 1;
         self.modal_motion = Default::default();
         self.confirm_motion = Default::default();
         self.confirm_accepted = false;
@@ -4080,6 +4328,9 @@ impl SeikaApp {
     }
 
     pub(crate) fn open_create_bot_modal(&mut self) {
+        if self.bot_key_pending() {
+            return;
+        }
         self.menus.create.close();
         self.menus.settings.close();
         self.last_created_bot_token = None;
@@ -4096,19 +4347,28 @@ impl SeikaApp {
     }
 
     pub(crate) fn pick_new_bot_avatar(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-            .pick_file()
-        else {
-            return;
-        };
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Some(img) = build_avatar_image(&bytes)
-            && let Some(old) = self.new_bot_avatar_preview.replace(img)
-        {
-            old.retire(&mut self.retired_images);
-        }
-        self.new_bot_avatar_path = Some(path);
+        self.pick_avatar(|app, path| {
+            let generation = app.modal_generation;
+            app.new_bot_avatar_path = Some(path.clone());
+            app.background(async move {
+                let image = prepare_avatar(tokio::fs::read(&path).await.ok(), None).await;
+                move |app: &mut Self| {
+                    if app.modal_generation != generation
+                        || app.new_bot_avatar_path.as_ref() != Some(&path)
+                    {
+                        return;
+                    }
+                    if let Some(old) = app.new_bot_avatar_preview.take() {
+                        old.retire(&mut app.retired_images);
+                    }
+                    if image.is_none() {
+                        app.new_bot_avatar_path = None;
+                        app.error_banner = Some(format!("[SEIKA-DESK-5008] {}", app.i18n.t(300)));
+                    }
+                    app.new_bot_avatar_preview = image;
+                }
+            });
+        });
     }
 
     pub(crate) fn load_missing_bot_avatars(&mut self) {
@@ -4143,8 +4403,8 @@ impl SeikaApp {
         }
         for bid in to_fetch {
             let client = client.clone();
+            let cache_key = format!("{}/bot-{bid}", self.cache_scope());
             self.background(async move {
-                let cache_key = format!("bot-{bid}");
                 let bytes = crate::cache::read_fresh(
                     "avatars",
                     &cache_key,
@@ -4166,10 +4426,9 @@ impl SeikaApp {
                         ),
                     }
                 };
+                let image = prepare_avatar(bytes, None).await;
                 move |app: &mut Self| {
-                    if let Some(bytes) = bytes
-                        && let Some(img) = build_avatar_image(&bytes)
-                    {
+                    if let Some(img) = image {
                         app.bot_avatars.insert(bid, img);
                     }
                 }
@@ -4178,6 +4437,9 @@ impl SeikaApp {
     }
 
     pub(crate) fn open_bot_profile(&mut self, bot_id: Uuid) {
+        if self.bot_key_pending() {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -4197,7 +4459,7 @@ impl SeikaApp {
         self.background(async move {
             let info = client.get_bot(bot_id).await;
             move |app: &mut Self| {
-                if app.navigation != nav || app.active_modal != modal {
+                if app.navigation != nav || app.active_modal != modal || app.bot_key_pending() {
                     return;
                 }
                 let bot = match info {
@@ -4224,41 +4486,51 @@ impl SeikaApp {
         let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
             return;
         };
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-            .pick_file()
-        else {
-            return;
-        };
-        self.request(
-            ("avatar", bot.id),
-            async move {
-                let val = client.upload_bot_avatar(bot.id, &path).await?;
-                Ok((val, tokio::fs::read(path).await.ok()))
-            },
-            move |app, (val, bytes)| {
-                if let Some(pb) = app.profile_bot.as_mut().filter(|b| b.id == bot.id)
-                    && let Some(url) = val.get("avatar_url").and_then(|v| v.as_str())
-                {
-                    pb.avatar_url = Some(url.to_string());
-                }
-                if let Some(bytes) = bytes {
-                    crate::cache::write("avatars", &format!("bot-{}", bot.id), &bytes);
-                    if let Some(img) = build_avatar_image(&bytes)
+        self.pick_avatar(move |app, path| {
+            if app.profile_bot.as_ref().map(|b| b.id) != Some(bot.id) {
+                return;
+            }
+            let key = format!("{}/bot-{}", app.cache_scope(), bot.id);
+            app.request(
+                ("avatar", bot.id),
+                async move {
+                    let val = client.upload_bot_avatar(bot.id, &path).await?;
+                    Ok((
+                        val,
+                        prepare_avatar(tokio::fs::read(path).await.ok(), Some(key)).await,
+                    ))
+                },
+                move |app, (val, image)| {
+                    if let Some(pb) = app.profile_bot.as_mut().filter(|b| b.id == bot.id)
+                        && let Some(url) = val.get("avatar_url").and_then(|v| v.as_str())
+                    {
+                        pb.avatar_url = Some(url.to_string());
+                    }
+                    if let Some(img) = image
                         && let Some(old) = app.bot_avatars.insert(bot.id, img)
                     {
                         old.retire(&mut app.retired_images);
                     }
-                }
-                app.refresh_workspace();
-            },
-        );
+                    app.refresh_workspace();
+                },
+            );
+        });
     }
 
     pub(crate) fn reroll_profile_bot_token(&mut self) {
+        if self.active_modal != Some(ActiveModal::BotProfile)
+            || self.modal_motion.closing()
+            || self.bot_key_pending()
+        {
+            return;
+        }
+        self.navigation += 1;
         let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
             return;
         };
+        if self.pending_actions.contains(&("delete-bot", bot.id)) {
+            return;
+        }
         self.request(
             ("rotate-bot", bot.id),
             async move { client.reroll_bot_token(bot.id).await },
@@ -4281,6 +4553,9 @@ impl SeikaApp {
     }
 
     pub(crate) fn delete_profile_bot(&mut self) {
+        if self.bot_key_pending() {
+            return;
+        }
         let (Some(client), Some(bot)) = (self.client.clone(), self.profile_bot.clone()) else {
             return;
         };
@@ -4288,7 +4563,7 @@ impl SeikaApp {
             ("delete-bot", bot.id),
             async move { client.delete_bot(bot.id).await },
             move |app, _| {
-                crate::cache::remove("avatars", &format!("bot-{}", bot.id));
+                crate::cache::remove("avatars", &format!("{}/bot-{}", app.cache_scope(), bot.id));
                 if let Some(old) = app.bot_avatars.remove(&bot.id) {
                     old.retire(&mut app.retired_images);
                 }
@@ -4304,6 +4579,9 @@ impl SeikaApp {
     }
 
     pub(crate) fn create_new_bot(&mut self) {
+        if self.bot_key_pending() {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -4318,6 +4596,7 @@ impl SeikaApp {
             return;
         }
         let private = self.fold.new_bot_private;
+        let scope = self.cache_scope();
         let path = self.new_bot_avatar_path.clone();
         self.request(
             ("create-bot", Uuid::nil()),
@@ -4329,7 +4608,11 @@ impl SeikaApp {
                         Ok(_) => {
                             bot.avatar_url = Some(format!("/api/v1/bots/{}/avatar", bot.id));
                             if let Ok(bytes) = tokio::fs::read(p).await {
-                                crate::cache::write("avatars", &format!("bot-{}", bot.id), &bytes);
+                                crate::cache::write(
+                                    "avatars",
+                                    &format!("{scope}/bot-{}", bot.id),
+                                    &bytes,
+                                );
                             }
                         }
                         Err(e) => upload_error = Some(e),
@@ -4541,6 +4824,7 @@ impl SeikaApp {
                         .map_err(|err| match err {
                             CallConnectError::InvalidKey => ("SEIKA-DESK-4012", 404),
                             CallConnectError::Connection => ("SEIKA-DESK-4001", 280),
+                            CallConnectError::Audio => ("SEIKA-DESK-4004", 277),
                         })?,
                 };
                 // Keep ownership of the room and playout while publishing the microphone.
@@ -4627,7 +4911,11 @@ impl SeikaApp {
             }
         }
         self.hardware.camera_rx = None;
-        self.hardware.audio_rx = None;
+        self.cancel_audio_switch();
+        if let Some(set_mic) = self.mic_control.take() {
+            set_mic(false);
+        }
+        self.pending_sources_rx = None;
         self.pending_screen_rx = None;
         self.call_snapshot_shared = None;
         self.call_frames_shared = None;
@@ -4663,16 +4951,11 @@ impl SeikaApp {
     }
 
     pub(crate) fn toggle_mic(&mut self) {
-        if let Some(session_arc) = self.live_session.clone() {
+        if let Some(set_mic) = &self.mic_control {
             let next = !self.call_snapshot.mic_enabled;
+            set_mic(next);
             self.call_snapshot.mic_enabled = next;
             sound_cues::play(if next { Cue::Unmute } else { Cue::Mute });
-            self.rt.spawn(async move {
-                let guard = session_arc.lock().await;
-                if let Some(session) = guard.as_ref() {
-                    session.set_mic_enabled(next);
-                }
-            });
         }
     }
 
@@ -4709,19 +4992,17 @@ impl SeikaApp {
     pub(crate) fn set_screen_share_mode(&mut self, mode: ScreenShareMode) {
         if self.screen_share_mode != mode {
             self.screen_share_mode = mode;
-            self.selected_screen_source_id = None;
             self.menus.audio.close();
-            if mode == ScreenShareMode::Screen {
-                self.screen_audio_target = ScreenAudioTarget::System;
-            } else {
-                self.screen_audio_target = ScreenAudioTarget::Auto;
-            }
             self.refresh_screen_share_sources();
         }
     }
 
     pub(crate) fn refresh_screen_share_sources(&mut self) {
         let mode = self.screen_share_mode;
+        self.selected_screen_source_id = None;
+        self.screen_sources.clear();
+        self.audio_apps.clear();
+        self.screen_audio_target = ScreenAudioTarget::Auto;
         let (tx, rx) = oneshot::channel();
         self.pending_sources_rx = Some(rx);
         self.rt.spawn_blocking(move || {
@@ -4731,7 +5012,20 @@ impl SeikaApp {
         });
     }
 
+    pub(crate) fn can_start_screen_share(&self) -> bool {
+        self.pending_screen_rx.is_none()
+            && (self.is_wayland_session()
+                || (self.pending_sources_rx.is_none()
+                    && self.screen_sources.iter().any(|source| {
+                        source.mode == self.screen_share_mode
+                            && Some(source.id) == self.selected_screen_source_id
+                    })))
+    }
+
     pub(crate) fn confirm_start_screen_share(&mut self) {
+        if !self.can_start_screen_share() {
+            return;
+        }
         let Some(session_arc) = self.live_session.clone() else {
             return;
         };
@@ -4754,12 +5048,27 @@ impl SeikaApp {
             },
         };
         self.close_modal();
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         self.pending_screen_rx = Some(rx);
         self.rt.spawn(async move {
+            // The system picker may stay open indefinitely. Keep the call accessible.
+            let prepared = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                result = req.prepare() => match result {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                },
+            };
             let mut guard = session_arc.lock().await;
+            if tx.is_closed() {
+                return;
+            }
             let res = if let Some(session) = guard.as_mut() {
-                session.start_screen_sharing(req).await
+                session.start_screen_sharing(prepared, tx.closed()).await
             } else {
                 Err("Call session ended".to_string())
             };
@@ -4768,6 +5077,7 @@ impl SeikaApp {
     }
 
     pub(crate) fn stop_screen_sharing_now(&mut self) {
+        self.pending_screen_rx = None;
         if let Some(session_arc) = self.live_session.clone() {
             self.menus.call.close();
             self.rt.spawn(async move {
@@ -4783,7 +5093,7 @@ impl SeikaApp {
         if self.live_session.is_none() {
             return;
         }
-        if self.call_snapshot.screen_sharing {
+        if self.call_snapshot.screen_sharing || self.pending_screen_rx.is_some() {
             self.stop_screen_sharing_now();
         } else {
             self.open_screen_share_modal();
@@ -4791,25 +5101,42 @@ impl SeikaApp {
     }
 
     pub(crate) fn sign_out(&mut self) {
+        if self.bot_key_pending() {
+            return;
+        }
         if self.save_before_switch() {
             self.detach(true);
         }
     }
     fn detach(&mut self, revoke: bool) {
+        self.chat.pending.clear();
         self.background_jobs.clear();
         self.pending_actions.clear();
         self.history_cancel = None;
-        self.workspace_pending = false;
-        self.workspace_again = false;
-        self.refreshing = false;
+        self.lists = ListSync::default();
+        let refreshing = self.refreshing.take();
         self.leave_active_call();
         self.pending_auth_rx = None;
         if revoke
             && let (Some(client), Some(rtok)) =
                 (self.client.clone(), self.config.refresh_token.clone())
         {
+            let (tx, rx) = oneshot::channel();
+            self.pending_sign_out.push(rx);
+            let expected = self.session.as_ref().map(|session| session.user.id);
             self.rt.spawn(async move {
-                let _ = client.logout(&rtok).await;
+                // A concurrent renewal may have already invalidated the previous token.
+                let mut rtok = rtok;
+                let mut certain = true;
+                if let Some(pending) = refreshing {
+                    match pending.await {
+                        Ok(Ok(session)) if Some(session.user.id) == expected => {
+                            rtok = session.refresh_token
+                        }
+                        _ => certain = false,
+                    }
+                }
+                let _ = tx.send(client.logout(&rtok).await.is_ok() && certain);
             });
         }
         self.dismiss_settings();
@@ -4818,7 +5145,7 @@ impl SeikaApp {
         self.menus = Default::default();
         self.fold.anim_loop_running = running;
         self.session = None;
-        self.token_refreshed_at = None;
+        self.renewal = accounts::Renewal::default();
         self.challenge = None;
         self.finish_modal();
         self.menus.create.close();
@@ -4868,6 +5195,7 @@ impl SeikaApp {
         self.bots.clear();
         self.users.clear();
         self.config.refresh_token = None;
+        self.config.active_user = None;
         self.client = None;
         self.chat_search.clear();
         self.downloads.clear();
@@ -5685,6 +6013,19 @@ fn render_square_avatar(img: &image::DynamicImage, max_side: u32) -> Option<Arc<
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(frame_img)])))
 }
 
+async fn prepare_avatar(bytes: Option<Vec<u8>>, cache_key: Option<String>) -> Option<AvatarImage> {
+    let bytes = bytes?;
+    tokio::task::spawn_blocking(move || {
+        let avatar = build_avatar_image(&bytes)?;
+        if let Some(key) = cache_key {
+            crate::cache::write("avatars", &key, &bytes);
+        }
+        Some(avatar)
+    })
+    .await
+    .ok()?
+}
+
 pub(crate) fn build_avatar_image(bytes: &[u8]) -> Option<AvatarImage> {
     let img = image::load_from_memory(bytes).ok()?;
     let small = render_square_avatar(&img, 84)?;
@@ -5764,6 +6105,57 @@ fn next_word_boundary(s: &str, cur: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_failed_list_retries_and_requests_do_not_overlap() {
+        let now = Instant::now();
+        let mut sync = ListSync::default();
+        assert!(sync.begin(List::Users));
+        assert!(sync.begin(List::Chats));
+        assert!(!sync.begin(List::Chats));
+        assert!(!sync.finish(List::Chats, false, now));
+        assert!(!sync.finish(List::Users, true, now));
+        assert!(!sync.retry_due(List::Chats, now));
+        let later = now + Duration::from_secs(6);
+        assert!(!sync.retry_due(List::Users, later));
+        assert!(sync.retry_due(List::Chats, later));
+        assert!(sync.begin(List::Chats));
+        assert!(!sync.retry_due(List::Chats, later));
+        assert!(!sync.finish(List::Chats, true, later));
+        assert!(!sync.retry_due(List::Chats, later));
+    }
+
+    #[test]
+    fn an_old_snapshot_cannot_undo_new_messages_or_restore_removed_chats() {
+        let row = || {
+            serde_json::from_value::<ChatSummary>(serde_json::json!({
+                "id": Uuid::now_v7(), "kind": "direct", "governance_mode": "owner"
+            }))
+            .unwrap()
+        };
+        let mut changed = row();
+        let removed = row();
+        let other = row();
+        let mut stale = vec![changed.clone(), removed.clone(), other.clone()];
+        let mut sync = ListSync::default();
+        assert!(sync.begin(List::Chats));
+        changed.unread_count = 1;
+        changed.last_message_preview = Some("new".into());
+        sync.touch(changed.id);
+        sync.touch(removed.id);
+        assert!(sync.finish(List::Chats, true, Instant::now()));
+        sync.reconcile(std::slice::from_ref(&changed), &mut stale);
+        assert_eq!(stale.len(), 2);
+        assert_eq!(stale[0].id, other.id);
+        assert_eq!(stale[1].id, changed.id);
+        assert_eq!(stale[1].unread_count, 1);
+        assert_eq!(stale[1].last_message_preview.as_deref(), Some("new"));
+    }
 }
 
 #[cfg(test)]

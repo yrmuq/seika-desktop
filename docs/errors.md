@@ -7,6 +7,8 @@
 | `SEIKA-DESK-1003` | TOTP verification failed or challenge expired. |
 | `SEIKA-DESK-1004` | WebSocket real-time connection failed or disconnected unexpectedly. |
 | `SEIKA-DESK-1005` | Registration attempted before choosing a gender. |
+| `SEIKA-DESK-1006` | The server did not confirm session revocation on sign-out. |
+| `SEIKA-DESK-1007` | Temporary network or server failure while renewing a session. |
 | `SEIKA-DESK-2001` | Failed to load or send chat messages, attachments, or group updates. |
 | `SEIKA-DESK-2002` | Communist group vote action rejected by server (cooldown, closed vote, or invalid option). |
 | `SEIKA-DESK-2003` | Owner-mode group leave requires selecting an active successor or converting to communist mode. |
@@ -28,6 +30,7 @@
 | `SEIKA-DESK-4011` | The server did not confirm the call connection. |
 | `SEIKA-DESK-4012` | The call encryption key was invalid. The client stopped before joining LiveKit. |
 | `SEIKA-DESK-4013` | Could not open the separate call window. The call stays active in the main window. |
+| `SEIKA-DESK-4014` | The selected application audio could not be isolated. Video continues without audio. |
 | `SEIKA-DESK-5001` | Failed to read or persist local application preferences (`config.json`). |
 | `SEIKA-DESK-5002` | Localization catalog missing, unreadable, or rejected by path safety check. |
 | `SEIKA-DESK-5003` | Failed to persist or reset numeric UI settings. |
@@ -43,3 +46,5 @@
 | `SEIKA-DESK-5013` | Unsupported or unreadable Dev bundle, or local settings could not be saved. |
 | `SEIKA-DESK-5014` | Call, recording, sign-in or send pending during an account switch. |
 | `SEIKA-DESK-5015` | An inactive account is refreshing its session. |
+| `SEIKA-DESK-5016` | Corrupt preferences were recovered and the original file was preserved. |
+| `SEIKA-DESK-5017` | Could not associate legacy draft directories with their original servers. The files are preserved. |

@@ -1,39 +1,95 @@
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-static LAST_BADGE: Mutex<Option<(i64, bool)>> = Mutex::new(None);
+type Badge = (i64, bool);
 
-/// Updates the KDE Plasma / Unity LauncherEntry taskbar badge on
-/// `application://io.github.yrmuq.Seika.desktop` via session D-Bus (`gdbus emit`).
-///
-/// Deduplicates identical updates and runs asynchronously off the UI thread.
-pub(crate) fn update_taskbar_badge(count: i64, urgent: bool) {
-    let clamped = count.max(0);
-    if let Ok(mut guard) = LAST_BADGE.lock() {
-        if *guard == Some((clamped, urgent)) {
-            return;
+#[derive(Default)]
+struct Updates {
+    wanted: Option<Badge>,
+    delivered: Option<Badge>,
+    running: bool,
+}
+
+impl Updates {
+    fn schedule(&mut self, value: Badge) -> bool {
+        self.wanted = Some(value);
+        if self.running || self.delivered == self.wanted {
+            return false;
         }
-        *guard = Some((clamped, urgent));
+        self.running = true;
+        true
     }
+}
 
-    std::thread::spawn(move || {
-        let visible = clamped > 0;
-        let props = format!(
-            "{{'count': <int64 {clamped}>, 'count-visible': <{visible}>, 'urgent': <{urgent}>}}"
-        );
-        let _ = Command::new("gdbus")
-            .args([
-                "emit",
-                "--session",
-                "--object-path",
-                "/io/github/yrmuq/Seika",
-                "--signal",
-                "com.canonical.Unity.LauncherEntry.Update",
-                &format!("application://{}.desktop", seika_core::APP_ID),
-                &props,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+static BADGES: std::sync::LazyLock<Mutex<Updates>> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn update_taskbar_badge(count: i64, urgent: bool) {
+    if !BADGES
+        .lock()
+        .is_ok_and(|mut b| b.schedule((count.max(0), urgent)))
+    {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut failures = 0;
+        loop {
+            let Some(value) = BADGES.lock().ok().and_then(|b| b.wanted) else {
+                return;
+            };
+            let success = emit(value);
+            {
+                let Ok(mut state) = BADGES.lock() else { return };
+                if success {
+                    state.delivered = Some(value);
+                }
+                if state.wanted != Some(value) {
+                    failures = 0;
+                    continue;
+                }
+                if success || failures >= 2 {
+                    state.running = false;
+                    return;
+                }
+            }
+            failures += 1;
+            std::thread::sleep(std::time::Duration::from_millis(250 * failures));
+        }
     });
+}
+
+fn emit((clamped, urgent): Badge) -> bool {
+    let visible = clamped > 0;
+    let props = format!(
+        "{{'count': <int64 {clamped}>, 'count-visible': <{visible}>, 'urgent': <{urgent}>}}"
+    );
+    Command::new("gdbus")
+        .args([
+            "emit",
+            "--session",
+            "--object-path",
+            "/io/github/yrmuq/Seika",
+            "--signal",
+            "com.canonical.Unity.LauncherEntry.Update",
+            &format!("application://{}.desktop", seika_core::APP_ID),
+            &props,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn latest_update_wins_even_if_matching_last_success() {
+    let mut updates = Updates::default();
+    assert!(updates.schedule((0, false)));
+    updates.delivered = Some((0, false));
+    updates.running = false;
+    assert!(!updates.schedule((0, false)));
+    assert!(updates.schedule((2, true)));
+    assert!(!updates.schedule((0, false)));
+    assert_eq!(updates.wanted, Some((0, false)));
+    assert!(!updates.schedule((3, true)));
+    updates.running = false;
+    assert!(updates.schedule((3, true)));
 }

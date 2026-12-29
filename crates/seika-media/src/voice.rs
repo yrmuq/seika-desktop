@@ -97,15 +97,16 @@ impl Mux {
 pub async fn record(audio: AudioSettings, stop: Arc<AtomicBool>) -> IoResult<Vec<u8>> {
     let mut mux = Mux::new()?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-    let (mic, thread) = start_capture(
-        stop.clone(),
+    let mic = start_capture(
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicU32::new(audio.mic_volume_percent.into())),
         Arc::new(AtomicU8::new(audio.noise_suppression_level)),
         Arc::new(AtomicU8::new(audio.click_suppression)),
         Arc::new(AtomicBool::new(false)),
         tx,
-    );
+    )
+    .await
+    .map_err(IoError::other)?;
     let result = async {
         while !stop.load(Ordering::Relaxed) && mux.samples < LIMIT {
             match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
@@ -118,11 +119,8 @@ pub async fn record(audio: AudioSettings, stop: Arc<AtomicBool>) -> IoResult<Vec
     }
     .await;
     stop.store(true, Ordering::Relaxed);
-    drop(mic);
     drop(rx);
-    if let Some(t) = thread {
-        let _ = tokio::task::spawn_blocking(move || t.join()).await;
-    }
+    mic.shutdown().await;
     result
 }
 
@@ -244,7 +242,9 @@ pub async fn play(
             .map_err(IoError::other)?;
     let mut stretched = vec![0.; stretch.min_output_buff_size() * 12];
     let mixer: SharedAudioMixer = Arc::new(Mutex::new(HashMap::new()));
-    let output = start_audio_playout(mixer.clone(), Arc::new(AtomicU32::new(100)), stop.clone());
+    let output = start_audio_playout(mixer.clone(), Arc::new(AtomicU32::new(100)))
+        .await
+        .map_err(IoError::other)?;
     let result = async {
         let mut pcm = [0; 5760];
         let mut waiting = 0;

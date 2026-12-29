@@ -214,9 +214,17 @@ static void on_video_registry_global(void *data,
     }
 }
 
+static void on_video_registry_remove(void *data, uint32_t id) {
+    SeikaPwVideo *v = data;
+    if (id == v->target_node_id) {
+        v->cb(0, 0, 0, NULL, v->userdata);
+    }
+}
+
 static const struct pw_registry_events k_video_registry_events = {
     .version = PW_VERSION_REGISTRY_EVENTS,
     .global = on_video_registry_global,
+    .global_remove = on_video_registry_remove,
 };
 
 static void on_video_param_changed(void *data, uint32_t id, const struct spa_pod *param) {
@@ -354,8 +362,18 @@ static void on_video_process(void *data) {
     g_pw.pw_stream_queue_buffer(v->stream, latest);
 }
 
+static void on_video_state_changed(void *data, enum pw_stream_state old,
+                                   enum pw_stream_state state, const char *error) {
+    SeikaPwVideo *v = data;
+    if (state == PW_STREAM_STATE_ERROR ||
+        (state == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED)) {
+        v->cb(0, 0, 0, NULL, v->userdata);
+    }
+}
+
 static const struct pw_stream_events k_video_stream_events = {
     .version = PW_VERSION_STREAM_EVENTS,
+    .state_changed = on_video_state_changed,
     .param_changed = on_video_param_changed,
     .process = on_video_process,
 };
@@ -733,11 +751,10 @@ typedef struct SeikaPwAudio {
     struct spa_hook stream_listener;
 
     /* mode == 0: system audio excluding exclude_pid/seika
-     * mode == 1: single app matching target_pid / target_serial / target_app_name */
+     * mode == 1: single stream by serial, or window by exact process id */
     int mode;
     uint32_t target_pid;
     char target_serial[64];
-    char target_app_name[256];
     uint32_t exclude_pid;
 
     uint32_t our_node_id;
@@ -766,35 +783,12 @@ static bool node_matches_audio_target(const SeikaPwAudio *a, const struct spa_di
     /* Single-app / single-window mode */
     if (a->target_serial[0]) {
         const char *serial = spa_dict_lookup(props, "object.serial");
-        if (serial && strcmp(serial, a->target_serial) == 0) {
-            return true;
-        }
+        return serial && strcmp(serial, a->target_serial) == 0;
     }
     if (a->target_pid != 0) {
         const char *pid_s = spa_dict_lookup(props, "application.process.id");
-        if (pid_s && (uint32_t)strtoul(pid_s, NULL, 10) == a->target_pid) {
-            return true;
-        }
-    }
-    if (a->target_app_name[0]) {
-        const char *app = spa_dict_lookup(props, "application.name");
-        const char *bin = spa_dict_lookup(props, "application.process.binary");
-        const char *media = spa_dict_lookup(props, "media.name");
-        if (app && app[0] &&
-            (strcasestr(app, a->target_app_name) != NULL ||
-             strcasestr(a->target_app_name, app) != NULL)) {
-            return true;
-        }
-        if (bin && bin[0] &&
-            (strcasestr(bin, a->target_app_name) != NULL ||
-             strcasestr(a->target_app_name, bin) != NULL)) {
-            return true;
-        }
-        if (media && media[0] &&
-            (strcasestr(media, a->target_app_name) != NULL ||
-             strcasestr(a->target_app_name, media) != NULL)) {
-            return true;
-        }
+        char *end = NULL;
+        return pid_s && strtoul(pid_s, &end, 10) == a->target_pid && *end == '\0';
     }
     return false;
 }
@@ -1051,7 +1045,6 @@ static const struct pw_stream_events k_audio_stream_events = {
 SeikaPwAudio *seika_pw_start_audio(int mode,
                                    uint32_t target_pid,
                                    const char *target_serial,
-                                   const char *target_app_name,
                                    uint32_t exclude_pid,
                                    seika_pw_audio_cb cb,
                                    void *userdata) {
@@ -1070,9 +1063,6 @@ SeikaPwAudio *seika_pw_start_audio(int mode,
     a->userdata = userdata;
     if (target_serial && target_serial[0]) {
         snprintf(a->target_serial, sizeof(a->target_serial), "%s", target_serial);
-    }
-    if (target_app_name && target_app_name[0]) {
-        snprintf(a->target_app_name, sizeof(a->target_app_name), "%s", target_app_name);
     }
 
     a->loop = g_pw.pw_thread_loop_new("seika-pw-audio", NULL);
