@@ -8,7 +8,9 @@ const MAX_SUBSTEP_SECS: f32 = 0.004;
 const GESTURE_IDLE_GAP: Duration = Duration::from_millis(240);
 const SEARCH_COOLDOWN: Duration = Duration::from_millis(380);
 const SWIPE_COOLDOWN: Duration = Duration::from_millis(260);
-const SEARCH_OPEN_THRESHOLD: f32 = 45.0;
+const SEARCH_OPEN_THRESHOLD: f32 = 140.0;
+// A single accelerated wheel event must never reveal search.
+const SEARCH_MAX_STEP: f32 = 56.0;
 const SEARCH_CLOSE_THRESHOLD: f32 = 12.0;
 const SWIPE_THRESHOLD: f32 = 44.0;
 
@@ -245,7 +247,7 @@ impl SearchPull {
                 return SearchAction::Close;
             }
         } else if delta_y > 0.0 && at_top && self.started_at_top {
-            self.pull_accum += delta_y;
+            self.pull_accum += delta_y.min(SEARCH_MAX_STEP);
             if self.pull_accum >= SEARCH_OPEN_THRESHOLD {
                 self.pull_accum = 0.0;
                 self.close_accum = 0.0;
@@ -701,49 +703,74 @@ pub(crate) fn chat_category(chat: &ChatSummary) -> &'static str {
 mod tests {
     use super::*;
 
+    fn pull_to_open(pull: &mut SearchPull, start: Instant) {
+        for step in 0..5 {
+            let time = start + Duration::from_millis(step * 24);
+            let action = pull.on_scroll_at(28.0, true, false, time);
+            if step < 4 {
+                assert_eq!(action, SearchAction::None);
+            } else {
+                assert_eq!(action, SearchAction::Open);
+            }
+        }
+    }
+
     #[test]
     fn search_pull_opens_once_and_locks_same_gesture() {
         let mut pull = SearchPull::default();
-        let t0 = Instant::now();
-        let r0 = pull.on_scroll_at(28.0, true, false, t0);
-        assert_eq!(r0, SearchAction::None);
-        let r1 = pull.on_scroll_at(28.0, true, false, t0 + Duration::from_millis(16));
-        assert_eq!(r1, SearchAction::Open);
-        let r2 = pull.on_scroll_at(84.0, true, true, t0 + Duration::from_millis(32));
-        assert_eq!(r2, SearchAction::None);
-        let r3 = pull.on_scroll_at(-84.0, true, true, t0 + Duration::from_millis(64));
-        assert_eq!(r3, SearchAction::None);
+        let start = Instant::now();
+        pull_to_open(&mut pull, start);
+        for (ms, dy) in [(112, 84.0), (144, -84.0)] {
+            let now = start + Duration::from_millis(ms);
+            assert_eq!(pull.on_scroll_at(dy, true, true, now), SearchAction::None);
+        }
     }
 
     #[test]
     fn search_pull_closes_on_fresh_scroll_up_or_down() {
         let mut pull = SearchPull::default();
-        let t0 = Instant::now();
-        let open1 = pull.on_scroll_at(56.0, true, false, t0);
-        assert_eq!(open1, SearchAction::Open);
-
-        let t1 = t0 + Duration::from_millis(450);
-        let close_up = pull.on_scroll_at(28.0, true, true, t1);
-        assert_eq!(close_up, SearchAction::Close);
-        let tail = pull.on_scroll_at(84.0, true, false, t1 + Duration::from_millis(20));
-        assert_eq!(tail, SearchAction::None);
-
-        let t2 = t1 + Duration::from_millis(450);
-        let open2 = pull.on_scroll_at(56.0, true, false, t2);
-        assert_eq!(open2, SearchAction::Open);
-        let t3 = t2 + Duration::from_millis(450);
-        let close_down = pull.on_scroll_at(-28.0, false, true, t3);
-        assert_eq!(close_down, SearchAction::Close);
+        let start = Instant::now();
+        for (ms, dy) in [(0, 28.0), (1200, -28.0)] {
+            let t = start + Duration::from_millis(ms);
+            pull_to_open(&mut pull, t);
+            let close = t + Duration::from_millis(550);
+            let action = pull.on_scroll_at(dy, dy > 0.0, true, close);
+            assert_eq!(action, SearchAction::Close);
+            for i in 1..=4 {
+                let now = close + Duration::from_millis(i * 20);
+                assert_eq!(
+                    pull.on_scroll_at(84.0, true, false, now),
+                    SearchAction::None
+                );
+            }
+        }
     }
 
     #[test]
-    fn search_pull_ignores_momentum_hitting_top_from_mid_list() {
+    fn search_pull_needs_sustained_input_at_the_top() {
         let mut pull = SearchPull::default();
-        let t0 = Instant::now();
-        let mid = pull.on_scroll_at(84.0, false, false, t0);
-        assert_eq!(mid, SearchAction::None);
-        let hit = pull.on_scroll_at(84.0, true, false, t0 + Duration::from_millis(30));
-        assert_eq!(hit, SearchAction::None);
+        let start = Instant::now();
+        for (ms, dy, top) in [
+            (0, 500.0, true),
+            (10, 500.0, true),
+            (350, 60.0, true),
+            (380, -1.0, true),
+            (410, 84.0, true),
+            (430, 84.0, true),
+            (750, 84.0, false),
+            (780, 84.0, true),
+            (800, 84.0, true),
+            (830, 84.0, true),
+        ] {
+            let now = start + Duration::from_millis(ms);
+            assert_eq!(pull.on_scroll_at(dy, top, false, now), SearchAction::None);
+        }
+        let fresh = start + Duration::from_millis(1200);
+        for i in 0..20 {
+            let now = fresh + Duration::from_millis(i * 8);
+            let action = pull.on_scroll_at(7.0, true, false, now);
+            assert_eq!(action == SearchAction::Open, i == 19);
+        }
     }
 
     #[test]
