@@ -467,7 +467,7 @@ impl Render for PipWindowView {
         if let Some(old) = self.retired.take() {
             let _ = window.drop_image(old);
         }
-        self.frame.prepare(window);
+        self.frame.prepare(window, cx);
         if !window.is_window_hovered() {
             self.finish_drag(cx);
             self.volume = None;

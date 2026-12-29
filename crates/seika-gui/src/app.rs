@@ -120,6 +120,7 @@ pub(crate) enum ActiveModal {
     GroupInfo,
     Bots,
     BotProfile,
+    AddAccount,
     Settings,
     Profile,
     PeerProfile,
@@ -292,7 +293,6 @@ pub(crate) struct SidebarDrag {
 pub struct SeikaApp {
     pub(crate) window_width: f32,
     pub(crate) window_height: f32,
-    pub(crate) resize_peer: bool,
     pub(crate) editing_profile: bool,
     pub(crate) frame: titlebar::WindowFrame,
     background_jobs: Vec<oneshot::Receiver<Completion>>,
@@ -301,7 +301,6 @@ pub struct SeikaApp {
     workspace_again: bool,
     refreshing: bool,
     config_retry: Option<Instant>,
-    restore_ring: Option<WsEvent>,
     history_generation: u64,
     pub(crate) navigation: u64,
     pub(crate) directory_generation: u64,
@@ -310,7 +309,7 @@ pub struct SeikaApp {
     list_generation: u64,
     pub(crate) fold: motion::FoldUi,
     pub(crate) prefs: preferences::Preferences,
-    pub(crate) account_motion: preferences::PopupMotion,
+    pub(crate) modal_motion: preferences::PopupMotion,
     pub(crate) backdrop: gpui::Entity<crate::workspace::ChatBackdrop>,
     blink_start: Instant,
     blink_visible: bool,
@@ -446,6 +445,9 @@ pub struct SeikaApp {
     pub(crate) inline_info_open: bool,
     pub(crate) avatar_hovered: bool,
     pub(crate) pending_confirm: Option<ConfirmAction>,
+    pub(crate) confirm_motion: preferences::PopupMotion,
+    confirm_accepted: bool,
+    pub(crate) photo_motion: preferences::PopupMotion,
     pub(crate) last_created_bot_token: Option<String>,
     pub(crate) show_owner_leave_prompt: bool,
 
@@ -648,7 +650,6 @@ impl SeikaApp {
         let app_init = Self {
             window_width: window.viewport_size().width.into(),
             window_height: window.viewport_size().height.into(),
-            resize_peer: false,
             editing_profile: false,
             frame,
             fold: motion::FoldUi::default(),
@@ -656,7 +657,7 @@ impl SeikaApp {
             activity: Default::default(),
             hardware: Default::default(),
             prefs: Default::default(),
-            account_motion: Default::default(),
+            modal_motion: Default::default(),
             backdrop: {
                 let owner = cx.weak_entity();
                 cx.new(|_| crate::workspace::ChatBackdrop(owner))
@@ -718,7 +719,6 @@ impl SeikaApp {
             workspace_again: false,
             refreshing: false,
             config_retry: None,
-            restore_ring: None,
             history_generation: 0,
             navigation: 0,
             directory_generation: 0,
@@ -796,6 +796,9 @@ impl SeikaApp {
             inline_info_open: false,
             avatar_hovered: false,
             pending_confirm: None,
+            confirm_motion: Default::default(),
+            photo_motion: Default::default(),
+            confirm_accepted: false,
             last_created_bot_token: None,
             show_owner_leave_prompt: false,
             active_call: None,
@@ -837,13 +840,23 @@ impl SeikaApp {
         if self.config.server_url.trim().is_empty() {
             return;
         }
-        let Ok(client) = SeikaClient::new(&self.config.server_url) else {
-            return;
-        };
+        if let Ok(client) = SeikaClient::new(&self.config.server_url) {
+            self.restore_session(client, rtok, None);
+        }
+    }
+
+    fn restore_session(&mut self, client: SeikaClient, token: String, expected: Option<Uuid>) {
         let (tx, rx) = oneshot::channel();
         self.pending_auth_rx = Some(rx);
+        let unexpected_account = self.i18n.t(467).to_owned();
         self.rt.spawn(async move {
-            let result = match client.refresh(&rtok).await {
+            let result = match client.refresh(&token).await {
+                Ok(session) if expected.is_some_and(|id| id != session.user.id) => {
+                    AuthTaskResult::Err {
+                        code: "SEIKA-DESK-1002",
+                        message: unexpected_account,
+                    }
+                }
                 Ok(session) => AuthTaskResult::Session { client, session },
                 Err(e) => AuthTaskResult::Err {
                     code: e.code,
@@ -1032,12 +1045,17 @@ impl SeikaApp {
                             username,
                             challenge,
                         } => {
-                            self.client = Some(client);
-                            if meta.is_some() {
-                                self.server_meta = meta;
+                            if let Some(form) = &mut self.prefs.adding {
+                                form.client = Some(client);
+                                form.meta = meta;
+                            } else {
+                                self.client = Some(client);
+                                if meta.is_some() {
+                                    self.server_meta = meta;
+                                }
+                                self.config.saved_username = username;
+                                let _ = self.config.save();
                             }
-                            self.config.saved_username = username;
-                            let _ = self.config.save();
                             if let Some(old) = self.totp_qr_image.take() {
                                 self.retired_images.push(old);
                             }
@@ -1049,40 +1067,19 @@ impl SeikaApp {
                             self.password_input.clear();
                             self.input_selections
                                 .insert(ActiveField::Password, FieldSelection::caret(0));
-                            self.error_banner = None;
+                            self.set_auth_error(None);
                         }
-                        AuthTaskResult::Session {
-                            mut client,
-                            session,
-                        } => {
-                            client.set_access_token(Some(session.access_token.clone()));
-                            self.activated(&session);
-                            self.ws_rx = client.spawn_websocket(&self.rt).ok();
-                            self.client = Some(client);
-                            self.session = Some(session);
-                            self.token_refreshed_at = Some(Instant::now());
-                            self.challenge = None;
-                            if let Some(old) = self.totp_qr_image.take() {
-                                self.retired_images.push(old);
-                            }
-                            self.totp_input.clear();
-                            self.error_banner = None;
-                            self.active_field = ActiveField::MessageDraft;
-                            self.persist_session();
-                            self.refresh_workspace();
-                            if let Some(ring) = self.restore_ring.take() {
-                                self.apply_ws_event(ring)
-                            }
+                        AuthTaskResult::Session { client, session } => {
+                            self.authenticated(client, session);
                         }
                         AuthTaskResult::Err { code, message } => {
-                            self.restore_ring = None;
-                            if self.challenge.is_none() {
+                            if self.challenge.is_none() && self.session.is_none() {
                                 self.auth_step = AuthStep::Login;
                             }
-                            self.error_banner = Some(
+                            self.set_auth_error(Some(
                                 self.i18n
                                     .t_fmt(58, &[("code", code), ("message", &message)]),
-                            );
+                            ));
                         }
                     }
                 }
@@ -2163,6 +2160,7 @@ impl SeikaApp {
     pub(crate) fn open_color_picker(&mut self, target: ColorTarget, current_hex: u32) {
         let (h, s, v) = rgb_u32_to_hsv(current_hex);
         self.color_picker_target = Some(target);
+        self.prefs.color_motion.open();
         self.color_picker_h = h;
         self.color_picker_s = s;
         self.color_picker_v = v;
@@ -2175,7 +2173,7 @@ impl SeikaApp {
     }
 
     pub(crate) fn close_color_picker(&mut self) {
-        self.color_picker_target = None;
+        self.prefs.color_motion.close();
         self.dragging_color = None;
         if self.active_field == ActiveField::ColorPickerHex {
             self.active_field = ActiveField::None;
@@ -2429,7 +2427,7 @@ impl SeikaApp {
     }
 
     pub(crate) fn chat_unobstructed(&self) -> bool {
-        !self.fold.directory_open && (self.active_modal.is_none() || self.peer_panel_width() > 0.)
+        self.fold.dialog.is_none() && self.active_modal.is_none() && self.prefs.adding.is_none()
     }
 
     fn can_auto_focus_composer(&self) -> bool {
@@ -2449,7 +2447,14 @@ impl SeikaApp {
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if self.prefs.closing() {
+        if self.prefs.closing()
+            || self.photo_motion.closing()
+            || self.prefs.color_motion.closing()
+            || (self.modal_motion.closing()
+                || self.confirm_motion.closing()
+                || self.fold.dialog_motion.closing())
+                && !self.prefs.focused
+        {
             cx.stop_propagation();
             return;
         }
@@ -2465,7 +2470,7 @@ impl SeikaApp {
 
         if self.chat.gallery.is_some() && !self.prefs.focused {
             match key {
-                "escape" => self.close_photo(),
+                "escape" => self.photo_motion.close(),
                 "left" => self.next_photo(false),
                 "right" => self.next_photo(true),
                 _ => {}
@@ -2621,23 +2626,25 @@ impl SeikaApp {
                     } else {
                         self.exit_settings_page();
                     }
+                } else if self.fold.chat_context_menu.is_some() {
+                    self.fold.close_chat_menu();
                 } else if self.active_modal.is_none()
-                    && !self.fold.directory_open
+                    && self.fold.dialog.is_none()
                     && (self.chat.draft.edit.is_some() || self.chat.draft.reply.is_some())
                 {
                     self.cancel_context();
                 } else if self.pending_confirm.is_some() {
-                    self.pending_confirm = None;
+                    self.finish_confirmation(false);
                 } else if self.editing_inline.is_some() {
                     self.cancel_inline_edit();
                 } else if self.color_picker_target.is_some() {
                     self.close_color_picker();
+                } else if self.active_modal.is_some() {
+                    self.close_modal();
                 } else if self.fold.right_create.is_some() {
                     self.back_to_directory();
-                } else if self.fold.directory_open {
+                } else if self.fold.dialog.is_some() {
                     self.close_directory();
-                } else if self.fold.chat_context_menu.is_some() {
-                    self.fold.chat_context_menu = None;
                 } else if self.fold.composer_plus_menu {
                     self.fold.composer_plus_menu = false;
                 } else if self.fold.emoji_picker {
@@ -2645,10 +2652,6 @@ impl SeikaApp {
                     if self.active_field == ActiveField::EmojiSearch {
                         self.select_field_end(ActiveField::MessageDraft);
                     }
-                } else if self.fold.share_picker.is_some() {
-                    self.fold.share_picker = None;
-                } else if self.fold.select_confirm_delete {
-                    self.fold.select_confirm_delete = false;
                 } else if self.fold.select_mute_menu {
                     self.fold.select_mute_menu = false;
                 } else if !self.fold.selected_chats.is_empty() {
@@ -3145,8 +3148,7 @@ impl SeikaApp {
     fn handle_mouse_up(&mut self, ev: &MouseUpEvent, cx: &mut Context<Self>) {
         if ev.button == MouseButton::Left {
             self.chat.waves.dragging = None;
-            if self.resize_peer || self.prefs.resizing {
-                self.resize_peer = false;
+            if self.prefs.resizing {
                 self.prefs.resizing = false;
                 let _ = self.config.save();
             }
@@ -3252,8 +3254,7 @@ impl SeikaApp {
         if self.pending_auth_rx.is_some() {
             return;
         }
-        self.error_banner = None;
-        self.status_banner = None;
+        self.set_auth_error(None);
         let url_trimmed = self
             .server_url_input
             .trim()
@@ -3262,21 +3263,21 @@ impl SeikaApp {
         if url_trimmed.is_empty()
             || (!url_trimmed.starts_with("https://") && !url_trimmed.starts_with("http://"))
         {
-            self.error_banner = Some(self.i18n.t_fmt(
+            self.set_auth_error(Some(self.i18n.t_fmt(
                 58,
-                &[
-                    ("code", "SEIKA-DESK-1001"),
-                    ("message", "Server URL must start with https:// or http://"),
-                ],
-            ));
+                &[("code", "SEIKA-DESK-1001"), ("message", self.i18n.t(468))],
+            )));
             return;
         }
         let url_changed = self.config.server_url != url_trimmed;
-        if url_changed {
-            self.client = None;
+        let adding = self.prefs.adding.is_some();
+        if !adding {
+            if url_changed {
+                self.client = None;
+            }
+            self.config.set_server_url(&url_trimmed);
+            let _ = self.config.save();
         }
-        self.config.set_server_url(&url_trimmed);
-        let _ = self.config.save();
 
         let username = self.username_input.trim().to_string();
         let password = self.password_input.clone();
@@ -3284,13 +3285,13 @@ impl SeikaApp {
         let step = self.auth_step;
         let gender = self.registration_gender;
         if step == AuthStep::Register && gender.is_none() {
-            self.error_banner = Some(self.i18n.t_fmt(
+            self.set_auth_error(Some(self.i18n.t_fmt(
                 58,
                 &[("code", "SEIKA-DESK-1005"), ("message", self.i18n.t(328))],
-            ));
+            )));
             return;
         }
-        let existing_client = if url_changed {
+        let existing_client = if adding || url_changed {
             None
         } else {
             self.client.clone()
@@ -3361,14 +3362,18 @@ impl SeikaApp {
         if self.pending_auth_rx.is_some() {
             return;
         }
-        let Some(client) = self.client.clone() else {
+        let client = match &self.prefs.adding {
+            Some(form) => form.client.clone(),
+            None => self.client.clone(),
+        };
+        let Some(client) = client else {
             return;
         };
         let Some(ch) = self.challenge.clone() else {
             return;
         };
         let code = self.totp_input.trim().to_string();
-        self.error_banner = None;
+        self.set_auth_error(None);
         let (tx, rx) = oneshot::channel();
         self.pending_auth_rx = Some(rx);
         self.rt.spawn(async move {
@@ -3450,16 +3455,15 @@ impl SeikaApp {
         if self.selected_chat_id != Some(chat_id) && !self.save_before_switch() {
             return;
         }
-        if self.fold.directory_open {
+        if self.fold.dialog.is_some() {
             self.close_directory();
         }
         self.fold.composer_plus_menu = false;
         self.fold.emoji_picker = false;
         self.fold.emoji_search.clear();
-        self.fold.share_picker = None;
         self.fold.chat_context_menu = None;
         self.close_message_search();
-        self.fold.msg_search_h.snap(0.0);
+        self.fold.msg_search_reveal.snap(0.0);
         self.fold.messages_bounce.reset();
         if let Some(chat) = self
             .chats
@@ -3490,7 +3494,9 @@ impl SeikaApp {
         self.hardware.hold = None;
         self.selected_chat_id = Some(chat_id);
         self.missed_calls.remove(&chat_id);
-        self.active_modal = None;
+        if self.active_modal.is_some() {
+            self.finish_modal();
+        }
         self.plus_menu_open = false;
         self.open_settings_dropdown = None;
         self.call_popover = None;
@@ -3612,8 +3618,7 @@ impl SeikaApp {
             self.profile_name_draft = sess.user.display_name.clone();
             self.profile_username_draft = sess.user.username.clone();
         }
-        self.account_motion.open();
-        self.active_modal = Some(ActiveModal::Profile);
+        self.show_modal(ActiveModal::Profile);
     }
 
     pub(crate) fn inline_field_validation_hint(
@@ -3781,7 +3786,20 @@ impl SeikaApp {
         }
     }
 
-    pub(crate) fn execute_pending_confirm(&mut self) {
+    pub(crate) fn ask_confirmation(&mut self, action: ConfirmAction) {
+        self.pending_confirm = Some(action);
+        self.confirm_accepted = false;
+        self.confirm_motion.open();
+    }
+
+    pub(crate) fn finish_confirmation(&mut self, accept: bool) {
+        if !self.confirm_motion.closing() {
+            self.confirm_accepted = accept;
+            self.confirm_motion.close();
+        }
+    }
+
+    fn execute_pending_confirm(&mut self) {
         let Some(action) = self.pending_confirm.take() else {
             return;
         };
@@ -3902,8 +3920,6 @@ impl SeikaApp {
                     app.fold.new_group_bots.clear();
                     app.fold.group_member_search.clear();
                     app.fold.new_group_private = true;
-                    app.fold.right_create = None;
-                    app.fold.directory_open = false;
                     app.select_chat(id);
                 }
                 app.refresh_workspace();
@@ -4008,29 +4024,42 @@ impl SeikaApp {
         );
     }
 
+    pub(crate) fn show_modal(&mut self, modal: ActiveModal) {
+        self.active_field = ActiveField::None;
+        self.modal_motion.open();
+        self.active_modal = Some(modal);
+    }
+
     pub(crate) fn close_modal(&mut self) {
-        if self.active_modal == Some(ActiveModal::Profile)
-            && !self.editing_profile
-            && self.pending_confirm.is_none()
-        {
-            self.account_motion.close();
-            return;
+        if self.active_modal.is_some() {
+            self.modal_motion.close();
         }
-        self.finish_modal();
     }
 
     fn finish_modal(&mut self) {
-        self.account_motion = Default::default();
+        self.modal_motion = Default::default();
+        self.confirm_motion = Default::default();
+        self.confirm_accepted = false;
         self.hardware.menu = None;
         self.hardware.hold = None;
 
-        if matches!(self.active_field, ActiveField::Number(_)) {
+        if matches!(
+            self.active_field,
+            ActiveField::Number(_)
+                | ActiveField::BotEditName
+                | ActiveField::BotEditUsername
+                | ActiveField::BotUsername
+                | ActiveField::BotName
+                | ActiveField::ProfileDisplayName
+                | ActiveField::ProfileUsername
+                | ActiveField::GroupName
+                | ActiveField::VoteNameDraft
+        ) {
             self.active_field = ActiveField::None;
         }
         self.active_modal = None;
         self.open_settings_dropdown = None;
         self.screen_audio_dropdown_open = false;
-        self.resize_peer = false;
         self.modal_screen_dropdown = None;
         self.color_picker_target = None;
         self.dragging_color = None;
@@ -4060,7 +4089,7 @@ impl SeikaApp {
         if let Some(old) = self.new_bot_avatar_preview.take() {
             old.retire(&mut self.retired_images);
         }
-        self.active_modal = Some(ActiveModal::Bots);
+        self.show_modal(ActiveModal::Bots);
         self.select_field_end(ActiveField::BotName);
     }
 
@@ -4183,7 +4212,7 @@ impl SeikaApp {
                 app.bot_edit_name = bot.name.clone();
                 app.bot_edit_username = bot.username.clone();
                 app.profile_bot = Some(bot);
-                app.active_modal = Some(ActiveModal::BotProfile);
+                app.show_modal(ActiveModal::BotProfile);
                 app.load_missing_bot_avatars();
             }
         });
@@ -4671,7 +4700,7 @@ impl SeikaApp {
         self.screen_audio_dropdown_open = false;
         self.call_popover = None;
         self.modal_screen_dropdown = None;
-        self.active_modal = Some(ActiveModal::ScreenShare);
+        self.show_modal(ActiveModal::ScreenShare);
         self.refresh_screen_share_sources();
     }
 
@@ -4771,7 +4800,6 @@ impl SeikaApp {
         self.workspace_pending = false;
         self.workspace_again = false;
         self.refreshing = false;
-        self.restore_ring = None;
         self.leave_active_call();
         self.pending_auth_rx = None;
         if revoke
@@ -4783,6 +4811,9 @@ impl SeikaApp {
             });
         }
         self.dismiss_settings();
+        let running = self.fold.anim_loop_running;
+        self.fold = motion::FoldUi::default();
+        self.fold.anim_loop_running = running;
         self.session = None;
         self.token_refreshed_at = None;
         self.challenge = None;
@@ -4822,6 +4853,7 @@ impl SeikaApp {
             old.retire(&mut self.retired_images);
         }
         self.activity = Default::default();
+        self.close_photo();
         self.chat = Default::default();
         self.message_draft.clear();
         self.selected_chat_id = None;
@@ -4840,7 +4872,9 @@ impl SeikaApp {
         self.password_input.clear();
         self.totp_input.clear();
         self.error_banner = None;
-        let _ = self.config.save();
+        if revoke {
+            self.persist_session();
+        }
         self.sync_taskbar_badge();
     }
 
@@ -5148,7 +5182,7 @@ impl SeikaApp {
                     .on_click(cx.listener(move |app, _, _, cx| {
                         if registering {
                             app.registration_gender = Some(value);
-                            app.error_banner = None;
+                            app.set_auth_error(None);
                         } else if !active && let Some(client) = app.client.clone() {
                             app.request(
                                 ("gender", Uuid::nil()),
@@ -5286,7 +5320,10 @@ impl SeikaApp {
             && self.fold.message_search.trim().is_empty();
         self.fold.animating()
             || self.prefs.popup.animating()
-            || self.account_motion.animating()
+            || self.modal_motion.animating()
+            || self.confirm_motion.animating()
+            || self.photo_motion.animating()
+            || self.prefs.color_motion.animating()
             || moving_chat
             || self.rich.has_pending()
             || self.bot_pulse.is_some()
@@ -5298,14 +5335,41 @@ impl SeikaApp {
         if self.prefs.popup.animating() {
             if self.prefs.popup.finished_closing() {
                 self.remove_settings_window(cx);
+                let adding = self.prefs.adding.take();
                 self.dismiss_settings();
+                if let Some(form) = adding {
+                    self.reset_account_form();
+                    if let Some((client, session)) = form.verified {
+                        self.finish_switch(client, session, form.meta);
+                    }
+                }
             }
             dirty = true;
         }
-        if self.account_motion.animating() {
-            if self.account_motion.finished_closing()
-                && self.active_modal == Some(ActiveModal::Profile)
-            {
+        if self.confirm_motion.animating() {
+            if self.confirm_motion.finished_closing() {
+                if std::mem::take(&mut self.confirm_accepted) {
+                    self.execute_pending_confirm();
+                } else {
+                    self.pending_confirm = None;
+                }
+            }
+            dirty = true;
+        }
+        if self.photo_motion.animating() {
+            if self.photo_motion.finished_closing() {
+                self.close_photo();
+            }
+            dirty = true;
+        }
+        if self.prefs.color_motion.animating() {
+            if self.prefs.color_motion.finished_closing() {
+                self.color_picker_target = None;
+            }
+            dirty = true;
+        }
+        if self.modal_motion.animating() {
+            if self.modal_motion.finished_closing() {
                 self.finish_modal();
             }
             dirty = true;
@@ -5360,7 +5424,7 @@ impl SeikaApp {
 impl Render for SeikaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.main_window_active = window.is_window_active();
-        let inset = self.frame.prepare(window);
+        let inset = self.frame.prepare(window, cx);
         self.window_height = (window.viewport_size().height - inset * 2.).into();
         self.window_width = (window.viewport_size().width - inset * 2.)
             .max(px(0.))
@@ -5377,12 +5441,13 @@ impl Render for SeikaApp {
             self.read_visible();
         }
         self.display_bounds = window.display(cx).map(|d| d.visible_bounds());
-        if !window.is_window_active() || self.active_field != ActiveField::Password {
+        if !(window.is_window_active() || self.prefs.focused)
+            || self.active_field != ActiveField::Password
+        {
             self.password_visible = false;
         }
         if !window.is_window_active() {
             self.frame.end_drag();
-            self.resize_peer = false;
             if !self.phone.panel_focused {
                 self.hardware.hold = None;
                 self.stop_hold = None;
@@ -5425,8 +5490,16 @@ impl SeikaApp {
             titlebar::window_radius(window)
         };
         let body = if settings {
-            self.render_modal_overlay(ActiveModal::Settings, pal, cx)
-                .into_any_element()
+            self.render_modal_overlay(
+                if self.prefs.adding.is_some() {
+                    ActiveModal::AddAccount
+                } else {
+                    ActiveModal::Settings
+                },
+                pal,
+                cx,
+            )
+            .into_any_element()
         } else if self.session.is_some() {
             self.render_workspace(pal, window, cx).into_any_element()
         } else {
@@ -5437,16 +5510,11 @@ impl SeikaApp {
         let focus_handle = self.focus_handle.clone();
         let inset = window.client_inset().unwrap_or(px(0.));
         let drag = cx.listener(move |app, ev: &MouseMoveEvent, window, cx| {
-            if (app.resize_peer && !settings) || app.prefs.resizing {
+            if app.prefs.resizing {
                 if ev.pressed_button == Some(MouseButton::Left) {
-                    if app.prefs.resizing {
-                        app.resize_preferences((ev.position.x - inset).into());
-                    } else {
-                        app.resize_profile((ev.position.x - inset).into());
-                    }
+                    app.resize_preferences((ev.position.x - inset).into());
                     cx.notify();
                 } else {
-                    app.resize_peer = false;
                     app.prefs.resizing = false;
                 }
                 return;
@@ -5476,6 +5544,11 @@ impl SeikaApp {
             })
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(move |this, event, _, cx| {
+                if !settings && this.prefs.adding.is_some() {
+                    this.focus_preferences(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 this.prefs.focused = settings;
                 this.handle_key_down(event, cx);
             }))

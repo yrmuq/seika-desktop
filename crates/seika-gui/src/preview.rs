@@ -438,6 +438,7 @@ pub(crate) struct Gallery {
 }
 impl SeikaApp {
     pub(crate) fn close_photo(&mut self) {
+        self.photo_motion = Default::default();
         if let Some(Gallery {
             state: State::Ready((img, ..)),
             ..
@@ -466,6 +467,7 @@ impl SeikaApp {
             };
             tokio::select! {_=tx.closed()=>{},data=job=>{let _=tx.send(data);}}
         });
+        self.photo_motion.open();
         self.chat.gallery = Some(Gallery {
             items,
             index,
@@ -514,7 +516,9 @@ impl SeikaApp {
         let Some(g) = &self.chat.gallery else {
             return div();
         };
+        let (scale, reveal) = self.photo_motion.frame();
         let mut layer = div()
+            .opacity(reveal)
             .absolute()
             .inset_0()
             .occlude()
@@ -559,8 +563,8 @@ impl SeikaApp {
                     .flex_shrink_0()
                     .left(g.offset.x)
                     .top(g.offset.y)
-                    .w(gpui::relative(g.zoom))
-                    .h(gpui::relative(g.zoom))
+                    .w(gpui::relative(g.zoom * scale))
+                    .h(gpui::relative(g.zoom * scale))
                     .child(
                         img(data.clone())
                             .absolute()
@@ -591,7 +595,7 @@ impl SeikaApp {
                     MouseButton::Left,
                     cx.listener(move |app, _, _, cx| {
                         if i == 2 {
-                            app.close_photo();
+                            app.photo_motion.close();
                         } else {
                             app.next_photo(i == 1);
                         }

@@ -431,7 +431,9 @@ impl SeikaApp {
             };
             self.previews.clear(&mut self.retired_images);
             self.rich = Default::default();
-            self.active_modal = None;
+            if self.active_modal.is_some() {
+                self.finish_modal();
+            }
         }
         if let Some(session) = &self.session {
             let path = AppConfig::config_path()

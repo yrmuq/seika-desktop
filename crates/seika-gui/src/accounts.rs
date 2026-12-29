@@ -15,67 +15,205 @@ pub(crate) struct Idle {
     pub ring: Option<(Instant, WsEvent, RingtoneHandle)>,
 }
 
+#[derive(Default)]
+pub(super) struct AddingAccount {
+    pub client: Option<SeikaClient>,
+    pub meta: Option<ServerMeta>,
+    pub error: Option<String>,
+    pub verified: Option<(SeikaClient, AuthSession)>,
+}
+
+fn park_current(config: &mut AppConfig, session: &AuthSession) {
+    config
+        .accounts
+        .retain(|a| a.server != config.server_url || a.user != session.user.id);
+    config.accounts.push(SavedAccount {
+        server: config.server_url.clone(),
+        user: session.user.id,
+        username: session.user.username.clone(),
+        token: config
+            .refresh_token
+            .clone()
+            .unwrap_or_else(|| session.refresh_token.clone()),
+    });
+}
+
+fn activate(config: &mut AppConfig, server: &str, session: &AuthSession) {
+    config.set_server_url(server);
+    config
+        .accounts
+        .retain(|a| a.server != config.server_url || a.user != session.user.id);
+    config.saved_username = session.user.username.clone();
+    config.refresh_token = Some(session.refresh_token.clone());
+}
+
 impl SeikaApp {
-    pub(super) fn activated(&mut self, session: &AuthSession) {
-        self.config
-            .accounts
-            .retain(|a| a.server != self.config.server_url || a.user != session.user.id);
-        self.idle
-            .remove(&(self.config.server_url.clone(), session.user.id));
-        self.config.saved_username = session.user.username.clone();
-        self.config.refresh_token = Some(session.refresh_token.clone());
-    }
-    fn switch_to(&mut self, index: Option<usize>) {
-        if self.refreshing
+    fn switch_busy(&self) -> bool {
+        self.refreshing
             || self.active_call.is_some()
             || self.is_connecting_call()
             || !self.chat.pending.is_empty()
             || self.chat.voice.recording()
             || self.pending_auth_rx.is_some()
-        {
+    }
+
+    fn begin_add_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switch_busy() || self.session.is_none() {
             self.error_banner = Some(format!("[SEIKA-DESK-5014] {}", self.i18n.t(322)));
             return;
         }
-        let target = index.and_then(|i| self.config.accounts.get(i)).cloned();
-        if let Some(t) = &target
-            && self
-                .idle
-                .get(&(t.server.clone(), t.user))
-                .is_some_and(|a| a.pending.is_some())
+        if self.prefs.open {
+            self.focus_preferences(cx);
+            return;
+        }
+        self.close_modal();
+        self.reset_account_form();
+        self.username_input.clear();
+        self.auth_step = AuthStep::Login;
+        self.show_account_window(window, cx);
+    }
+
+    pub(super) fn reset_account_form(&mut self) {
+        self.pending_auth_rx = None;
+        self.challenge = None;
+        if let Some(old) = self.totp_qr_image.take() {
+            self.retired_images.push(old);
+        }
+        self.server_url_input.clone_from(&self.config.server_url);
+        self.username_input.clone_from(&self.config.saved_username);
+        self.password_input.clear();
+        self.password_visible = false;
+        self.invite_input.clear();
+        self.registration_gender = None;
+        self.totp_input.clear();
+        self.auth_step = AuthStep::Choose;
+        self.active_field = ActiveField::None;
+        for field in [
+            ActiveField::ServerUrl,
+            ActiveField::Username,
+            ActiveField::Password,
+            ActiveField::TotpCode,
+            ActiveField::InviteCode,
+        ] {
+            self.input_selections.remove(&field);
+        }
+    }
+
+    pub(super) fn auth_error(&self) -> Option<&String> {
+        match &self.prefs.adding {
+            Some(form) => form.error.as_ref(),
+            None => self.error_banner.as_ref(),
+        }
+    }
+
+    pub(super) fn set_auth_error(&mut self, error: Option<String>) {
+        if let Some(form) = &mut self.prefs.adding {
+            form.error = error;
+        } else {
+            self.error_banner = error;
+            self.status_banner = None;
+        }
+    }
+
+    // Only the result of a completed second login may replace the active session.
+    pub(super) fn finish_switch(
+        &mut self,
+        client: SeikaClient,
+        session: AuthSession,
+        meta: Option<ServerMeta>,
+    ) {
+        let Some(previous) = &self.session else {
+            return;
+        };
+        if self.switch_busy() {
+            self.error_banner = Some(format!("[SEIKA-DESK-5014] {}", self.i18n.t(322)));
+            return;
+        }
+        let mut next = self.config.clone();
+        park_current(&mut next, previous);
+        activate(&mut next, client.base_url(), &session);
+        if !self.save_before_switch() {
+            return;
+        }
+        // Persist both accounts together before releasing the working chat.
+        if let Err(e) = next.save() {
+            self.error_banner = Some(e.to_string());
+            return;
+        }
+        self.detach(false);
+        self.config = next;
+        self.server_meta = meta;
+        self.config_retry = None;
+        self.start_session(client, session);
+    }
+
+    fn start_session(&mut self, mut client: SeikaClient, session: AuthSession) {
+        client.set_access_token(Some(session.access_token.clone()));
+        let ring = self
+            .idle
+            .remove(&(self.config.server_url.clone(), session.user.id))
+            .and_then(|state| state.ring.map(|(_, ev, _)| ev));
+        self.ws_rx = client.spawn_websocket(&self.rt).ok();
+        self.client = Some(client);
+        self.session = Some(session);
+        self.token_refreshed_at = Some(Instant::now());
+        self.reset_account_form();
+        self.error_banner = None;
+        self.active_field = ActiveField::MessageDraft;
+        self.refresh_workspace();
+        if let Some(ring) = ring {
+            self.apply_ws_event(ring)
+        }
+    }
+
+    pub(super) fn authenticated(&mut self, client: SeikaClient, session: AuthSession) {
+        if let Some(form) = &mut self.prefs.adding {
+            form.verified = Some((client, session));
+            self.close_settings();
+        } else if self.session.is_some() {
+            // A saved account can rotate its token even if the current chat becomes busy.
+            if let Some(saved) = self
+                .config
+                .accounts
+                .iter_mut()
+                .find(|a| a.server == client.base_url() && a.user == session.user.id)
+            {
+                saved.token.clone_from(&session.refresh_token);
+                self.persist_session();
+            }
+            self.finish_switch(client, session, None);
+        } else {
+            activate(&mut self.config, client.base_url(), &session);
+            self.start_session(client, session);
+            self.persist_session();
+        }
+    }
+
+    fn switch_to(&mut self, index: usize) {
+        if self.switch_busy() || self.prefs.adding.is_some() {
+            self.error_banner = Some(format!("[SEIKA-DESK-5014] {}", self.i18n.t(322)));
+            return;
+        }
+        let Some(account) = self.config.accounts.get(index).cloned() else {
+            return;
+        };
+        if self
+            .idle
+            .get(&(account.server.clone(), account.user))
+            .is_some_and(|a| a.pending.is_some())
         {
             self.error_banner = Some(format!("[SEIKA-DESK-5015] {}", self.i18n.t(323)));
             return;
         }
-        if !self.save_before_switch() {
-            return;
-        }
-        if let (Some(s), Some(token)) = (&self.session, &self.config.refresh_token) {
-            self.config.accounts.push(SavedAccount {
-                server: self.config.server_url.clone(),
-                user: s.user.id,
-                username: s.user.username.clone(),
-                token: token.clone(),
-            });
-        }
-        self.detach(false);
-        self.username_input.clear();
-        self.config.saved_username.clear();
-        if let Some(account) = target {
-            self.server_url_input = account.server.clone();
-            self.username_input = account.username.clone();
-            self.config.server_url = account.server.clone();
-            self.config.saved_username = account.username.clone();
-            self.config.refresh_token = Some(account.token);
-            self.restore_ring = self
-                .idle
-                .remove(&(account.server, account.user))
-                .and_then(|state| state.ring.map(|(_, ev, _)| ev));
-            self.config
-                .accounts
-                .remove(index.expect("selected saved account"));
-            self.try_restore_session();
-        }
-        self.persist_session();
+        let client = match SeikaClient::new(&account.server) {
+            Ok(client) => client,
+            Err(e) => {
+                self.error_banner = Some(e.to_string());
+                return;
+            }
+        };
+        self.close_modal();
+        self.restore_session(client, account.token, Some(account.user));
     }
 
     pub(super) fn tick_accounts(&mut self) -> bool {
@@ -83,7 +221,10 @@ impl SeikaApp {
         let mut save = false;
         for a in &mut self.config.accounts {
             let state = self.idle.entry((a.server.clone(), a.user)).or_default();
-            if state.pending.is_none() && state.retry.is_none_or(|t| Instant::now() >= t) {
+            if self.pending_auth_rx.is_none()
+                && state.pending.is_none()
+                && state.retry.is_none_or(|t| Instant::now() >= t)
+            {
                 let Ok(client) = SeikaClient::new(&a.server) else {
                     continue;
                 };
@@ -247,7 +388,7 @@ impl SeikaApp {
                         status
                     ))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.switch_to(Some(i));
+                        app.switch_to(i);
                         cx.notify();
                     })),
             );
@@ -274,12 +415,68 @@ impl SeikaApp {
                             .text_color(pal.muted),
                     )
                     .child(self.i18n.t(321).to_string())
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.switch_to(None);
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        app.begin_add_account(window, cx);
                         cx.notify();
                     })),
             );
         }
         list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn session(n: u128, login: &str) -> AuthSession {
+        AuthSession {
+            access_token: "unused".into(),
+            refresh_token: format!("initial-{login}"),
+            expires_in: 3600,
+            user: UserInfo {
+                id: Uuid::from_u128(n),
+                username: login.into(),
+                display_name: login.into(),
+                gender: None,
+                avatar_url: None,
+                online: true,
+                is_root: false,
+            },
+        }
+    }
+
+    #[test]
+    fn second_login_preserves_the_latest_token_for_the_first_account() {
+        let a = session(1, "alice");
+        let b = session(2, "bob");
+        let mut config = AppConfig::default();
+        activate(&mut config, "https://first.example", &a);
+        config.refresh_token = Some("renewed".into());
+        let mut next = config.clone();
+        park_current(&mut next, &a);
+        activate(&mut next, "https://second.example", &b);
+        assert_eq!(config.saved_username, "alice");
+        assert!(config.accounts.is_empty());
+        assert_eq!(next.saved_username, "bob");
+        assert_eq!(next.accounts.len(), 1);
+        assert_eq!(next.accounts[0].token, "renewed");
+        assert_eq!(next.accounts[0].server, "https://first.example");
+        park_current(&mut next, &b);
+        activate(&mut next, "https://first.example", &a);
+        assert_eq!(next.accounts.len(), 1);
+        assert_eq!(next.accounts[0].user, b.user.id);
+    }
+
+    #[test]
+    fn account_identity_includes_server_and_user_and_prevents_duplicates() {
+        let a = session(1, "alice");
+        let mut config = AppConfig::default();
+        activate(&mut config, "https://one.example", &a);
+        park_current(&mut config, &a);
+        activate(&mut config, "https://two.example", &a);
+        park_current(&mut config, &a);
+        activate(&mut config, "https://two.example/", &a);
+        assert_eq!(config.accounts.len(), 1);
+        assert_eq!(config.accounts[0].server, "https://one.example");
     }
 }

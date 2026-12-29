@@ -34,14 +34,14 @@ impl SeikaApp {
             self.close_message_search();
         } else {
             self.fold.message_search_open = true;
-            self.fold.msg_search_h.target = 1.0;
+            self.fold.msg_search_reveal.target = 1.0;
             self.select_field_end(ActiveField::MessageSearch);
         }
     }
 
     pub(crate) fn close_message_search(&mut self) {
         self.fold.message_search_open = false;
-        self.fold.msg_search_h.target = 0.0;
+        self.fold.msg_search_reveal.target = 0.0;
         self.fold.message_search.clear();
         if self.active_field == ActiveField::MessageSearch {
             self.active_field = ActiveField::None;
@@ -55,7 +55,7 @@ impl SeikaApp {
         self.plus_menu_open = false;
         self.fold.selected_chats.clear();
         self.fold.chat_context_menu = None;
-        self.fold.directory_open = true;
+        self.fold.show_dialog(FoldDialog::Directory);
         self.fold.directory_tab = 0;
         self.fold.directory_scroll.set_offset(point(px(0.), px(0.)));
         self.fold.emoji_picker = false;
@@ -70,9 +70,9 @@ impl SeikaApp {
     }
 
     pub(crate) fn close_directory(&mut self) {
-        self.fold.directory_open = false;
-        self.fold.directory_search.clear();
-        self.back_to_directory();
+        self.fold.close_dialog();
+        self.active_field = ActiveField::None;
+        self.dragging_field = None;
     }
 
     pub(crate) fn back_to_directory(&mut self) {
@@ -138,8 +138,6 @@ impl SeikaApp {
 
     pub(crate) fn join_or_open_group(&mut self, chat_id: Uuid, from_message_id: Option<Uuid>) {
         if self.chats.iter().any(|c| c.id == chat_id) {
-            self.fold.directory_open = false;
-            self.fold.right_create = None;
             self.select_chat(chat_id);
             return;
         }
@@ -157,8 +155,6 @@ impl SeikaApp {
                 match result {
                     Ok(chat) => {
                         let id = chat.id;
-                        app.fold.directory_open = false;
-                        app.fold.right_create = None;
                         app.refresh_workspace();
                         app.select_chat(id);
                     }
@@ -187,8 +183,6 @@ impl SeikaApp {
                 }
                 match result {
                     Ok(chat_id) => {
-                        app.fold.directory_open = false;
-                        app.fold.right_create = None;
                         app.refresh_workspace();
                         app.select_chat(chat_id);
                     }
@@ -211,7 +205,6 @@ impl SeikaApp {
         }
         if self.fold.selected_chats.is_empty() {
             self.fold.select_mute_menu = false;
-            self.fold.select_confirm_delete = false;
         }
     }
 
@@ -236,6 +229,7 @@ impl SeikaApp {
     }
 
     pub(crate) fn apply_chat_action(&mut self, ids: Vec<Uuid>, action: &str, seconds: Option<i64>) {
+        self.fold.close_chat_menu();
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -272,8 +266,6 @@ impl SeikaApp {
                 if app.fold.selected_chats == selected {
                     app.fold.selected_chats.clear();
                     app.fold.select_mute_menu = false;
-                    app.fold.select_confirm_delete = false;
-                    app.fold.chat_context_menu = None;
                 }
                 app.refresh_workspace();
             },
@@ -499,11 +491,13 @@ impl SeikaApp {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(render_search_icon(if active {
-                pal.tint
-            } else {
-                pal.muted
-            }))
+            .when(field != ActiveField::MessageSearch, |pill| {
+                pill.child(render_search_icon(if active {
+                    pal.tint
+                } else {
+                    pal.muted
+                }))
+            })
             .child(div().flex_1().min_w_0().child(self.render_borderless_input(
                 id,
                 placeholder,
@@ -650,7 +644,6 @@ impl SeikaApp {
                             cx.listener(|this, _, _, cx| {
                                 this.fold.selected_chats.clear();
                                 this.fold.select_mute_menu = false;
-                                this.fold.select_confirm_delete = false;
                                 cx.notify();
                             }),
                         ))
@@ -729,7 +722,7 @@ impl SeikaApp {
                             .text_color(pal.danger)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.validate_delete_chats(&ids) {
-                                    this.fold.select_confirm_delete = true;
+                                    this.fold.show_dialog(FoldDialog::DeleteChats);
                                 }
                                 cx.notify();
                             }))
@@ -768,6 +761,7 @@ impl SeikaApp {
     }
 
     pub(super) fn render_directory(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let (scale, reveal) = self.fold.dialog_motion.frame();
         let pane = self.fold.right_create;
         let (width, height, label) = match pane {
             Some(CreatePane::Bot) => (436., 425., 443),
@@ -851,8 +845,9 @@ impl SeikaApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .w(px(width))
-            .h(px(height))
+            .opacity(reveal)
+            .w(px(width * scale))
+            .h(px(height * scale))
             .max_h(gpui::relative(0.94))
             .max_w(gpui::relative(0.94))
             .bg(pal.surface)
@@ -892,7 +887,7 @@ impl SeikaApp {
             .inset_0()
             .occlude()
             .rounded_b(px(pal.window_radius))
-            .bg(pal.modal_backdrop)
+            .bg(pal.modal_backdrop.opacity(reveal))
             .flex()
             .items_center()
             .justify_center()
@@ -1485,8 +1480,11 @@ impl SeikaApp {
             .iter()
             .find(|c| c.id == chat_id)
             .is_some_and(ChatSummary::muted);
+        let reveal = self.fold.menu_reveal();
+        let pos = pos - point(px(0.), px(6. * (1. - reveal)));
         let mut menu = div()
             .id("chat-row-context-menu")
+            .opacity(reveal)
             .occlude()
             .min_w(px(214.0))
             .bg(pal.surface)
@@ -1513,7 +1511,7 @@ impl SeikaApp {
                     .gap(px(8.0))
                     .text_color(pal.text)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.fold.chat_context_menu = None;
+                        this.fold.close_chat_menu();
                         this.toggle_selected_chat(chat_id);
                         cx.notify();
                     }))
@@ -1598,10 +1596,10 @@ impl SeikaApp {
                     .gap(px(8.0))
                     .text_color(pal.danger)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.fold.chat_context_menu = None;
+                        this.fold.close_chat_menu();
                         if this.validate_delete_chats(&[chat_id]) {
                             this.fold.selected_chats = vec![chat_id];
-                            this.fold.select_confirm_delete = true;
+                            this.fold.show_dialog(FoldDialog::DeleteChats);
                         }
                         cx.notify();
                     }))
@@ -1616,7 +1614,7 @@ impl SeikaApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.fold.chat_context_menu = None;
+                    this.fold.close_chat_menu();
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1624,15 +1622,19 @@ impl SeikaApp {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
-                    this.fold.chat_context_menu = None;
+                    this.fold.close_chat_menu();
                     cx.stop_propagation();
                     cx.notify();
                 }),
             )
             .child(gpui::anchored().position(pos).snap_to_window().child(menu))
+            .when(self.fold.menu_closing, |layer| {
+                layer.child(div().absolute().inset_0().occlude())
+            })
     }
 
     pub(super) fn render_select_delete_confirm(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
+        let (scale, reveal) = self.fold.dialog_motion.frame();
         let ids = self.fold.selected_chats.clone();
         let has_group = self
             .chats
@@ -1644,20 +1646,21 @@ impl SeikaApp {
             .inset_0()
             .occlude()
             .rounded_b(px(pal.window_radius))
-            .bg(pal.modal_backdrop)
+            .bg(pal.modal_backdrop.opacity(reveal))
             .flex()
             .items_center()
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.fold.select_confirm_delete = false;
+                    this.fold.close_dialog();
                     cx.notify();
                 }),
             )
             .child(
                 div()
-                    .w(px(360.0))
+                    .opacity(reveal)
+                    .w(px(360.0 * scale))
                     .p(px(20.0))
                     .rounded(px(14.0))
                     .bg(pal.surface)
@@ -1689,7 +1692,7 @@ impl SeikaApp {
                                     .text_color(pal.text)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.fold.select_confirm_delete = false;
+                                        this.fold.close_dialog();
                                         cx.notify();
                                     }))
                                     .child(self.i18n.t(101).to_string()),
@@ -1704,6 +1707,7 @@ impl SeikaApp {
                                     .text_color(on_fill(pal.danger))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.fold.close_dialog();
                                         this.apply_chat_action(ids.clone(), "delete", None);
                                         cx.notify();
                                     }))
@@ -1714,89 +1718,78 @@ impl SeikaApp {
     }
 
     pub(super) fn render_composer_plus_menu(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
-        let has_groups = !self.shareable_groups().is_empty();
-        let has_bots = !self.bots.is_empty();
-        let mut menu = div()
-            .id("composer-plus-menu")
-            .occlude()
-            .min_w(px(168.0))
-            .p(px(6.0))
-            .rounded(px(11.0))
-            .bg(pal.surface)
-            .border_1()
-            .border_color(pal.border)
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .text_size(px(pal.metrics.get(Metric::Menu)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-        if has_groups {
-            menu = menu.child(
-                div()
-                    .id("plus-share-group")
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(7.0))
-                    .hover(|s| s.bg(pal.item_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_color(pal.text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.fold.composer_plus_menu = false;
-                        this.fold.share_picker = Some("group");
-                        cx.notify();
-                    }))
-                    .child(chat_icon!("users", 22., pal.text))
-                    .child(self.i18n.t(80).to_string()),
-            );
-        }
-        if has_bots {
-            menu = menu.child(
-                div()
-                    .id("plus-share-bot")
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(7.0))
-                    .hover(|s| s.bg(pal.item_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .text_color(pal.text)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.fold.composer_plus_menu = false;
-                        this.fold.share_picker = Some("bot");
-                        cx.notify();
-                    }))
-                    .child(chat_icon!("bot", 22., pal.text))
-                    .child(self.i18n.t(81).to_string()),
-            );
-        }
-        menu = menu.child(
+        let row = |id: &'static str, icon: gpui::Svg, code| {
             div()
-                .id("plus-share-file")
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(7.0))
+                .id(id)
+                .h(px(46.))
+                .px(px(9.))
+                .rounded(px(12.))
                 .hover(|s| s.bg(pal.item_hover))
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .text_color(pal.text)
-                .on_click(cx.listener(|this, _, _, cx| {
+                .gap(px(12.))
+                .child(
+                    div()
+                        .size(px(32.))
+                        .rounded_full()
+                        .bg(pal.soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon),
+                )
+                .child(self.i18n.t(code).to_owned())
+        };
+        let mut menu = div()
+            .id("composer-plus-menu")
+            .occlude()
+            .min_w(px(202.))
+            .p(px(6.))
+            .rounded(px(18.))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.divider)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .text_size(px(pal.metrics.get(Metric::Menu).max(15.)))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(pal.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if !self.shareable_groups().is_empty() {
+            menu = menu.child(
+                row("plus-share-group", chat_icon!("users", 21., pal.tint), 80).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.fold.composer_plus_menu = false;
+                        this.fold.show_dialog(FoldDialog::ShareGroup);
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        if !self.bots.is_empty() {
+            menu = menu.child(
+                row("plus-share-bot", chat_icon!("bot", 21., pal.tint), 81).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.fold.composer_plus_menu = false;
+                        this.fold.show_dialog(FoldDialog::ShareBot);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        menu = menu.child(
+            row("plus-share-file", chat_icon!("file", 21., pal.tint), 351).on_click(cx.listener(
+                |this, _, _, cx| {
                     this.fold.composer_plus_menu = false;
                     this.pick_files();
                     cx.notify();
-                }))
-                .child(chat_icon!("file", 22., pal.text))
-                .child(self.i18n.t(351).to_string()),
+                },
+            )),
         );
-        div().absolute().bottom(px(58.0)).left(px(14.0)).child(menu)
+        div().absolute().bottom(px(72.)).left(px(14.)).child(menu)
     }
 
     pub(super) fn render_emoji_picker(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
@@ -1986,10 +1979,8 @@ impl SeikaApp {
     }
 
     pub(super) fn render_share_picker_overlay(&self, pal: Palette, cx: &mut Context<Self>) -> Div {
-        let Some(kind) = self.fold.share_picker else {
-            return div();
-        };
-        let is_group = kind == "group";
+        let (scale, reveal) = self.fold.dialog_motion.frame();
+        let is_group = self.fold.dialog == Some(FoldDialog::ShareGroup);
         let mut items = div().flex().flex_col().gap(px(6.0));
         if is_group {
             for g in self.shareable_groups() {
@@ -2017,7 +2008,7 @@ impl SeikaApp {
                         .gap(px(10.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.add_share(share.clone());
-                            this.fold.share_picker = None;
+                            this.fold.close_dialog();
                             cx.notify();
                         }))
                         .child(render_avatar_circle(&name, 34., false, false, pal))
@@ -2054,7 +2045,7 @@ impl SeikaApp {
                         .gap(px(10.0))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.add_share(share.clone());
-                            this.fold.share_picker = None;
+                            this.fold.close_dialog();
                             cx.notify();
                         }))
                         .child(render_avatar_circle(&b.name, 34., false, true, pal))
@@ -2085,21 +2076,22 @@ impl SeikaApp {
             .inset_0()
             .occlude()
             .rounded_b(px(pal.window_radius))
-            .bg(pal.modal_backdrop)
+            .bg(pal.modal_backdrop.opacity(reveal))
             .flex()
             .items_center()
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.fold.share_picker = None;
+                    this.fold.close_dialog();
                     cx.notify();
                 }),
             )
             .child(
                 div()
-                    .w(px(380.0))
-                    .max_h(px(460.0))
+                    .opacity(reveal)
+                    .w(px(380.0 * scale))
+                    .max_h(px(460.0 * scale))
                     .rounded(px(14.0))
                     .bg(pal.surface)
                     .border_1()
@@ -2130,7 +2122,7 @@ impl SeikaApp {
                                 "share-picker-close",
                                 pal,
                                 cx.listener(|this, _, _, cx| {
-                                    this.fold.share_picker = None;
+                                    this.fold.close_dialog();
                                     cx.notify();
                                 }),
                             )),

@@ -118,8 +118,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub sidebar_resized: bool,
     #[serde(default)]
-    pub peer_width: Option<f32>,
-    #[serde(default)]
     pub settings_nav_width: Option<f32>,
     #[serde(default = "default_call_stage_height")]
     pub call_stage_height: f32,
@@ -232,7 +230,6 @@ impl Default for AppConfig {
             call_volume: default_call_volume(),
             sidebar_width: default_sidebar_width(),
             sidebar_resized: false,
-            peer_width: None,
             settings_nav_width: None,
             call_stage_height: default_call_stage_height(),
             accent_color: None,

@@ -16,6 +16,8 @@ pub(crate) enum FrameStyle {
 
 pub(crate) struct WindowFrame {
     style: FrameStyle,
+    motion: Rc<RefCell<preferences::PopupMotion>>,
+    shown: bool,
     title: SharedString,
     pub(crate) client: bool,
     drag: Rc<std::cell::Cell<Option<Point<Pixels>>>>,
@@ -70,19 +72,54 @@ impl WindowFrame {
         };
         Self {
             style,
+            motion: Default::default(),
+            shown: false,
             title,
             client: false,
             drag: Default::default(),
         }
     }
 
-    pub(crate) fn prepare(&mut self, window: &mut Window) -> Pixels {
+    pub(crate) fn prepare(&mut self, window: &mut Window, cx: &App) -> Pixels {
+        if !self.shown {
+            self.shown = true;
+            self.motion.borrow_mut().open();
+            let motion = self.motion.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                Self::request_close(&motion, window, cx);
+                false
+            });
+        }
+        let mut motion = self.motion.borrow_mut();
+        if !motion.closing() {
+            motion.finished_closing();
+        }
+        if motion.animating() {
+            window.request_animation_frame();
+        }
         self.client = matches!(window.window_decorations(), Decorations::Client { .. });
         let inset = inset(window);
         if window.client_inset() != Some(inset) {
             window.set_client_inset(inset);
         }
         inset
+    }
+
+    fn request_close(motion: &RefCell<preferences::PopupMotion>, window: &mut Window, cx: &App) {
+        let mut motion = motion.borrow_mut();
+        if motion.closing() {
+            return;
+        }
+        motion.close();
+        let delay = motion.remaining_close();
+        window.refresh();
+        // A minimized or covered window may stop receiving frames during dismissal.
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = cx.update(|window, _| window.remove_window());
+            })
+            .detach();
     }
 
     pub(crate) fn options(&self) -> gpui::WindowOptions {
@@ -113,8 +150,11 @@ impl WindowFrame {
         pal: Palette,
         window: &Window,
     ) -> Div {
+        let (scale, reveal) = self.motion.borrow().frame();
+        let root = root.opacity(reveal);
         if let Some(tiling) = client_frame(window) {
-            let inset = inset(window);
+            // Keep native bounds fixed throughout the animation.
+            let inset = (inset(window) + px(100. * (1. - scale))).max(px(0.));
             let drag = self.drag.clone();
             let main = self.style == FrameStyle::Main;
             let overlay = self.style == FrameStyle::Call
@@ -228,6 +268,7 @@ impl WindowFrame {
             });
         let call = self.style == FrameStyle::Call;
         let button = |action: WindowButton, label| {
+            let motion = self.motion.clone();
             let close = action == WindowButton::Close;
             let name = app.i18n.t(label).to_owned();
             div()
@@ -251,10 +292,10 @@ impl WindowFrame {
                         style.bg(pal.item_hover).text_color(pal.text)
                     }
                 })
-                .on_click(move |_, window, _| match action {
+                .on_click(move |_, window, cx| match action {
                     WindowButton::Minimize => window.minimize_window(),
                     WindowButton::Maximize => window.zoom_window(),
-                    WindowButton::Close => window.remove_window(),
+                    WindowButton::Close => Self::request_close(&motion, window, cx),
                 })
                 .tooltip(move |_, cx| cx.new(|_| ControlHint(name.clone(), pal)).into())
                 .child(control_icon(action, maximized, call))

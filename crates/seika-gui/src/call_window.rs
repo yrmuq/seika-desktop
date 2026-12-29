@@ -392,7 +392,7 @@ impl SeikaApp {
 impl Render for CallWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.last_draw = Instant::now();
-        self.frame.prepare(window);
+        self.frame.prepare(window, cx);
         let Ok(Some(panel)) = self.owner.update(cx, |app, cx| {
             let call = app.active_call.as_ref()?;
             if app.phone.connection != Some(self.connection) {

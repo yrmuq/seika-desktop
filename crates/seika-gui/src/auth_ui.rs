@@ -198,8 +198,7 @@ impl SeikaApp {
     fn auth_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_auth_rx = None;
         self.password_visible = false;
-        self.error_banner = None;
-        self.status_banner = None;
+        self.set_auth_error(None);
         if self.challenge.take().is_some() {
             self.totp_input.clear();
             if let Some(old) = self.totp_qr_image.take() {
@@ -223,8 +222,7 @@ impl SeikaApp {
         if step == AuthStep::Register {
             self.registration_gender = None;
         }
-        self.error_banner = None;
-        self.status_banner = None;
+        self.set_auth_error(None);
         self.select_field_end(if self.server_url_input.trim().is_empty() {
             ActiveField::ServerUrl
         } else {
@@ -234,113 +232,33 @@ impl SeikaApp {
         cx.notify();
     }
 
-    pub(super) fn render_auth_view(
+    pub(crate) fn account_form_title(&self) -> String {
+        self.i18n
+            .t(if self.challenge.is_some() { 456 } else { 321 })
+            .to_owned()
+    }
+
+    pub(crate) fn auth_form(
         &self,
+        card: gpui::Div,
         pal: Palette,
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut background = self.auth_background.borrow_mut();
-        if background
-            .as_ref()
-            .is_some_and(|bg| bg.color != pal.accent_hex)
-            && let Some(old) = background.take()
-        {
-            let _ = window.drop_image(old.texture);
-        }
-        let texture = background
-            .get_or_insert_with(|| AuthBackground::new(pal.accent_hex))
-            .texture
-            .clone();
+    ) -> gpui::Div {
         let choosing = self.auth_step == AuthStep::Choose && self.challenge.is_none();
         let register = self.auth_step == AuthStep::Register;
-        let (title, title_size) = if choosing {
-            (seika_core::APP_NAME, pal.metrics.get(Metric::Brand))
-        } else {
-            (
-                self.i18n.t(if self.challenge.is_some() {
-                    456
-                } else if register {
-                    4
-                } else {
-                    450
-                }),
-                pal.metrics.get(Metric::AuthTitle) + 2.,
-            )
-        };
-
-        let mut card = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .w(px(410.))
-            .max_w(gpui::relative(0.94))
-            .flex_shrink_0()
-            .p(px(32.))
-            .rounded(px(15.))
-            .bg(pal.surface)
-            .text_color(pal.text)
-            .shadow(vec![
-                gpui::BoxShadow::new(px(0.), px(13.), gpui::rgba(0x112b5520).into())
-                    .blur_radius(px(66.)),
-            ])
-            .child(
+        let mut card = card.when_some(self.auth_error(), |card, err| {
+            card.child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .mb(px(21.))
-                    .when_some(self.app_icon_image.as_ref(), |head, icon| {
-                        head.child(
-                            img(icon.clone())
-                                .size(px(50.))
-                                .object_fit(ObjectFit::Contain),
-                        )
-                    })
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_size(px(title_size))
-                            .line_height(px(title_size * 1.35))
-                            .child(title.to_owned()),
-                    ),
+                    .mb(px(14.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(pal.danger)
+                    .text_color(pal.danger)
+                    .text_size(px(pal.metrics.get(Metric::AuthText)))
+                    .child(err.clone()),
             )
-            .when(!choosing, |card| {
-                card.child(
-                    div()
-                        .id("btn-back-auth")
-                        .absolute()
-                        .top(px(13.))
-                        .right(px(13.))
-                        .aria_label(self.i18n.t(60).to_owned())
-                        .size(px(44.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(pal.item_hover))
-                        .on_click(cx.listener(|this, _, window, cx| this.auth_back(window, cx)))
-                        .child(auth_icon!(
-                            "x",
-                            pal.metrics.get(Metric::AuthBack) + 2.,
-                            pal.text
-                        )),
-                )
-            })
-            .when_some(self.error_banner.as_ref(), |card, err| {
-                card.child(
-                    div()
-                        .mb(px(14.))
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(pal.danger)
-                        .text_color(pal.danger)
-                        .text_size(px(pal.metrics.get(Metric::AuthText)))
-                        .child(err.clone()),
-                )
-            });
+        });
         if let Some(challenge) = &self.challenge {
             if let Some(qr) = &self.totp_qr_image {
                 card = card.child(
@@ -462,6 +380,104 @@ impl SeikaApp {
                     })),
                 );
         }
+        card
+    }
+
+    pub(super) fn render_auth_view(
+        &self,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut background = self.auth_background.borrow_mut();
+        if background
+            .as_ref()
+            .is_some_and(|bg| bg.color != pal.accent_hex)
+            && let Some(old) = background.take()
+        {
+            let _ = window.drop_image(old.texture);
+        }
+        let texture = background
+            .get_or_insert_with(|| AuthBackground::new(pal.accent_hex))
+            .texture
+            .clone();
+        let choosing = self.auth_step == AuthStep::Choose && self.challenge.is_none();
+        let register = self.auth_step == AuthStep::Register;
+        let (title, title_size) = if choosing {
+            (seika_core::APP_NAME, pal.metrics.get(Metric::Brand))
+        } else {
+            (
+                self.i18n.t(if self.challenge.is_some() {
+                    456
+                } else if register {
+                    4
+                } else {
+                    450
+                }),
+                pal.metrics.get(Metric::AuthTitle) + 2.,
+            )
+        };
+
+        let card = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .w(px(410.))
+            .max_w(gpui::relative(0.94))
+            .flex_shrink_0()
+            .p(px(32.))
+            .rounded(px(15.))
+            .bg(pal.surface)
+            .text_color(pal.text)
+            .shadow(vec![
+                gpui::BoxShadow::new(px(0.), px(13.), gpui::rgba(0x112b5520).into())
+                    .blur_radius(px(66.)),
+            ])
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .mb(px(21.))
+                    .when_some(self.app_icon_image.as_ref(), |head, icon| {
+                        head.child(
+                            img(icon.clone())
+                                .size(px(50.))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_size(px(title_size))
+                            .line_height(px(title_size * 1.35))
+                            .child(title.to_owned()),
+                    ),
+            )
+            .when(!choosing, |card| {
+                card.child(
+                    div()
+                        .id("btn-back-auth")
+                        .absolute()
+                        .top(px(13.))
+                        .right(px(13.))
+                        .aria_label(self.i18n.t(60).to_owned())
+                        .size(px(44.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.item_hover))
+                        .on_click(cx.listener(|this, _, window, cx| this.auth_back(window, cx)))
+                        .child(auth_icon!(
+                            "x",
+                            pal.metrics.get(Metric::AuthBack) + 2.,
+                            pal.text
+                        )),
+                )
+            });
+        let card = self.auth_form(card, pal, cx);
         div()
             .size_full()
             .relative()

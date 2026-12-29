@@ -310,6 +310,14 @@ impl SwipePager {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum FoldDialog {
+    Directory,
+    ShareGroup,
+    ShareBot,
+    DeleteChats,
+}
+
 pub(crate) struct FoldUi {
     pub category: &'static str,
     pub sidebar_scroll: ScrollHandle,
@@ -328,8 +336,9 @@ pub(crate) struct FoldUi {
     pub dir_x: Spring,
     pub chat_x: Spring,
     pub search_h: Spring,
-    pub msg_search_h: Spring,
-    pub directory_open: bool,
+    pub msg_search_reveal: Spring,
+    pub dialog: Option<FoldDialog>,
+    pub dialog_motion: super::preferences::PopupMotion,
     pub directory_tab: usize,
     pub directory_search: String,
     pub discover_groups: Vec<DiscoverGroup>,
@@ -344,14 +353,14 @@ pub(crate) struct FoldUi {
     pub message_search: String,
     pub selected_chats: Vec<Uuid>,
     pub select_mute_menu: bool,
-    pub select_confirm_delete: bool,
+    menu_progress: f32,
+    pub menu_closing: bool,
     pub chat_context_menu: Option<(Point<Pixels>, Uuid, bool)>,
     pub composer_plus_menu: bool,
     pub emoji_picker: bool,
     pub emoji_category: usize,
     pub emoji_search: String,
     pub emoji_scroll: ScrollHandle,
-    pub share_picker: Option<&'static str>,
     pub anim_loop_running: bool,
     last_tick: Option<Instant>,
 }
@@ -376,8 +385,9 @@ impl Default for FoldUi {
             dir_x: Spring::default(),
             chat_x: Spring::default(),
             search_h: Spring::default(),
-            msg_search_h: Spring::default(),
-            directory_open: false,
+            msg_search_reveal: Spring::default(),
+            dialog: None,
+            dialog_motion: Default::default(),
             directory_tab: 0,
             directory_search: String::new(),
             discover_groups: Vec::new(),
@@ -392,14 +402,14 @@ impl Default for FoldUi {
             message_search: String::new(),
             selected_chats: Vec::new(),
             select_mute_menu: false,
-            select_confirm_delete: false,
+            menu_progress: 0.,
+            menu_closing: false,
             chat_context_menu: None,
             composer_plus_menu: false,
             emoji_picker: false,
             emoji_category: 0,
             emoji_search: String::new(),
             emoji_scroll: ScrollHandle::new(),
-            share_picker: None,
             anim_loop_running: false,
             last_tick: None,
         }
@@ -407,14 +417,58 @@ impl Default for FoldUi {
 }
 
 impl FoldUi {
+    pub fn show_dialog(&mut self, dialog: FoldDialog) {
+        self.dialog = Some(dialog);
+        self.dialog_motion.open();
+    }
+
+    pub fn close_dialog(&mut self) {
+        if self.dialog.is_some() {
+            self.dialog_motion.close();
+        }
+    }
+
+    pub fn open_chat_menu(&mut self, pos: Point<Pixels>, id: Uuid) {
+        self.chat_context_menu = Some((pos, id, false));
+        self.menu_progress = 0.;
+        self.menu_closing = false;
+    }
+
+    pub fn close_chat_menu(&mut self) {
+        self.menu_closing = self.chat_context_menu.is_some();
+    }
+
+    pub fn menu_reveal(&self) -> f32 {
+        let t = self.menu_progress;
+        t * t * (3. - 2. * t)
+    }
+
+    fn step_chat_menu(&mut self, dt: f32) -> bool {
+        if self.chat_context_menu.is_none() || (!self.menu_closing && self.menu_progress >= 1.) {
+            return false;
+        }
+        if self.menu_closing {
+            self.menu_progress = (self.menu_progress - dt / 0.105).max(0.);
+            if self.menu_progress == 0. {
+                self.chat_context_menu = None;
+                self.menu_closing = false;
+            }
+        } else {
+            self.menu_progress = (self.menu_progress + dt / 0.145).min(1.);
+        }
+        true
+    }
+
     pub fn animating(&self) -> bool {
-        self.pill.active()
+        self.dialog_motion.animating()
+            || (self.chat_context_menu.is_some() && (self.menu_closing || self.menu_progress < 1.))
+            || self.pill.active()
             || self.page_x.active_px()
             || self.dir_pill.active()
             || self.dir_x.active_px()
             || self.chat_x.active_px()
             || self.search_h.active()
-            || self.msg_search_h.active()
+            || self.msg_search_reveal.active()
             || self.sidebar_bounce.active()
             || self.messages_bounce.active()
             || self.settings_bounce.active()
@@ -440,13 +494,24 @@ impl FoldUi {
         self.last_tick = Some(now);
 
         let mut changed = false;
+        if self.dialog_motion.animating() {
+            if self.dialog_motion.finished_closing() {
+                if self.dialog == Some(FoldDialog::Directory) {
+                    self.directory_search.clear();
+                    self.right_create = None;
+                }
+                self.dialog = None;
+            }
+            changed = true;
+        }
+        changed |= self.step_chat_menu(dt);
         changed |= self.pill.step(dt, 320.0, 34.0);
         changed |= self.page_x.step_px(dt, 300.0, 34.0);
         changed |= self.dir_pill.step(dt, 320.0, 34.0);
         changed |= self.dir_x.step_px(dt, 300.0, 34.0);
         changed |= self.chat_x.step_px(dt, 320.0, 36.0);
         changed |= self.search_h.step(dt, 320.0, 36.0);
-        changed |= self.msg_search_h.step(dt, 320.0, 36.0);
+        changed |= self.msg_search_reveal.step(dt, 320.0, 36.0);
         changed |= self.sidebar_bounce.tick_handle(dt, &self.sidebar_scroll);
         changed |= self.messages_bounce.tick_handle(dt, messages_scroll);
         changed |= self.settings_bounce.tick_handle(dt, &self.settings_scroll);
@@ -630,6 +695,38 @@ mod tests {
         assert_eq!(s2, 0);
         let s3 = pager.on_scroll_at(50.0, t0 + Duration::from_millis(350));
         assert_eq!(s3, -1);
+    }
+
+    #[test]
+    fn chat_menu_fades_in_and_reverses_without_overshoot() {
+        let mut ui = FoldUi::default();
+        let id = Uuid::nil();
+        ui.open_chat_menu(point(px(10.), px(20.)), id);
+        assert!(ui.animating());
+        let mut prev = ui.menu_reveal();
+        assert_eq!(prev, 0.);
+        for _ in 0..10 {
+            ui.step_chat_menu(0.016);
+            let current = ui.menu_reveal();
+            assert!(current >= prev && current <= 1.);
+            prev = current;
+        }
+        assert_eq!(prev, 1.);
+        assert!(!ui.animating());
+        ui.close_chat_menu();
+        assert!(ui.step_chat_menu(0.03));
+        assert!(ui.chat_context_menu.is_some());
+        assert!((0.0..1.0).contains(&ui.menu_reveal()));
+        ui.step_chat_menu(0.08);
+        assert!(ui.chat_context_menu.is_none());
+        assert!(!ui.animating());
+        ui.open_chat_menu(Point::default(), id);
+        ui.step_chat_menu(0.04);
+        let half_open = ui.menu_reveal();
+        ui.close_chat_menu();
+        assert_eq!(half_open, ui.menu_reveal());
+        ui.step_chat_menu(0.04);
+        assert!(ui.chat_context_menu.is_none());
     }
 
     #[test]
