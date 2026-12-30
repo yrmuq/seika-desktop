@@ -14,9 +14,6 @@
 > [!NOTE]
 > Seika Desktop is under active development. If a custom layout stops working after an update, use **Reset all Dev settings** in the Dev settings panel. **Appearance → Reset colors** restores the four manual colors separately.
 
-> [!WARNING]
-> Both packages include WebRTC and third-party codecs. Keep the bundled licenses and copyright notices with redistributed copies.
-
 ---
 
 Seika Desktop is a Linux client for [Seika Server](https://github.com/yrmuq/seika-server). It brings conversations, calls and screen sharing on your own server into one workspace. The Rust client uses `GPUI` for native Wayland and X11 windows and keeps network and media work off the UI thread so you can keep chatting during a call.
@@ -115,7 +112,7 @@ For a standalone installation, download `Seika-x86_64.flatpak` and open it in yo
 
 ## License & Attribution
 
-Seika Desktop is licensed under [`GPL-3.0-or-later`](LICENSE). Both packages include `THIRD_PARTY_NOTICES` ([notice generator](packaging/collect-notices.py)) and the native WebRTC distribution's `WebRTC-LICENSE.md` in `share/doc/seika/` under the installation prefix.
+Seika Desktop is licensed under [`GPL-3.0-or-later`](LICENSE). Both packages include `THIRD_PARTY_NOTICES` ([notice generator](packaging/collect-notices.py)) and the native WebRTC distribution's `WebRTC-LICENSE.md` in `share/doc/seika/` under the installation prefix. Keep the bundled licenses and copyright notices with redistributed copies.
 
 | Component | Upstream | License | Integration Details |
 |---|---|---|---|
