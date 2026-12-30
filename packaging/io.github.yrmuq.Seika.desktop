@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Seika
+GenericName=Voice, Video & Chat Client
+Comment=High-FPS voice, video, screen sharing and chat client
+Exec=seika-desktop
+Icon=io.github.yrmuq.Seika
+Terminal=false
+Categories=Network;InstantMessaging;AudioVideo;
+StartupWMClass=Seika

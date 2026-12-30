@@ -1,0 +1,41 @@
+[package]
+name = "seika-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seika-desktop"
+path = "src/main.rs"
+
+[features]
+default = ["livekit-rtc"]
+livekit-rtc = ["seika-media/livekit-rtc"]
+
+[dependencies]
+chrono.workspace = true
+emojis.workspace = true
+unicode-segmentation = "1"
+gpui = { version = "0.3", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
+image.workspace = true
+qrcode.workspace = true
+rfd.workspace = true
+raw-window-handle = "0.6"
+x11rb = "0.13"
+seika-core = { path = "../seika-core" }
+seika-media = { path = "../seika-media", default-features = false }
+serde_json.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+scraper = { version = "0.24", default-features = false }
+ego-tree = "0.10"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+url.workspace = true
+reqwest.workspace = true
+tempfile = "3"

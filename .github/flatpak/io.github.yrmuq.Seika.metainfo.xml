@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.yrmuq.Seika</id>
+  <name>Seika</name>
+  <summary>Chat, make calls and share your screen on a Seika server</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>Seika Desktop connects to your Seika server for direct messages, group chats, voice notes and video calls. Share a window or your screen and watch another person's stream in picture-in-picture.</p>
+  </description>
+  <launchable type="desktop-id">io.github.yrmuq.Seika.desktop</launchable>
+  <url type="homepage">https://github.com/yrmuq/seika-desktop</url>
+  <developer id="io.github.yrmuq">
+    <name>yrmuq</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <releases>
+  </releases>
+</component>

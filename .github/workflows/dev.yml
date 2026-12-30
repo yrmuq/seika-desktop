@@ -1,0 +1,31 @@
+name: Development build
+run-name: Development ${{ github.sha }} / ${{ inputs.include_flatpak && 'appimage-flatpak' || 'appimage' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_flatpak:
+        description: Include an x86_64 Flatpak test bundle
+        type: boolean
+        default: false
+  push:
+    branches: [dev]
+    paths-ignore:
+      - README.md
+      - VERSION
+      - .github/**
+      - docs/**
+      - assets/**
+      - chit/**
+      - .trivyignore.yaml
+      - renovate.json
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  dev:
+    uses: yrmuq/.github/.github/workflows/dev-draft.yml@main
+    with:
+      include_flatpak: ${{ inputs.include_flatpak || false }}
