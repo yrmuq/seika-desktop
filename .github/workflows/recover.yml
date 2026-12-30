@@ -34,4 +34,4 @@ jobs:
       reservation: ${{ inputs.reservation || '' }}
       commit: ${{ inputs.commit || '' }}
     secrets:
-      FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+      FLATPAK_GPG_KEY: ${{ secrets.SEIKA_FLATPAK_GPG_KEY }}
