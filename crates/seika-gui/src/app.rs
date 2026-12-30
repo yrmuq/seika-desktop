@@ -252,6 +252,8 @@ pub(crate) mod activity;
 mod auth_ui;
 #[path = "chat.rs"]
 pub(crate) mod chat;
+#[path = "composer.rs"]
+mod composer;
 #[path = "voice.rs"]
 pub(crate) mod voice;
 #[derive(Default)]
@@ -2775,7 +2777,23 @@ impl SeikaApp {
             return;
         }
 
+        if self.draft_navigation(key, ctrl, shift) {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         match key {
+            "enter"
+                if shift
+                    && (self.active_field == ActiveField::MessageDraft
+                        || self.active_field == ActiveField::None
+                            && self.can_auto_focus_composer()) =>
+            {
+                self.ensure_composer_focused_for_typing();
+                self.insert_text_at_cursor("\n");
+                cx.notify();
+                cx.stop_propagation();
+            }
             "left" => {
                 self.move_cursor_left(ctrl, shift);
                 cx.notify();
@@ -3007,6 +3025,7 @@ impl SeikaApp {
     }
 
     fn insert_text_at_cursor(&mut self, text: &str) {
+        let text = composer::clean_input(self.active_field, text);
         self.chat.clear_selection();
         if matches!(self.active_field, ActiveField::Number(_))
             && (!text.bytes().all(|c| c.is_ascii_digit()) || text.len() > 4)
@@ -3022,7 +3041,7 @@ impl SeikaApp {
         let added = text.chars().count();
         if let Some(target) = self.active_input_mut() {
             let byte_idx = char_to_byte_idx(target, cur);
-            target.insert_str(byte_idx, text);
+            target.insert_str(byte_idx, &text);
             self.input_selections
                 .insert(field, FieldSelection::caret(cur + added));
         }
@@ -3167,9 +3186,12 @@ impl SeikaApp {
         self.input_selections.insert(field, updated);
     }
 
-    fn char_index_at_x(&self, field: ActiveField, click_x: Pixels) -> usize {
+    fn char_index_at(&self, field: ActiveField, point: Point<Pixels>) -> usize {
+        if field == ActiveField::MessageDraft {
+            return self.draft_hit(point);
+        }
         if let Some(geom) = self.input_geometries.borrow().get(&field) {
-            let local_x = (click_x - geom.text_origin_x + geom.scroll_x).max(px(0.0));
+            let local_x = (point.x - geom.text_origin_x + geom.scroll_x).max(px(0.0));
             let byte_idx = geom.line.closest_index_for_x(local_x);
             if geom.masked {
                 let len = self.field_char_len(field);
@@ -3214,7 +3236,7 @@ impl SeikaApp {
             );
             self.dragging_field = None;
         } else {
-            let pos = self.char_index_at_x(field, ev.position.x);
+            let pos = self.char_index_at(field, ev.position);
             let sel = if ev.modifiers.shift && same_field {
                 let prev = self.field_selection(field);
                 FieldSelection {
@@ -3341,7 +3363,7 @@ impl SeikaApp {
             self.dragging_field = None;
             return;
         }
-        let pos = self.char_index_at_x(field, ev.position.x);
+        let pos = self.char_index_at(field, ev.position);
         let prev = self.field_selection(field);
         if prev.cursor != pos {
             self.input_selections.insert(
@@ -5304,7 +5326,6 @@ impl SeikaApp {
         let active = self.active_field == field;
         let caret = active && self.blink_visible;
         let font_size = px(match field {
-            ActiveField::MessageDraft => pal.metrics.get(Metric::Composer),
             ActiveField::ColorAccentHex
             | ActiveField::ColorBubbleOutHex
             | ActiveField::ColorBubbleInHex
@@ -5364,19 +5385,6 @@ impl SeikaApp {
                 }),
             );
 
-        if field == ActiveField::MessageDraft {
-            box_el = box_el.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|app, ev: &MouseDownEvent, _, cx| {
-                    if app.active_field != ActiveField::MessageDraft {
-                        app.select_field_end(ActiveField::MessageDraft);
-                    }
-                    app.menus.message.show(chat::Popup::Paste(ev.position));
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
-        }
         if !borderless {
             let mut border = if active { pal.accent } else { pal.border };
             if matches!(field, ActiveField::BotName | ActiveField::BotUsername)
@@ -5590,10 +5598,9 @@ impl EntityInputHandler for SeikaApp {
             return;
         }
         self.reset_caret();
-        let cleaned = text.trim_end_matches(['\r', '\n']);
-        if !cleaned.is_empty() {
+        if !text.is_empty() {
             self.ensure_composer_focused_for_typing();
-            self.insert_text_at_cursor(cleaned);
+            self.insert_text_at_cursor(text);
             cx.notify();
         }
     }
@@ -5610,10 +5617,9 @@ impl EntityInputHandler for SeikaApp {
             return;
         }
         self.reset_caret();
-        let cleaned = new_text.trim_end_matches(['\r', '\n']);
-        if !cleaned.is_empty() {
+        if !new_text.is_empty() {
             self.ensure_composer_focused_for_typing();
-            self.insert_text_at_cursor(cleaned);
+            self.insert_text_at_cursor(new_text);
             cx.notify();
         }
     }
