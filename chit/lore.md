@@ -4,6 +4,7 @@
 
 - Use compact window buttons, a thin outline and the same corner radius for all three windows. Show the app icon, name and dividing line only on the main window. Keep the system titles for window rules. Keep the system frame when the window manager requires it, and hide the custom frame in system fullscreen. Reserve space for a soft shadow on free-standing windows with client decorations. Leave tiled and maximized edges flush. Keep the floating settings window independent.
 - Isolate development shortcuts, settings, caches and sessions under io.github.yrmuq.Seika.Dev. Keep stable data in place.
+- Preserve the Flatpak signing key and repository address across releases. Existing installations trust that key for updates.
 - Run network actions off the UI thread. Merge incoming messages, edits and deletions into pending history pages without restarting the load on each event.
 - Persist rotated sessions before fetching unread totals so a list failure cannot invalidate the saved login.
 - Retain the client UUIDv7 of an unconfirmed send across restarts. Change it when the draft content changes.
