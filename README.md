@@ -21,7 +21,14 @@
 
 Seika Desktop is a Linux client for [Seika Server](https://github.com/yrmuq/seika-server). It brings conversations, calls and screen sharing on your own server into one workspace. The Rust client uses `GPUI` for native Wayland and X11 windows and keeps network and media work off the UI thread so you can keep chatting during a call.
 
-<table align="center"><tr><td align="center"><img src="assets/screenshot-dark.webp" alt="Dark Theme"><br>Dark Theme</td><td align="center"><img src="assets/screenshot-light.webp" alt="Light Theme"><br>Light Theme</td></tr></table>
+<table align="center">
+  <tr>
+    <td align="center"><a href="assets/screenshot-dark.webp"><img src="assets/screenshot-dark.webp" alt="Chat list and conversation with a shared photo in the dark theme"></a><br>Dark Theme</td>
+    <td align="center"><a href="assets/screenshot-light.webp"><img src="assets/screenshot-light.webp" alt="Chat list and conversation with a shared photo in the light theme"></a><br>Light Theme</td>
+  </tr>
+</table>
+
+The conversation and accounts shown here are examples.
 
 ---
 
@@ -86,7 +93,7 @@ When Seika cannot isolate a window's sound, it shares the video silently. Select
 
 [Latest](https://github.com/yrmuq/seika-desktop/releases/latest) points to the current stable release. [All releases](https://github.com/yrmuq/seika-desktop/releases) lists earlier versions and their checksums. Maintainers merge tested changes from `dev` into `main` for manual releases. Breaking changes increment the major version, new features the minor version and fixes the patch version. Eligible dependency and security fixes on `main` can ship on Fridays at 17:00 UTC.
 
-Development builds are named **Seika dev** and keep their own accounts, settings, caches and drafts. The screenshots show a development build.
+Development builds are named **Seika dev** and keep their own accounts, settings, caches and drafts.
 
 On first launch, choose **Sign In** and enter your server address and credentials, or choose **Register** if your server allows new accounts. For Wayland screen sharing, install PipeWire and the desktop portal backend for your environment. See the [error code reference](docs/errors.md) to troubleshoot failures.
 
