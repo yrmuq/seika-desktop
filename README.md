@@ -4,6 +4,7 @@
 
 # Seika Desktop
 
+[![Latest release](https://img.shields.io/github/v/release/yrmuq/seika-desktop)](https://github.com/yrmuq/seika-desktop/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 </div>
@@ -12,6 +13,9 @@
 
 > [!NOTE]
 > Seika Desktop is under active development. If a custom layout stops working after an update, use **Reset all Dev settings** in the Dev settings panel. **Appearance → Reset colors** restores the four manual colors separately.
+
+> [!WARNING]
+> Both packages include WebRTC and third-party codecs. Keep the bundled licenses and copyright notices with redistributed copies.
 
 ---
 
@@ -70,17 +74,17 @@ When Seika cannot isolate a window's sound, it shares the video silently. Select
 
 | Format | x86_64 | arm64 |
 |---|---|---|
-| AppImage | Unverified | ❌ |
-| Flatpak | Unverified | ❌ |
+| AppImage | ✅ | ❌ |
+| Flatpak | ✅ | ❌ |
 
 | Format | Native Wayland | Native X11 |
 |---|---|---|
-| AppImage | Unverified | Unverified |
-| Flatpak | Unverified | Unverified |
+| AppImage | ✅ | ✅ |
+| Flatpak | ✅ | ✅ |
 
 ### Release Scheme
 
-[Latest](https://github.com/yrmuq/seika-desktop/releases/latest) points to the current stable release. [All releases](https://github.com/yrmuq/seika-desktop/releases) lists earlier versions and their checksums. Maintainers merge tested changes from `dev` into `main` for manual releases. After the first stable release, eligible dependency and security fixes on `main` can ship on Fridays at 17:00 UTC.
+[Latest](https://github.com/yrmuq/seika-desktop/releases/latest) points to the current stable release. [All releases](https://github.com/yrmuq/seika-desktop/releases) lists earlier versions and their checksums. Maintainers merge tested changes from `dev` into `main` for manual releases. Breaking changes increment the major version, new features the minor version and fixes the patch version. Eligible dependency and security fixes on `main` can ship on Fridays at 17:00 UTC.
 
 Development builds are named **Seika dev** and keep their own accounts, settings, caches and drafts. The screenshots show a development build.
 
@@ -104,7 +108,7 @@ For a standalone installation, download `Seika-x86_64.flatpak` and open it in yo
 
 ## License & Attribution
 
-Seika Desktop is licensed under [`GPL-3.0-or-later`](LICENSE). Both packages include [third-party notices](packaging/collect-notices.py) and the native WebRTC distribution's `WebRTC-LICENSE.md` in `share/doc/seika/` under the installation prefix.
+Seika Desktop is licensed under [`GPL-3.0-or-later`](LICENSE). Both packages include `THIRD_PARTY_NOTICES` ([notice generator](packaging/collect-notices.py)) and the native WebRTC distribution's `WebRTC-LICENSE.md` in `share/doc/seika/` under the installation prefix.
 
 | Component | Upstream | License | Integration Details |
 |---|---|---|---|
