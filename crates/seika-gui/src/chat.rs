@@ -441,6 +441,7 @@ impl SearchMatches {
 
 #[derive(Default)]
 pub(crate) struct ChatUi {
+    pub(super) composer: Rc<RefCell<composer::Viewport>>,
     search: RefCell<SearchMatches>,
     send_error: RetryNotice,
     save_error: RetryNotice,
@@ -725,6 +726,7 @@ impl SeikaApp {
             ..Default::default()
         };
         self.message_draft.clear();
+        self.input_selections.remove(&ActiveField::MessageDraft);
         self.messages_scroll_handle = ScrollHandle::new();
         let Some(dir) = self.chat_dir(id) else { return };
         let path = draft_path(&dir);
@@ -828,7 +830,7 @@ impl SeikaApp {
                         && app.active_field == ActiveField::MessageDraft
                         && draft == app.message_draft
                     {
-                        app.insert_text_at_cursor(text.trim_end_matches(['\r', '\n']));
+                        app.insert_text_at_cursor(&text);
                     }
                 }
             });
@@ -865,7 +867,7 @@ impl SeikaApp {
                 self.add_files(&paths);
                 return;
             }
-            self.insert_text_at_cursor(text.trim_end_matches(['\r', '\n']));
+            self.insert_text_at_cursor(&text);
         }
     }
     fn paste_image(&mut self, bytes: &[u8]) -> io::Result<()> {

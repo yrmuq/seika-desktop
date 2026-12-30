@@ -4134,7 +4134,7 @@ impl SeikaApp {
             .flex_shrink_0()
             .p(px(8.))
             .flex()
-            .items_center()
+            .items_end()
             .gap(px(if self.chat_width() < 500. { 3. } else { 9. }))
             .when(self.menus.attachments.visible().is_some(), |el| {
                 el.child(self.render_composer_plus_menu(pal, cx))
@@ -4145,6 +4145,7 @@ impl SeikaApp {
             .child(
                 div()
                     .id("btn-composer-attach")
+                    .flex_shrink_0()
                     .aria_label(self.i18n.t(33).to_owned())
                     .size(px(44.))
                     .text_color(pal.muted)
@@ -4169,14 +4170,12 @@ impl SeikaApp {
                         pal.metrics.get(Metric::ComposerButton),
                     )),
             )
-            .child(div().flex_1().min_w_0().child(self.render_borderless_input(
-                "input-message-draft",
-                self.i18n.t(407),
-                &self.message_draft,
-                ActiveField::MessageDraft,
-                pal,
-                cx,
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.render_draft_input(pal, cx)),
+            )
             .child(
                 div()
                     .id("btn-composer-emoji")

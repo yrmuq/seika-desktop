@@ -1,6 +1,7 @@
 # Module Map
 
 - `crates/seika-gui/src/chat_ui.rs` builds the message menu for the current author or bot owner. `chat.rs` sends confirmed deletions and reconciles replies with server events.
+- `crates/seika-gui/src/composer.rs` lays out the message draft and maps visual rows to text offsets for scrolling, selection and keyboard navigation. `workspace.rs` places the input and action buttons.
 
 - `crates/seika-gui/src/titlebar.rs` draws a shared frame with a main title bar, Call buttons or PiP hover controls when the desktop allows client-side decorations. Only the main window exposes resize handles. `main.rs` registers the square flower icon and supplies the launcher ID and icon to the shared frame and floating windows.
 

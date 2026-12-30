@@ -1847,7 +1847,7 @@ impl SeikaApp {
         let motion = &self.menus.attachments;
         div()
             .absolute()
-            .bottom(px(72.) - motion.shift())
+            .bottom(px(72.) + self.composer_extra_height() - motion.shift())
             .left(px(14.))
             .child(motion.paint(menu))
     }
@@ -2033,7 +2033,7 @@ impl SeikaApp {
 
         div()
             .absolute()
-            .bottom(px(58.0) - self.menus.emoji.shift())
+            .bottom(px(58.0) + self.composer_extra_height() - self.menus.emoji.shift())
             .right(px(14.0))
             .child(self.menus.emoji.paint(panel))
     }
