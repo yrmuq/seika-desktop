@@ -133,14 +133,11 @@ impl SeikaApp {
                 Bounds::new(origin, requested)
             })
             .unwrap_or_else(|| Bounds::centered(None, requested, cx));
-        let icon = crate::load_app_icon();
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some(format!("{}.Call", seika_core::APP_ID)),
                 focus: false,
                 is_resizable: false,
-                icon,
                 ..frame.options()
             },
             move |window, cx| {

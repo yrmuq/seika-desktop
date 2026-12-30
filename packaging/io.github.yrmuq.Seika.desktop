@@ -7,4 +7,4 @@ Exec=seika-desktop
 Icon=io.github.yrmuq.Seika
 Terminal=false
 Categories=Network;InstantMessaging;AudioVideo;
-StartupWMClass=Seika
+StartupWMClass=io.github.yrmuq.Seika

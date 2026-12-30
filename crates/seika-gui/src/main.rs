@@ -14,7 +14,7 @@ mod theme;
 mod workspace;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use gpui::{App, AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use image::RgbaImage;
@@ -25,10 +25,19 @@ use crate::app::SeikaApp;
 
 pub(crate) const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/io.github.yrmuq.Seika.png");
 
-fn load_app_icon() -> Option<Arc<RgbaImage>> {
-    image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
-        .ok()
-        .map(|img| Arc::new(img.to_rgba8()))
+fn app_window_options() -> WindowOptions {
+    static ICON: LazyLock<Option<Arc<RgbaImage>>> = LazyLock::new(|| {
+        image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png)
+            .ok()
+            .map(|img| Arc::new(img.to_rgba8()))
+    });
+
+    // Group windows by launcher while keeping their individual titles for window rules.
+    WindowOptions {
+        app_id: Some(APP_ID.to_owned()),
+        icon: ICON.clone(),
+        ..Default::default()
+    }
 }
 
 /// Ensures Wayland compositors (KDE Plasma, GNOME, wlroots) can resolve the window and taskbar
@@ -140,7 +149,6 @@ fn main() {
     }
 
     ensure_linux_desktop_icon();
-    let window_icon = load_app_icon();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -167,13 +175,10 @@ fn main() {
             tracing::warn!(%error, "Could not load bundled fonts");
         }
         let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
-        let icon_clone = window_icon.clone();
         let frame = app::titlebar::WindowFrame::new(app::titlebar::FrameStyle::Main);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                icon: icon_clone,
-                app_id: Some(APP_ID.to_string()),
                 ..frame.options()
             },
             move |window, cx| {

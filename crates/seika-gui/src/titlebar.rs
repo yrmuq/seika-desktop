@@ -133,7 +133,7 @@ impl WindowFrame {
                 appears_transparent: true,
                 traffic_light_position: None,
             }),
-            ..Default::default()
+            ..crate::app_window_options()
         }
     }
 
@@ -494,4 +494,24 @@ pub(super) fn resize_handles(root: Div, tiled: Tiling) -> Div {
                 .size(corner),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taskbar_windows_share_a_launcher_but_keep_distinct_titles() {
+        for (style, suffix) in [
+            (FrameStyle::Main, ""),
+            (FrameStyle::Call, " Call"),
+            (FrameStyle::Pip, " PiP"),
+        ] {
+            let options = WindowFrame::new(style).options();
+            assert_eq!(options.app_id.as_deref(), Some(seika_core::APP_ID));
+            assert!(options.icon.is_some());
+            let title = options.titlebar.unwrap().title.unwrap();
+            assert_eq!(title.as_ref(), format!("{}{suffix}", seika_core::APP_NAME));
+        }
+    }
 }
