@@ -2,7 +2,7 @@
 
 - `crates/seika-gui/src/chat_ui.rs` builds the message menu for the current author or bot owner. `chat.rs` sends confirmed deletions and reconciles replies with server events.
 
-- `crates/seika-gui/src/titlebar.rs` draws a shared frame with a main title bar, Call buttons or PiP hover controls when the desktop allows client-side decorations. Only the main window exposes resize handles. `main.rs` registers the same square flower icon used on the sign-in screen and title bar.
+- `crates/seika-gui/src/titlebar.rs` draws a shared frame with a main title bar, Call buttons or PiP hover controls when the desktop allows client-side decorations. Only the main window exposes resize handles. `main.rs` registers the square flower icon and supplies the launcher ID and icon to the shared frame and floating windows.
 
 - `crates/seika-core/` — Seika Server REST v1 and WebSocket client, authenticated attachment downloads with atomic saving, server-bound session storage and preference recovery, i18n INI loader (`languages/English.ini`, `languages/Russian.ini`), and permanent `SEIKA-DESK-xxxx` error codes.
 - `crates/seika-media/` — Display server detector (Wayland/X11), GPU encoder probe, live `livekit` WebRTC + E2EE session manager with participant indicators, per-sender screen volume and Android stream audio decoding (`rtc.rs`), `cpal` 48 kHz stereo microphone/speaker I/O, local delayed microphone monitoring, RNNoise and click suppression (`audio_dsp.rs`), GStreamer hardware encoding (`gst_hw_enc.rs`), Wayland/X11 screen capture with 4 presets (`low`/`medium`/`high`/`original`), PipeWire and CPAL device selection (`devices.rs`), synthesized cues (`sound_cues.rs`), and shared V4L2 capture, image adjustment and cropping (`camera.rs`).

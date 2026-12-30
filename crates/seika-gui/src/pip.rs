@@ -616,8 +616,6 @@ fn lock_native_border(window: &Window) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// Opens a dedicated GPUI PiP window with a separate title (`Seika PiP`) and Wayland `app_id`
-/// (`io.github.yrmuq.Seika.PiP`) so KDE Window Rules can target it independently.
 pub(crate) fn open_pip_window(
     app: &SeikaApp,
     connection: Uuid,
@@ -651,10 +649,8 @@ pub(crate) fn open_pip_window(
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            icon: crate::load_app_icon(),
             is_resizable: false,
             focus: false,
-            app_id: Some(format!("{}.PiP", seika_core::APP_ID)),
             ..frame.options()
         },
         move |window, cx| {

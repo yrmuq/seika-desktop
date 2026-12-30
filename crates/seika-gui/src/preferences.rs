@@ -263,7 +263,6 @@ impl SeikaApp {
         let owner = cx.weak_entity();
         let display_id = window.display(cx).map(|d| d.id());
         let adding = self.prefs.adding.is_some();
-        let kind = if adding { "AddAccount" } else { "Settings" };
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -272,10 +271,9 @@ impl SeikaApp {
                 titlebar: None,
                 window_background: gpui::WindowBackgroundAppearance::Transparent,
                 window_decorations: Some(WindowDecorations::Client),
-                app_id: Some(format!("{}.{kind}", seika_core::APP_ID)),
                 is_resizable: false,
                 is_minimizable: false,
-                ..Default::default()
+                ..crate::app_window_options()
             },
             move |window, cx| {
                 cx.new(|cx: &mut Context<SettingsView>| {
