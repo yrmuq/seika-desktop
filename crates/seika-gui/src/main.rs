@@ -2,6 +2,7 @@ use seika_core::{APP_ID, APP_NAME};
 mod app;
 mod cache;
 mod emoji;
+mod feed;
 mod kde_badge;
 mod links;
 mod material;

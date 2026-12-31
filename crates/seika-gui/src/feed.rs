@@ -4,20 +4,225 @@ use gpui::{
     LayoutId, Pixels, ScrollHandle, Styled, Window, canvas, point, px,
 };
 use std::cell::Cell;
+use std::ops::Range;
 use std::rc::Rc;
 
-// Keep one layout slot per row, but build expensive text, images and controls only near the view.
-pub(super) fn rendered_rows(
+// A Fenwick tree stores corrections to the estimated height, so a jump skips whole blocks.
+const ESTIMATE: f32 = 66.;
+pub(crate) const PADDING: f32 = 10.;
+#[derive(Default)]
+struct Heights {
+    // Measured height and partial sum of corrections, both in logical pixels.
+    rows: Vec<(f32, f32)>,
+}
+impl Heights {
+    fn resize(&mut self, total: usize) {
+        if self.rows.is_empty() {
+            self.rows.resize(total, (ESTIMATE, 0.));
+            return;
+        }
+        self.rows.truncate(total);
+        while self.rows.len() < total {
+            let end = self.rows.len() + 1;
+            let correction = self.correction(end - 1) - self.correction(end & (end - 1));
+            self.rows.push((ESTIMATE, correction));
+        }
+    }
+
+    fn set(&mut self, index: usize, height: f32) {
+        let delta = height - self.rows[index].0;
+        if delta == 0. || height <= 0. {
+            return;
+        }
+        self.rows[index].0 = height;
+        let mut i = index;
+        while i < self.rows.len() {
+            self.rows[i].1 += delta;
+            i |= i + 1;
+        }
+    }
+
+    fn correction(&self, mut end: usize) -> f32 {
+        let mut sum = 0.;
+        while end > 0 {
+            sum += self.rows[end - 1].1;
+            end &= end - 1;
+        }
+        sum
+    }
+
+    fn height(&self, end: usize) -> f32 {
+        end as f32 * ESTIMATE + self.correction(end)
+    }
+
+    fn row_at(&self, y: f32) -> usize {
+        let mut start = 0;
+        let mut end = self.rows.len();
+        while start < end {
+            let mid = (start + end) / 2;
+            if self.height(mid + 1) <= y {
+                start = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        start.min(self.rows.len().saturating_sub(1))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Layout {
+    heights: Heights,
+    rows: Range<usize>,
+    shifted_view: Option<(usize, usize)>,
+}
+
+pub(crate) struct Slice {
+    pub rows: Range<usize>,
+    pub above: Pixels,
+    pub below: Pixels,
+}
+
+impl Layout {
+    // Each frame has one spacer on either side, including at the ends of the list.
+    pub fn ready(&self, scroll: &ScrollHandle, total: usize) -> bool {
+        !self.rows.is_empty()
+            && self.heights.rows.len() == total
+            && scroll.children_count() == self.rows.len() + 2
+            && scroll.bounds().size.height > px(0.)
+    }
+
+    fn message(&self, child: usize) -> Option<usize> {
+        (1..=self.rows.len())
+            .contains(&child)
+            .then(|| self.rows.start + child - 1)
+    }
+
+    pub fn top(&self, scroll: &ScrollHandle) -> Option<(usize, Pixels)> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let (child, offset) = scroll.logical_scroll_top();
+        if child == 0 && self.rows.start == 0 {
+            let first = scroll.bounds_for_item(1)?;
+            return Some((0, first.top() + scroll.offset().y - scroll.bounds().top()));
+        }
+        Some((self.message(child)?, offset))
+    }
+
+    pub fn visible_end(&self, scroll: &ScrollHandle, total: usize) -> Option<usize> {
+        if !self.ready(scroll, total) {
+            return None;
+        }
+        let child = scroll.bottom_item().min(self.rows.len());
+        let bounds = scroll.bounds_for_item(child)?;
+        let bottom = scroll.bounds().bottom() + px(1.);
+        let child = if bounds.bottom() + scroll.offset().y > bottom {
+            child.checked_sub(1)?
+        } else {
+            child
+        };
+        let row = self.message(child)?;
+        (scroll.bounds_for_item(child)?.bottom() + scroll.offset().y > scroll.bounds().top())
+            .then_some(row)
+    }
+
+    pub fn prepend(&mut self, added: usize, scroll: &ScrollHandle) {
+        if added == 0 {
+            return;
+        }
+        // Shift the viewport, but never let receipts use bounds from the previous page.
+        self.shifted_view = self.ready(scroll, self.heights.rows.len()).then(|| {
+            let first = self.message(scroll.top_item()).unwrap_or(self.rows.start);
+            let last = self
+                .message(scroll.bottom_item())
+                .unwrap_or(self.rows.end - 1);
+            (first + added, last + added)
+        });
+        self.rows = 0..0;
+        let rows = &mut self.heights.rows;
+        rows.resize(rows.len() + added, (ESTIMATE, 0.));
+        rows.rotate_right(added);
+        for row in rows.iter_mut() {
+            row.1 = row.0 - ESTIMATE;
+        }
+        for i in added..rows.len() {
+            let parent = i | (i + 1);
+            if parent < rows.len() {
+                rows[parent].1 += rows[i].1;
+            }
+        }
+    }
+
+    pub fn slice(
+        &mut self,
+        scroll: &ScrollHandle,
+        total: usize,
+        focus: Option<usize>,
+        height: f32,
+        live: bool,
+    ) -> Slice {
+        let measured = self.ready(scroll, self.heights.rows.len());
+        if measured && live {
+            for (child, index) in self.rows.clone().enumerate() {
+                if let Some(bounds) = scroll.bounds_for_item(child + 1) {
+                    self.heights.set(index, bounds.size.height.into());
+                }
+            }
+        }
+        let visible = measured
+            .then(|| {
+                let y = f32::from(-scroll.offset().y) - PADDING;
+                let top = self
+                    .message(scroll.top_item())
+                    .unwrap_or_else(|| self.heights.row_at(y));
+                let bottom = self.message(scroll.bottom_item()).unwrap_or_else(|| {
+                    self.heights
+                        .row_at(y + f32::from(scroll.bounds().size.height))
+                });
+                (top, bottom.max(top))
+            })
+            .or(self.shifted_view);
+        let rows = rendered_rows(total, visible, focus, height);
+        if live {
+            self.shifted_view = None;
+            self.heights.resize(total);
+            self.rows = rows.clone();
+        }
+        let (above, below) = if self.heights.rows.len() == total {
+            (
+                self.heights.height(rows.start),
+                self.heights.height(total) - self.heights.height(rows.end),
+            )
+        } else {
+            (
+                rows.start as f32 * ESTIMATE,
+                (total - rows.end) as f32 * ESTIMATE,
+            )
+        };
+        Slice {
+            rows,
+            above: px(above),
+            below: px(below),
+        }
+    }
+}
+
+fn rendered_rows(
     total: usize,
     measured: Option<(usize, usize)>,
     focus: Option<usize>,
     height: f32,
-) -> std::ops::Range<usize> {
+) -> Range<usize> {
     const EXTRA: usize = 6;
     if let Some((top, bottom)) = measured
-        && focus.is_none_or(|i| (top..=bottom).contains(&i))
+        && top < total
+        && focus.is_none_or(|i| (top..=bottom.saturating_add(1)).contains(&i))
     {
-        return top.saturating_sub(EXTRA)..total.min(bottom.saturating_add(EXTRA + 1));
+        let end = bottom
+            .max(focus.unwrap_or(bottom))
+            .saturating_add(EXTRA + 1);
+        return top.saturating_sub(EXTRA)..total.min(end);
     }
     let rows = (height / 24.).ceil() as usize + EXTRA;
     let focus = focus.unwrap_or(0).min(total);
@@ -126,6 +331,53 @@ impl Element for TrackedRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spacer_heights_follow_measured_rows_and_page_boundaries() {
+        let mut layout = Layout::default();
+        layout.heights.resize(13);
+        layout.heights.set(0, 105.);
+        layout.heights.set(3, 310.);
+        layout.heights.set(3, 205.);
+        layout.heights.set(12, 35.);
+        layout.heights.resize(17);
+        let mut heights = vec![ESTIMATE; 17];
+        heights[0] = 105.;
+        heights[3] = 205.;
+        heights[12] = 35.;
+        for added in [0, 3, 50, 100] {
+            layout.prepend(added, &ScrollHandle::new());
+            heights.splice(..0, std::iter::repeat_n(ESTIMATE, added));
+            let mut y = 0.;
+            for (i, h) in heights.iter().enumerate() {
+                assert_eq!(layout.heights.height(i), y);
+                assert_eq!(layout.heights.row_at(y), i);
+                assert_eq!(layout.heights.row_at(y + h - 1.), i);
+                y += h;
+            }
+            assert_eq!(layout.heights.height(heights.len()), y);
+        }
+    }
+
+    #[test]
+    fn spacer_slots_are_never_message_indices() {
+        let mut layout = Layout::default();
+        let scroll = ScrollHandle::new();
+        let page = layout.slice(&scroll, 10_000, Some(3000), 720., true);
+        assert_eq!(layout.message(0), None);
+        assert_eq!(layout.message(1), Some(page.rows.start));
+        assert_eq!(layout.message(page.rows.len()), Some(page.rows.end - 1));
+        assert_eq!(layout.message(page.rows.len() + 1), None);
+        assert_eq!(
+            page.above + page.below,
+            px((10_000 - page.rows.len()) as f32 * ESTIMATE)
+        );
+        let copy = layout.slice(&scroll, 10_000, Some(8000), 720., false);
+        assert!(copy.rows.contains(&8000));
+        assert_eq!(layout.rows, page.rows);
+        assert!(layout.slice(&scroll, 0, None, 0., true).rows.is_empty());
+        assert_eq!(layout.top(&scroll), None);
+    }
 
     #[test]
     fn long_feeds_limit_rich_rows_but_always_render_the_target() {

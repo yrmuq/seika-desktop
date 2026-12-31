@@ -70,6 +70,7 @@ impl SeikaApp {
 
     pub(crate) fn reset_message_scroll(&mut self) {
         self.messages_scroll_handle = gpui::ScrollHandle::new();
+        *self.chat.feed.get_mut() = Default::default();
         self.fold.messages_bounce.reset();
         self.chat.last_position = None;
         self.chat.restore = true;
