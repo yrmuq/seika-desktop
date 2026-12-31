@@ -6,6 +6,7 @@ use gpui::{
 
 const HEIGHT: f32 = 42.;
 const MARGIN: f32 = 18.;
+const RESIZE_OUTSET: f32 = 4.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FrameStyle {
@@ -16,6 +17,7 @@ pub(crate) enum FrameStyle {
 
 pub(crate) struct WindowFrame {
     style: FrameStyle,
+    input: Rc<window_input::WindowInput>,
     motion: Rc<RefCell<preferences::PopupMotion>>,
     shown: bool,
     title: SharedString,
@@ -73,6 +75,7 @@ impl WindowFrame {
         };
         Self {
             style,
+            input: Default::default(),
             motion: Default::default(),
             shown: false,
             title,
@@ -161,6 +164,12 @@ impl WindowFrame {
             let main = self.style == FrameStyle::Main;
             let overlay = self.style == FrameStyle::Call
                 || (self.style == FrameStyle::Pip && self.pip_controls.visible().is_some());
+            let resizable = main && window.is_resizable() && !window.is_maximized();
+            let outset = if resizable {
+                px(RESIZE_OUTSET).min(inset)
+            } else {
+                px(0.)
+            };
             let frame = div()
                 .relative()
                 .size_full()
@@ -209,11 +218,21 @@ impl WindowFrame {
                             .border_color(pal.outline),
                     )
                 })
-                .when(window.is_resizable() && !window.is_maximized(), |root| {
-                    resize_handles(root, tiling)
-                });
-            root.p(inset).child(frame)
+                .when(resizable, |root| root.child(resize_handles(tiling, outset)));
+            let input = self.input.clone();
+            root.p(inset)
+                .child(frame)
+                .on_children_prepainted(move |children, window, _| {
+                    if pal.window_radius > 0.
+                        && let Some(frame) = children.last()
+                    {
+                        input.fit(window, *frame, px(pal.window_radius), outset);
+                    } else {
+                        input.reset(window);
+                    }
+                })
         } else {
+            self.input.reset(window);
             root.child(body)
         }
     }
@@ -416,7 +435,7 @@ fn control_icon(action: WindowButton, maximized: bool, call: bool) -> impl IntoE
     .size(px(if call { 10. } else { 12. }))
 }
 
-pub(super) fn resize_handles(root: Div, tiled: Tiling) -> Div {
+fn resize_handles(tiled: Tiling, outset: Pixels) -> Div {
     use CursorStyle::{
         ResizeLeftRight, ResizeUpDown, ResizeUpLeftDownRight, ResizeUpRightDownLeft,
     };
@@ -430,8 +449,14 @@ pub(super) fn resize_handles(root: Div, tiled: Tiling) -> Div {
             },
         )
     };
-    let strip = px(4.);
-    let corner = px(9.);
+    let root = div()
+        .absolute()
+        .left(-outset)
+        .right(-outset)
+        .top(-outset)
+        .bottom(-outset);
+    let strip = px(4.) + outset;
+    let corner = px(9.) + outset;
     root.when(!tiled.left, |d| {
         d.child(
             handle(Left, ResizeLeftRight)

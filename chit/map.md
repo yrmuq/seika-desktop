@@ -1,5 +1,6 @@
 # Module Map
 
+- `crates/seika-gui/src/window_input.rs` fits Wayland and X11 pointer input to the rounded frame measured by `titlebar.rs` and the floating settings or sign-in card in `workspace.rs`.
 - `crates/seika-gui/src/chat_ui.rs` builds the message menu for the current author or bot owner. `chat.rs` sends confirmed deletions and reconciles replies with server events.
 - `crates/seika-gui/src/composer.rs` lays out the message draft and maps visual rows to text offsets for scrolling, selection and keyboard navigation. `workspace.rs` places the input and action buttons.
 
