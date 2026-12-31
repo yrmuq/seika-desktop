@@ -47,6 +47,8 @@
 - Cancel unfinished sends when the chat is deleted or the account leaves. Remove only voice notes and clipboard images created by the client.
 - Keep the bot owner’s key dialog open until the creation or rotation request completes. Never persist the one-time key.
 - Advance the read cursor only through visible messages in the active main window and keep the reading position stable while the user is browsing history.
+- Keep the visible messages and a short margin on each side in the layout. Never count either spacer as a read message. Preserve the same on-screen message and scroll momentum when older pages arrive.
+- After 30 seconds in the background, release only unused chat picture and link textures in small batches. Keep decoded previews and the current viewport ready so restoring the window needs no re-download or repeat decoding. Stop cleanup when the main window is active and visible.
 - Decide remote screen control from the chat type. A group with two connected users is still a group.
 
 - Arm recording only while the microphone is visible on an empty composer. Voice notes use mono Ogg Opus at 48 kHz with voice-*.ogg names for recognition across clients. Releasing the button stages a draft, and only a separate send action publishes it.

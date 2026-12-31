@@ -303,6 +303,7 @@ pub(crate) struct Recent<K, T> {
     entries: HashMap<K, Entry<T>>,
     evicted: Vec<T>,
     tick: u64,
+    frame_start: u64,
 }
 impl<K, T> Default for Recent<K, T> {
     fn default() -> Self {
@@ -310,6 +311,7 @@ impl<K, T> Default for Recent<K, T> {
             entries: HashMap::new(),
             evicted: Vec::new(),
             tick: 0,
+            frame_start: 0,
         }
     }
 }
@@ -344,6 +346,15 @@ impl<K: Eq + std::hash::Hash + Clone, T> Recent<K, T> {
         );
         true
     }
+    fn cold(&self) -> impl Iterator<Item = &T> {
+        self.entries
+            .values()
+            .filter_map(|entry| match &entry.state {
+                State::Ready(data) if entry.used <= self.frame_start => Some(data),
+                _ => None,
+            })
+    }
+
     fn remove(&mut self, key: &K) {
         if let Some(Entry {
             state: State::Ready(data),
@@ -399,6 +410,24 @@ pub(crate) struct Previews {
     pub links: RefCell<Cards>,
 }
 impl Previews {
+    pub fn begin_frame(&mut self) {
+        let images = self.images.get_mut();
+        images.frame_start = images.tick;
+        let links = self.links.get_mut();
+        links.frame_start = links.tick;
+    }
+
+    // Keep decoded copies and the viewport plus its scroll margin ready for immediate reuse.
+    pub fn cold_textures(&self) -> Vec<Arc<RenderImage>> {
+        let mut textures = Vec::new();
+        textures.extend(self.images.borrow().cold().map(|(image, ..)| image.clone()));
+        for card in self.links.borrow().cold() {
+            textures.extend(card.image.as_ref().map(|(image, ..)| image.clone()));
+            textures.extend(card.icon.iter().cloned());
+        }
+        textures
+    }
+
     fn retire(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
         retired.extend(self.images.get_mut().evicted.drain(..).map(|v| v.0));
         for data in self.links.get_mut().evicted.drain(..) {
@@ -777,6 +806,23 @@ mod tests {
         assert_ne!(cache_slot(&file, "first"), cache_slot(&file, "second"));
         assert!(verified_preview(b"bad response".to_vec(), None, false, false).is_none());
         assert!(verified_preview(crate::APP_ICON_PNG.to_vec(), None, false, false).is_some());
+    }
+
+    #[test]
+    fn hidden_cleanup_keeps_current_images_and_does_not_evict_decoded_data() {
+        let mut cache = Recent::default();
+        for key in 0..3 {
+            let (tx, rx) = oneshot::channel();
+            assert!(cache.start(key, rx));
+            tx.send(Some(key)).unwrap();
+        }
+        assert!(cache.poll());
+        cache.frame_start = cache.tick;
+        cache.get(&1);
+        cache.get(&2);
+        assert_eq!(cache.cold().copied().collect::<Vec<_>>(), [0]);
+        assert!(matches!(cache.get(&0), Some(State::Ready(0))));
+        assert_eq!(cache.cold().count(), 0);
     }
 
     #[test]

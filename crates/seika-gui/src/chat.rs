@@ -443,6 +443,7 @@ impl SearchMatches {
 pub(crate) struct ChatUi {
     pub(super) composer: Rc<RefCell<composer::Viewport>>,
     search: RefCell<SearchMatches>,
+    pub feed: RefCell<crate::feed::Layout>,
     send_error: RetryNotice,
     save_error: RetryNotice,
     history_error: RetryNotice,
@@ -1259,6 +1260,10 @@ impl SeikaApp {
                 if more {
                     rows.remove(0);
                 }
+                let prepend = request.before.is_some()
+                    && request.target.is_none()
+                    && app.fold.message_search.trim().is_empty();
+                let previous = app.messages.len();
                 let more = request.merge_page(&mut app.messages, rows, app.chat.more, more);
                 app.chat.search.get_mut().query.clear();
                 changes.merge(&mut app.messages, &app.i18n);
@@ -1266,10 +1271,15 @@ impl SeikaApp {
                     app.chat.preview_sizes.extend(sizes);
                 }
                 app.chat.more = more;
-                // Never use measurements from the old page to read or position the new one.
-                app.messages_scroll_handle = ScrollHandle::new();
+                if prepend {
+                    app.chat.feed.get_mut().prepend(
+                        app.messages.len().saturating_sub(previous),
+                        &app.messages_scroll_handle,
+                    );
+                } else {
+                    app.reset_message_scroll();
+                }
                 app.chat.restore = !app.messages.is_empty();
-                app.fold.messages_bounce.reset();
                 app.chat.last_position = None;
                 if request.before.is_none() {
                     app.chat.away = app.chat.anchor.is_some();
@@ -1382,11 +1392,7 @@ impl SeikaApp {
         {
             return None;
         }
-        let mut i = h.bottom_item().min(self.messages.len().checked_sub(1)?);
-        if h.bounds_for_item(i)?.bottom() + h.offset().y > h.bounds().bottom() + px(1.) {
-            i = i.checked_sub(1)?;
-        }
-        Some(i)
+        self.chat.feed.borrow().visible_end(h, self.messages.len())
     }
 
     pub(super) fn tick_chat(&mut self) -> bool {
@@ -1423,38 +1429,14 @@ impl SeikaApp {
             return dirty;
         }
         let h = self.messages_scroll_handle.clone();
-        if h.children_count() != self.messages.len() || h.bounds().size.height <= px(0.) {
+        if !self.chat.feed.borrow().ready(&h, self.messages.len()) {
             return dirty;
         }
         let y = h.offset().y;
         let max = h.max_offset().y;
         let was_away = self.chat.away;
-        if self.fold.messages_bounce.scrolling() {
-            self.chat.restore = false;
-            self.chat.animating = false;
-            self.chat.last_position = Some(y);
-            self.chat.away = max + y > px(3.);
-            let top = h.top_item().min(self.messages.len() - 1);
-            self.chat.anchor = if self.chat.away {
-                h.bounds_for_item(top).map(|b| Anchor {
-                    id: self.messages[top].id,
-                    offset: (b.top() + y - h.bounds().top()).into(),
-                })
-            } else {
-                None
-            };
-            self.chat.dirty = true;
-            if self.chat.away
-                && y >= px(-8.)
-                && self.chat.more
-                && let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id)
-            {
-                self.older(client, chat);
-                self.fold.messages_bounce.reset();
-            }
-            return true;
-        }
-        if self.chat.animating {
+        let scrolling = self.fold.messages_bounce.scrolling();
+        if self.chat.animating && !scrolling {
             let left = max + y;
             if left <= px(2.) {
                 self.chat.animating = false;
@@ -1473,28 +1455,28 @@ impl SeikaApp {
         dirty |= std::mem::take(&mut self.chat.restore);
         self.chat.last_position = Some(y);
         self.chat.away = max + y > px(3.);
-        let top = h.top_item().min(self.messages.len() - 1);
-        if moved || self.chat.anchor.is_none() && self.chat.away {
-            self.chat.anchor = if self.chat.away {
-                h.bounds_for_item(top).map(|b| Anchor {
-                    id: self.messages[top].id,
-                    offset: (b.top() + y - h.bounds().top()).into(),
-                })
-            } else {
-                None
-            };
+        if (scrolling || moved || self.chat.anchor.is_none() && self.chat.away)
+            && let Some((top, offset)) = self.chat.feed.borrow().top(&h)
+        {
+            self.chat.anchor = self.chat.away.then(|| Anchor {
+                id: self.messages[top].id,
+                offset: offset.into(),
+            });
             self.chat.dirty = true;
             dirty = true;
         }
+        // Start fetching one screen early without stopping the current gesture.
         if self.chat.away
-            && y >= px(-8.)
+            && y >= -h.bounds().size.height
             && self.chat.more
+            && !self.chat.loading
+            && self.chat.retry_history.is_none()
             && let (Some(client), Some(chat)) = (self.client.clone(), self.selected_chat_id)
         {
             self.older(client, chat);
             dirty = true;
         }
-        dirty || was_away != self.chat.away
+        dirty || scrolling || was_away != self.chat.away
     }
 }
 

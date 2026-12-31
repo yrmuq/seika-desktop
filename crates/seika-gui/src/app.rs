@@ -542,6 +542,7 @@ pub struct SeikaApp {
     pub(crate) video_tiles: HashMap<String, RenderedVideoTile>,
     pub(crate) rich: crate::rich::Rich,
     pub(crate) previews: crate::preview::Previews,
+    hidden_cleanup: Option<gpui::Task<()>>,
     pub(crate) retired_images: Vec<Arc<RenderImage>>,
 
     // Screen share picker & async capture state
@@ -599,10 +600,15 @@ impl SeikaApp {
         window.focus(&focus_handle, cx);
         cx.observe_window_activation(window, |app, window, cx| {
             app.main_window_active = window.is_window_active();
+            app.schedule_hidden_cleanup(window, cx);
             if !app.main_window_active {
                 app.finish_sidebar_drag();
             }
             cx.notify();
+        })
+        .detach();
+        cx.observe_window_visibility(window, |app, _, window, cx| {
+            app.schedule_hidden_cleanup(window, cx);
         })
         .detach();
         cx.observe_window_appearance(window, |app, window, cx| {
@@ -896,6 +902,7 @@ impl SeikaApp {
             video_tiles: HashMap::new(),
             rich: Default::default(),
             previews: Default::default(),
+            hidden_cleanup: None,
             retired_images: Vec::new(),
             screen_share_mode: ScreenShareMode::Screen,
             screen_share_audio: true,
@@ -917,6 +924,40 @@ impl SeikaApp {
             ConfigState::Normal => None,
             ConfigState::Recovered => Some(format!("[SEIKA-DESK-5016] {}", self.i18n.t(472))),
             ConfigState::Blocked => Some(format!("[SEIKA-DESK-5001] {}", self.i18n.t(474))),
+        }
+    }
+
+    fn schedule_hidden_cleanup(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // Some Wayland compositors report focus loss without reporting suspension.
+        if window.is_visible() && window.is_window_active() {
+            self.hidden_cleanup = None;
+        } else if self.hidden_cleanup.is_none() {
+            self.hidden_cleanup = Some(cx.spawn_in(window, async move |owner, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let Ok(images) = owner.read_with(cx, |app, _| app.previews.cold_textures()) else {
+                    return;
+                };
+                // Yield between small batches so restoring the window can cancel the rest.
+                for batch in images.chunks(4) {
+                    let result = cx.update(|window, _| {
+                        if window.is_visible() && window.is_window_active() {
+                            return false;
+                        }
+                        for image in batch {
+                            let _ = window.drop_image(image.clone());
+                        }
+                        true
+                    });
+                    if !matches!(result, Ok(true)) {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(8))
+                        .await;
+                }
+            }));
         }
     }
 
@@ -3258,7 +3299,8 @@ impl SeikaApp {
     pub(crate) fn start_sidebar_drag(&mut self, x: Pixels) {
         let scroll = &self.messages_scroll_handle;
         let top = (scroll.max_offset().y + scroll.offset().y > px(3.))
-            .then(|| scroll.logical_scroll_top());
+            .then(|| self.chat.feed.borrow().top(scroll))
+            .flatten();
         self.sidebar_drag = Some(SidebarDrag {
             grip: x - px(self.sidebar_width),
             top,
@@ -3267,14 +3309,8 @@ impl SeikaApp {
     }
 
     fn finish_sidebar_drag(&mut self) {
-        let Some(drag) = self.sidebar_drag.take() else {
+        if self.sidebar_drag.take().is_none() {
             return;
-        };
-        if let Some((_, offset)) = drag.top {
-            let scroll = &self.messages_scroll_handle;
-            let y = scroll.offset().y + offset;
-            scroll.set_offset(point(px(0.), y));
-            self.chat.last_position = Some(y);
         }
         let _ = self.config.save();
     }
@@ -5809,6 +5845,7 @@ impl Render for SeikaApp {
             let _ = window.drop_image(old);
         }
 
+        self.previews.begin_frame();
         self.surface(window, false, cx)
     }
 }

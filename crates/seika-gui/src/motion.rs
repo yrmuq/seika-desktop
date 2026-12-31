@@ -94,6 +94,7 @@ pub(crate) struct ScrollPhysics {
     pub bounce: Spring,
     pub scroll: Spring,
     scroll_active: bool,
+    fraction: f32,
     scroll_stiffness: f32,
     scroll_damping: f32,
 }
@@ -105,6 +106,7 @@ impl ScrollPhysics {
 
     pub fn snap_to(&mut self, y: f32) {
         self.scroll.snap(y);
+        self.fraction = 0.;
         self.scroll_active = false;
     }
 
@@ -115,7 +117,7 @@ impl ScrollPhysics {
     pub fn on_wheel_values(&mut self, delta_y: f32, is_lines: bool, cur_y: f32, max_y: f32) {
         let max = max_y.max(0.0);
         if !self.scroll_active {
-            self.scroll.snap(cur_y.clamp(-max, 0.0));
+            self.snap_to(cur_y.clamp(-max, 0.0));
         }
         let step = if is_lines { delta_y * 1.5 } else { delta_y };
         let raw_target = self.scroll.target + step;
@@ -173,13 +175,30 @@ impl ScrollPhysics {
             } else {
                 32.5
             };
-            let moved = self.scroll.step_px(dt, st, dp);
-            self.scroll.value = self.scroll.value.clamp(-max, 0.0);
-            self.scroll_active = self.scroll.active_px();
+            // Integrate near zero so a subpixel step is not lost far down a long history.
+            let mut relative = Spring {
+                value: (self.scroll.value - self.scroll.target) + self.fraction,
+                target: 0.,
+                velocity: self.scroll.velocity,
+            };
+            let moved = relative.step_px(dt, st, dp);
+            let y = self.scroll.target + relative.value;
+            self.scroll.value = y.clamp(-max, 0.);
+            self.scroll.velocity = relative.velocity;
+            self.fraction = relative.value - (y - self.scroll.target);
+            self.scroll_active = relative.active_px();
             next_scroll = Some(self.scroll.value);
             changed |= moved;
         }
         (changed, next_scroll)
+    }
+
+    // Keep velocity and remaining distance when a row above the viewport changes height.
+    fn rebase(&mut self, y: f32) {
+        if self.scroll_active {
+            self.scroll.target += y - self.scroll.value;
+            self.scroll.value = y;
+        }
     }
 
     pub fn tick_handle(&mut self, dt: f32, handle: &ScrollHandle) -> bool {
@@ -616,6 +635,8 @@ impl FoldUi {
         changed |= self.search_h.step(dt, 320.0, 36.0);
         changed |= self.msg_search_reveal.step(dt, 320.0, 36.0);
         changed |= self.sidebar_bounce.tick_handle(dt, &self.sidebar_scroll);
+        self.messages_bounce
+            .rebase(messages_scroll.offset().y.into());
         changed |= self.messages_bounce.tick_handle(dt, messages_scroll);
         changed |= self.settings_bounce.tick_handle(dt, &self.settings_scroll);
         changed |= self
@@ -795,6 +816,22 @@ mod tests {
         ph.on_wheel_values(-800.0, true, last, 500.0);
         assert_eq!(ph.scroll.target, -500.0);
         assert!(ph.bounce.velocity < 0.0);
+    }
+
+    #[test]
+    fn long_scroll_settles_even_after_history_moves_the_viewport() {
+        let mut ph = ScrollPhysics::default();
+        ph.on_wheel_values(126., false, -660_000., 700_000.);
+        ph.tick_values(0.008, 700_000.);
+        let velocity = ph.scroll.velocity;
+        ph.rebase(ph.scroll.value - 6600.);
+        assert_eq!(ph.scroll.velocity, velocity);
+        assert_eq!(ph.scroll.target, -666_474.);
+        for _ in 0..180 {
+            ph.tick_values(0.008, 706_600.);
+        }
+        assert!(!ph.active());
+        assert_eq!(ph.scroll.value, -666_474.);
     }
 
     #[test]

@@ -89,9 +89,7 @@ macro_rules! chat_icon {
     };
 }
 
-#[path = "feed.rs"]
-mod feed;
-use feed::ReadingPosition;
+use crate::feed::ReadingPosition;
 
 #[path = "appearance.rs"]
 mod appearance;
@@ -3191,7 +3189,7 @@ impl SeikaApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .py(px(10.0))
+            .py(px(crate::feed::PADDING))
             .flex()
             .flex_col()
             .items_center()
@@ -3238,61 +3236,47 @@ impl SeikaApp {
             .min(available * 0.86)
             .clamp(0., 620.);
         self.chat.rows.borrow_mut().clear();
-        let position = if let Some(drag) = self.sidebar_drag {
-            if let Some((row, offset)) = drag.top {
-                handle.scroll_to_top_of_item(row);
-                feed = feed.mt(offset);
-            } else {
-                handle.scroll_to_bottom();
-            }
-            None
-        } else if msg_query.is_empty()
-            && !self.chat.animating
-            && !self.fold.messages_bounce.active()
-        {
-            if let Some(anchor) = self.reading_position() {
-                Some(ReadingPosition::new(anchor))
-            } else {
-                handle.scroll_to_bottom();
-                None
-            }
-        } else {
-            None
-        };
         let results = self.chat.matches(&self.messages, msg_query);
         let total = results
             .as_ref()
             .map_or(self.messages.len(), |rows| rows.len());
-        let measured =
-            (total > 0 && scroll.children_count() == total && scroll.bounds().size.height > px(0.))
-                .then(|| (scroll.top_item(), scroll.bottom_item()));
-        let focus = if let Some(drag) = self.sidebar_drag {
-            Some(drag.top.map_or(total, |(row, _)| row))
-        } else if results.is_none() && !self.chat.animating && !self.fold.messages_bounce.active() {
-            Some(
-                self.reading_position()
-                    .map_or(total.saturating_sub(1), |(row, _)| row),
-            )
+        let mut layout = self.chat.feed.borrow_mut();
+        let follow = results.is_none()
+            && !self.chat.animating
+            && (self.chat.restore
+                || !self.fold.messages_bounce.active()
+                || !layout.ready(scroll, total));
+        let anchor = if let Some(drag) = self.sidebar_drag {
+            drag.top
+        } else if follow {
+            self.reading_position()
         } else {
-            None
+            layout
+                .ready(scroll, total)
+                .then(|| layout.top(scroll))
+                .flatten()
         };
-        let visible = feed::rendered_rows(total, measured, focus, self.window_height);
-        for row_index in 0..total {
-            let index = results.as_ref().map_or(row_index, |rows| rows[row_index]);
-            let msg = &self.messages[index];
-            if !visible.contains(&row_index) {
-                if row_index + 1 == visible.start {
-                    previous_day = Some(msg.created_at.with_timezone(&Local).date_naive());
-                }
-                let height = measured
-                    .and_then(|_| scroll.bounds_for_item(row_index))
-                    .map_or(px(66.), |bounds| bounds.size.height);
-                feed = feed.child(div().flex_shrink_0().h(height));
-                continue;
-            }
+        let bottom = anchor.is_none() && (self.sidebar_drag.is_some() || follow);
+        if bottom {
+            handle.scroll_to_bottom();
+        }
+        let focus = if bottom {
+            Some(total.saturating_sub(1))
+        } else {
+            anchor.map(|(i, _)| i)
+        };
+        let visible = layout.slice(scroll, total, focus, self.window_height, !blur);
+        drop(layout);
+        let position = anchor.map(ReadingPosition::new);
+        let message = |row: usize| &self.messages[results.as_ref().map_or(row, |rows| rows[row])];
+        if let Some(prev) = visible.rows.start.checked_sub(1) {
+            previous_day = Some(message(prev).created_at.with_timezone(&Local).date_naive());
+        }
+        feed = feed.child(div().flex_shrink_0().h(visible.above));
+        for row_index in visible.rows {
+            let msg = message(row_index);
             let local = msg.created_at.with_timezone(&Local);
             let day = local.date_naive();
-            // The scroll handle must keep one child per message, including on day boundaries.
             let row = div()
                 .w_full()
                 .max_w(px(FEED_WIDTH))
@@ -3355,7 +3339,7 @@ impl SeikaApp {
                 }
                 feed = feed.child(ReadingPosition::row(
                     position.as_ref(),
-                    index,
+                    row_index,
                     row.child(
                         div().w_full().flex().justify_center().child(
                             div()
@@ -3896,10 +3880,11 @@ impl SeikaApp {
                 ));
             feed = feed.child(ReadingPosition::row(
                 position.as_ref(),
-                index,
+                row_index,
                 row.child(message),
             ));
         }
+        feed = feed.child(div().flex_shrink_0().h(visible.below));
 
         div()
             .flex_1()
@@ -3945,8 +3930,16 @@ impl SeikaApp {
                         ),
                 )
             })
-            .when_some(position, |view, pos| view.child(pos.before_feed(handle)))
-            .child(feed)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .when_some(position, |view, pos| view.child(pos.before_feed(handle)))
+                    .child(feed),
+            )
             .when(previous_day.is_none() && !msg_query.is_empty(), |view| {
                 view.child(
                     div()
