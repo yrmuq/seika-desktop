@@ -1245,45 +1245,59 @@ impl SeikaApp {
             && self.selected_chat_id != Some(call.chat_id)
         {
             let call_chat_id = call.chat_id;
+            let button = |id: &'static str, label, fill| {
+                div()
+                    .id(id)
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(fill)
+                    .text_color(on_fill(fill))
+                    .text_size(px(pal.metrics.get(Metric::SmallButton)))
+                    .text_center()
+                    .cursor_pointer()
+                    .hover(|style| style.opacity(0.9))
+                    .child(self.i18n.t(label).to_owned())
+            };
+            let actions = div()
+                .flex()
+                .min_w_0()
+                .gap(px(8.))
+                .child(
+                    button("btn-return-call", 481, pal.surface).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.select_chat(call_chat_id);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    button("btn-bar-hangup", 21, pal.danger).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.leave_active_call();
+                            cx.notify();
+                        },
+                    )),
+                );
             container = container.child(
                 div()
-                    .px(px(16.0))
-                    .py(px(8.0))
+                    .flex_shrink_0()
+                    .px(px(16.))
+                    .py(px(8.))
                     .bg(pal.accent)
                     .text_color(pal.accent_text)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
                         div()
-                            .id("btn-return-call")
-                            .cursor_pointer()
                             .text_size(px(pal.metrics.get(Metric::Bar)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_chat(call_chat_id);
-                                cx.notify();
-                            }))
-                            .child(format!(
-                                "● {} ({})",
-                                self.call_snapshot.room_name, self.call_snapshot.status_text
-                            )),
+                            .child(self.i18n.t(480).to_owned()),
                     )
-                    .child(
-                        div()
-                            .id("btn-bar-hangup")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(pal.danger)
-                            .text_color(on_fill(pal.danger))
-                            .text_size(px(pal.metrics.get(Metric::SmallButton)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.leave_active_call();
-                                cx.notify();
-                            }))
-                            .child(self.i18n.t(21).to_string()),
-                    ),
+                    .child(actions),
             );
         }
 
