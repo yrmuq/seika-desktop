@@ -4383,6 +4383,7 @@ impl SeikaApp {
                 .child(body)
                 .into_any_element()
         };
+        let settings_radius = px(20.);
         let card = div()
             .id("modal-card")
             .relative()
@@ -4390,7 +4391,7 @@ impl SeikaApp {
             .opacity(reveal)
             .when(settings, |d| {
                 let fraction = gpui::relative(scale);
-                d.w(fraction).h(fraction).rounded(px(20.))
+                d.w(fraction).h(fraction).rounded(settings_radius)
             })
             .when(!settings, |d| {
                 d.w(card_width * scale)
@@ -4461,6 +4462,14 @@ impl SeikaApp {
             reveal
         };
         let mut backdrop = div()
+            .when(settings, |d| {
+                let input = self.prefs.input.clone();
+                d.on_children_prepainted(move |children, window, _| {
+                    if let Some(card) = children.first() {
+                        input.fit(window, *card, settings_radius, px(0.));
+                    }
+                })
+            })
             .id(if settings {
                 "settings-backdrop"
             } else {

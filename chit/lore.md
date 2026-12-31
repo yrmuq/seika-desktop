@@ -2,6 +2,7 @@
 
 ## Required Behavior
 
+- Pass clicks through shadows and transparent corners of floating windows. Only the main window keeps a narrow outer resize area. Follow the visible frame during animations and restore full input when the frame disappears.
 - Use compact window buttons, a thin outline and the same corner radius for all three windows. Show the app icon, name and dividing line only on the main window. Keep the system titles for window rules. Keep the system frame when the window manager requires it, and hide the custom frame in system fullscreen. Reserve space for a soft shadow on free-standing windows with client decorations. Leave tiled and maximized edges flush. Keep the floating settings window independent.
 - Isolate development shortcuts, settings, caches and sessions under io.github.yrmuq.Seika.Dev. Keep stable data in place.
 - Use one launcher ID and icon per build so KDE groups all its windows. Keep distinct window titles for individual rules and keep Settings and Add Account floating.

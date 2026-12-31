@@ -14,6 +14,7 @@ pub(crate) struct Preferences {
     pub drag: Option<Point<Pixels>>,
     pub repeat: Option<Repeat>,
     pub popup: PopupMotion,
+    pub input: Rc<window_input::WindowInput>,
     pub color_motion: PopupMotion,
     pub(super) adding: Option<Box<accounts::AddingAccount>>,
 }

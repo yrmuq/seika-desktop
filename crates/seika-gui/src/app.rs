@@ -287,6 +287,8 @@ pub(crate) mod motion;
 mod preferences;
 #[path = "titlebar.rs"]
 pub(crate) mod titlebar;
+#[path = "window_input.rs"]
+mod window_input;
 type Completion = Box<dyn FnOnce(&mut SeikaApp) + Send>;
 
 #[derive(Clone, Copy)]
