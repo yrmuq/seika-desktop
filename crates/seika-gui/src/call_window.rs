@@ -1,7 +1,7 @@
 use super::*;
 use crate::workspace::render_avatar_circle;
 use gpui::{WeakEntity, WindowBounds, WindowOptions};
-use seika_media::rtc::CallParticipantInfo;
+use seika_media::rtc::{CallParticipantInfo, VoiceLevel};
 
 pub(crate) const BUTTON: f32 = 30.;
 pub(crate) const TOOLBAR: f32 = BUTTON + 6.;
@@ -47,29 +47,76 @@ fn elapsed(seconds: u64) -> String {
     }
 }
 
-fn current_speaker<'a>(previous: Option<&str>, snap: &'a CallSnapshot) -> Option<&'a str> {
+fn current_speaker<'a>(
+    previous: Option<&str>,
+    snap: &'a CallSnapshot,
+) -> Option<(&'a str, Option<VoiceLevel>)> {
     let speaking = |p: &&CallParticipantInfo| p.is_speaking && !p.mic_muted;
-    let local = snap.local_speaking && snap.mic_enabled;
-    if local && previous == Some("local") {
-        return Some("local");
+    let local =
+        (snap.local_speaking && snap.mic_enabled).then_some(("local", snap.local_voice_level));
+    if local.is_some() && previous == Some("local") {
+        return local;
     }
     let mut peers = snap.participants.iter().filter(speaking);
     peers
         .clone()
         .find(|p| Some(p.identity.as_str()) == previous)
         .or_else(|| peers.next())
-        .map(|p| p.identity.as_str())
-        .or(local.then_some("local"))
+        .map(|p| (p.identity.as_str(), p.voice_level))
+        .or(local)
 }
 
-impl SeikaApp {
-    pub(super) fn update_speaker(&mut self, snap: &CallSnapshot) {
-        let next = current_speaker(self.phone.speaker.as_deref(), snap);
-        if next != self.phone.speaker.as_deref() {
-            self.phone.speaker = next.map(str::to_owned);
+#[derive(Default)]
+pub(super) struct VoiceWave {
+    levels: [f32; 4],
+    last: Option<Instant>,
+}
+
+impl VoiceWave {
+    fn update(&mut self, sample: Option<VoiceLevel>, now: Instant) {
+        let dt = self
+            .last
+            .replace(now)
+            .map_or(0.016, |last| now.duration_since(last).as_secs_f32());
+        let target = sample
+            .filter(|s| now.duration_since(s.measured) < Duration::from_millis(100))
+            .map_or(0., |s| ((s.rms - 0.01) / 0.34).clamp(0., 1.).sqrt());
+        // Outer pairs respond a little later than the centre. All four follow the same voice.
+        for (i, level) in self.levels.iter_mut().enumerate() {
+            let time = if target > *level { 0.020 } else { 0.070 } + i as f32 * 0.010;
+            *level += (target - *level) * (1. - (-dt / time).exp());
         }
     }
 
+    fn heights(&self) -> [f32; 7] {
+        let [centre, inner, middle, outer] = self.levels;
+        [
+            outer * 4.,
+            middle * 7.,
+            inner * 10.,
+            centre * 12.,
+            inner * 10.,
+            middle * 7.,
+            outer * 4.,
+        ]
+        .map(|h| 3. + h)
+    }
+}
+
+impl CallUi {
+    pub(super) fn update_speaker(&mut self, snap: &CallSnapshot) {
+        let (next, level) = current_speaker(self.speaker.as_deref(), snap).unzip();
+        if next != self.speaker.as_deref() {
+            self.speaker = next.map(str::to_owned);
+            self.wave = VoiceWave::default();
+        }
+        if let Some(sample) = level {
+            self.wave.update(sample, Instant::now());
+        }
+    }
+}
+
+impl SeikaApp {
     // The local stream settings occupy a separate row below the button group.
     pub(crate) fn panel_presets_height(&self) -> f32 {
         if self.call_snapshot.screen_sharing {
@@ -372,16 +419,14 @@ impl SeikaApp {
                             .line_height(px(15.))
                             .text_color(pal.muted)
                             .child(div().flex().items_center().gap(px(2.)).children(
-                                [5., 10., 13., 7.].map(|h| {
-                                    div()
-                                        .rounded_full()
-                                        .w(px(2.))
-                                        .h(px(if speaker.is_some() { h } else { 3. }))
-                                        .bg(if speaker.is_some() {
+                                self.phone.wave.heights().map(|h| {
+                                    div().rounded_full().w(px(2.)).h(px(h)).bg(
+                                        if speaker.is_some() {
                                             pal.success
                                         } else {
                                             pal.muted
-                                        })
+                                        },
+                                    )
                                 }),
                             ))
                             .child(elapsed(seconds)),
@@ -419,6 +464,9 @@ impl Render for CallWindow {
                     .child(slider)
                     .into_any_element()
             } else {
+                if app.phone.speaker.is_some() {
+                    window.request_animation_frame();
+                }
                 app.speaker_header(chat, pal, client).into_any_element()
             };
             let panel = div()
@@ -506,6 +554,28 @@ mod tests {
         assert_eq!(panel_content(6, 320., presets), size(px(320.), px(140.)));
     }
 
+    #[test]
+    fn wave_tracks_loudness_symmetrically_and_releases_stale_audio() {
+        let mut wave = VoiceWave::default();
+        let now = Instant::now();
+        assert_eq!(wave.heights(), [3.; 7]);
+        let sample = |rms| Some(VoiceLevel { measured: now, rms });
+        wave.update(sample(0.04), now);
+        let quiet = wave.heights();
+        wave.update(sample(0.32), now + Duration::from_millis(48));
+        let loud = wave.heights();
+        for i in 0..4 {
+            assert_eq!(loud[i], loud[6 - i]);
+            assert!(loud[i] > quiet[i] && loud[i] <= 15.);
+        }
+        assert!(loud[..4].windows(2).all(|pair| pair[0] < pair[1]));
+        wave.update(sample(0.), now + Duration::from_millis(64));
+        let fading = wave.heights()[3];
+        assert!(fading > quiet[3] && fading < loud[3]);
+        wave.update(sample(0.32), now + Duration::from_secs(1));
+        assert!(wave.heights().iter().all(|&h| h < 3.01));
+    }
+
     fn ongoing_call() -> CallSnapshot {
         CallSnapshot {
             connected: true,
@@ -518,6 +588,7 @@ mod tests {
                     has_screen: false,
                     mic_muted: false,
                     is_speaking: true,
+                    voice_level: None,
                     output_muted: false,
                 })
                 .into(),
@@ -528,14 +599,34 @@ mod tests {
     #[test]
     fn keeps_an_active_speaker_and_skips_muted_participants() {
         let mut call = ongoing_call();
-        assert_eq!(current_speaker(Some("b"), &call), Some("b"));
+        let mut phone = CallUi {
+            speaker: Some("b".into()),
+            ..Default::default()
+        };
+        call.participants[1].voice_level = Some(VoiceLevel {
+            measured: Instant::now(),
+            rms: 0.3,
+        });
+        phone.update_speaker(&call);
+        assert_eq!(phone.speaker.as_deref(), Some("b"));
+        assert!(phone.wave.heights()[3] > 3.);
         call.participants[1].mic_muted = true;
-        assert_eq!(current_speaker(Some("b"), &call), Some("a"));
+        phone.update_speaker(&call);
+        assert_eq!(phone.speaker.as_deref(), Some("a"));
+        assert_eq!(phone.wave.heights(), [3.; 7]);
         call.participants[0].is_speaking = false;
         call.local_speaking = true;
-        assert_eq!(current_speaker(Some("a"), &call), Some("local"));
+        call.local_voice_level = Some(VoiceLevel {
+            measured: Instant::now(),
+            rms: 0.2,
+        });
+        phone.update_speaker(&call);
+        assert_eq!(phone.speaker.as_deref(), Some("local"));
+        assert!(phone.wave.heights()[3] > 3.);
         call.mic_enabled = false;
-        assert_eq!(current_speaker(Some("local"), &call), None);
+        phone.update_speaker(&call);
+        assert_eq!(phone.speaker, None);
+        assert_eq!(phone.wave.heights(), [3.; 7]);
     }
 
     #[test]

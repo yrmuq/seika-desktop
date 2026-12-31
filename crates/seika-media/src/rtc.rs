@@ -169,6 +169,48 @@ impl VideoTileFrame {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceLevel {
+    pub measured: std::time::Instant,
+    pub rms: f32,
+}
+
+#[cfg(any(feature = "livekit-rtc", test))]
+fn mic_rms(samples: &[i16]) -> f32 {
+    let sum: f32 = samples
+        .iter()
+        .map(|&s| {
+            let v = f32::from(s) / 32768.;
+            v * v
+        })
+        .sum();
+    (sum / samples.len().max(1) as f32).sqrt()
+}
+
+// Keep brief syllables between UI updates without locking the snapshot for every packet.
+#[cfg(any(feature = "livekit-rtc", test))]
+#[derive(Default)]
+struct VoiceMeter {
+    peak: f32,
+    frames: u8,
+}
+
+#[cfg(any(feature = "livekit-rtc", test))]
+impl VoiceMeter {
+    fn sample(&mut self, rms: f32, started: bool) -> Option<VoiceLevel> {
+        self.peak = if started { rms } else { self.peak.max(rms) };
+        self.frames += 1;
+        if !started && self.frames < 3 {
+            return None;
+        }
+        let rms = std::mem::take(self).peak;
+        Some(VoiceLevel {
+            measured: std::time::Instant::now(),
+            rms,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CallParticipantInfo {
     pub identity: String,
@@ -177,6 +219,7 @@ pub struct CallParticipantInfo {
     pub has_video: bool,
     pub has_screen: bool,
     pub is_speaking: bool,
+    pub voice_level: Option<VoiceLevel>,
     pub mic_muted: bool,
     pub output_muted: bool,
 }
@@ -195,6 +238,7 @@ pub struct CallSnapshot {
     pub active_preset: ScreenQualityPreset,
     pub active_fps: u32,
     pub local_speaking: bool,
+    pub local_voice_level: Option<VoiceLevel>,
     pub hidden_screen_senders: Vec<String>,
     pub remote_stop_screen_requested: bool,
     pub status_text: String,
@@ -216,6 +260,7 @@ impl Default for CallSnapshot {
             active_preset: ScreenQualityPreset::High,
             active_fps: 120,
             local_speaking: false,
+            local_voice_level: None,
             hidden_screen_senders: Vec::new(),
             remote_stop_screen_requested: false,
             status_text: "Idle".to_string(),
@@ -236,6 +281,19 @@ pub enum CallConnectError {
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn voice_meter_preserves_brief_peaks_and_resets_on_start() {
+        assert_eq!(mic_rms(&[0; 960]), 0.);
+        assert_eq!(mic_rms(&[-16384, 16384]), 0.5);
+        let mut meter = VoiceMeter::default();
+        assert_eq!(meter.sample(0.1, true).unwrap().rms, 0.1);
+        assert!(meter.sample(0.4, false).is_none());
+        assert!(meter.sample(0.2, false).is_none());
+        assert_eq!(meter.sample(0.0, false).unwrap().rms, 0.4);
+        assert!(meter.sample(0.8, false).is_none());
+        assert_eq!(meter.sample(0.1, true).unwrap().rms, 0.1);
+    }
 
     #[test]
     fn audio_selection_never_broadens_without_consent() {
@@ -778,6 +836,7 @@ mod live {
                 active_preset: initial_preset,
                 active_fps: initial_fps,
                 local_speaking: false,
+                local_voice_level: None,
                 hidden_screen_senders: Vec::new(),
                 remote_stop_screen_requested: false,
                 status_text: "Connected".to_string(),
@@ -858,6 +917,7 @@ mod live {
                                     has_video: false,
                                     has_screen: false,
                                     is_speaking: false,
+                                    voice_level: None,
                                     mic_muted: false,
                                     output_muted: false,
                                 });
@@ -971,6 +1031,7 @@ mod live {
                                                 has_video: false,
                                                 has_screen: false,
                                                 is_speaking: false,
+                                                voice_level: None,
                                                 mic_muted: false,
                                                 output_muted: false,
                                             });
@@ -992,25 +1053,25 @@ mod live {
                                     let join_handle = tokio::spawn(async move {
                                         let mut speak_hold: u8 = 0;
                                         let mut was_speaking = false;
+                                        let mut meter = super::VoiceMeter::default();
                                         while let Some(frame) = stream.next().await {
                                             if stop_flag.load(Ordering::Relaxed) {
                                                 break;
                                             }
                                             if is_mic_track && !frame.data.is_empty() {
-                                                let mut sum_sq = 0.0f32;
-                                                for &s in frame.data.iter() {
-                                                    let v = f32::from(s) / 32768.0;
-                                                    sum_sq += v * v;
-                                                }
-                                                let rms =
-                                                    (sum_sq / (frame.data.len() as f32)).sqrt();
+                                                let rms = super::mic_rms(&frame.data);
                                                 if rms > 0.016 {
                                                     speak_hold = 25;
                                                 } else {
                                                     speak_hold = speak_hold.saturating_sub(1);
                                                 }
                                                 let speaking = speak_hold > 0;
-                                                if speaking != was_speaking {
+                                                let level = if speaking {
+                                                    meter.sample(rms, !was_speaking)
+                                                } else {
+                                                    None
+                                                };
+                                                if speaking != was_speaking || level.is_some() {
                                                     was_speaking = speaking;
                                                     if let Ok(mut s) = snap_ref.lock()
                                                         && let Some(entry) = s
@@ -1019,6 +1080,7 @@ mod live {
                                                             .find(|x| x.identity == pid_for_task)
                                                     {
                                                         entry.is_speaking = speaking;
+                                                        entry.voice_level = level;
                                                     }
                                                 }
                                             }
@@ -1042,6 +1104,7 @@ mod live {
                                                 .find(|x| x.identity == pid_for_task)
                                         {
                                             entry.is_speaking = false;
+                                            entry.voice_level = None;
                                         }
                                         if let Ok(mut map) = mixer.lock() {
                                             map.remove(&key_for_task);
@@ -1076,6 +1139,7 @@ mod live {
                                                 has_video: !is_screen,
                                                 has_screen: is_screen,
                                                 is_speaking: false,
+                                                voice_level: None,
                                                 mic_muted: false,
                                                 output_muted: false,
                                             });
@@ -1206,6 +1270,7 @@ mod live {
                                     TrackSource::Microphone => {
                                         entry.has_audio = false;
                                         entry.is_speaking = false;
+                                        entry.voice_level = None;
                                     }
                                     _ => {}
                                 }
@@ -1241,6 +1306,7 @@ mod live {
                         has_video: false,
                         has_screen: false,
                         is_speaking: false,
+                        voice_level: None,
                         mic_muted: false,
                         output_muted: false,
                     });
@@ -2235,6 +2301,7 @@ mod live {
         let task = tokio::spawn(async move {
             let samples_per_channel = AUDIO_SAMPLE_RATE / 100;
             let mut last_speak = false;
+            let mut meter = super::VoiceMeter::default();
             while let Some(mut pcm) = rx.recv().await {
                 if task_stop.load(Ordering::Relaxed) {
                     break;
@@ -2244,10 +2311,16 @@ mod live {
                     pcm.fill(0);
                 }
                 let cur_speak = unmuted && task_speak.load(Ordering::Relaxed);
-                if cur_speak != last_speak {
+                let level = if cur_speak {
+                    meter.sample(super::mic_rms(&pcm), !last_speak)
+                } else {
+                    None
+                };
+                if cur_speak != last_speak || level.is_some() {
                     last_speak = cur_speak;
                     if let Ok(mut s) = snapshot.lock() {
                         s.local_speaking = cur_speak;
+                        s.local_voice_level = level;
                     }
                 }
                 let frame = AudioFrame {
@@ -2260,6 +2333,7 @@ mod live {
             }
             if let Ok(mut s) = snapshot.lock() {
                 s.local_speaking = false;
+                s.local_voice_level = None;
             }
         });
 

@@ -263,6 +263,7 @@ pub(crate) struct CallUi {
     pub joined: Option<Instant>,
     pub panel_focused: bool,
     pub speaker: Option<String>,
+    wave: call_window::VoiceWave,
     pub voice_before_mute: Option<u16>,
     pub streams_before_mute: HashMap<String, u16>,
     pub pending: Option<Uuid>,
@@ -1441,7 +1442,7 @@ impl SeikaApp {
             if started {
                 sound_cues::play(Cue::Share);
             }
-            self.update_speaker(&snap);
+            self.phone.update_speaker(&snap);
             if snap.participants.len() > self.call_snapshot.participants.len() {
                 sound_cues::play(Cue::Joined);
             }
