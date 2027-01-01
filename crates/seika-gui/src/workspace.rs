@@ -3228,11 +3228,6 @@ impl SeikaApp {
         }
 
         let msg_query = self.fold.message_search.trim();
-        let bounce_y = self.fold.messages_bounce.bounce.value;
-        if bounce_y.abs() > 0.1 {
-            feed = feed.top(px(bounce_y));
-        }
-
         let today = Local::now().date_naive();
         let mut previous_day = None;
         let side = pal.metrics.get(Metric::MessageAvatar);
@@ -3940,16 +3935,12 @@ impl SeikaApp {
                         ),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .when_some(position, |view, pos| view.child(pos.before_feed(handle)))
-                    .child(feed),
-            )
+            .child(crate::feed::viewport(
+                feed,
+                position,
+                handle,
+                self.fold.messages_bounce.offset(),
+            ))
             .when(previous_day.is_none() && !msg_query.is_empty(), |view| {
                 view.child(
                     div()
