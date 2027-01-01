@@ -1,7 +1,8 @@
 //! Keep a partially visible message at the same screen position when earlier rows change height.
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
-    LayoutId, Pixels, ScrollHandle, Styled, Window, canvas, point, px,
+    LayoutId, ParentElement, Pixels, ScrollHandle, Styled, Window, canvas, div, point, px,
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -229,6 +230,24 @@ fn rendered_rows(
     focus.saturating_sub(rows)..total.min(focus.saturating_add(rows + 1))
 }
 
+pub(super) fn viewport(
+    feed: impl IntoElement,
+    position: Option<ReadingPosition>,
+    handle: ScrollHandle,
+    bounce: f32,
+) -> impl IntoElement {
+    // Move the anchor and the rows together so bounce never becomes a scroll correction.
+    div()
+        .flex_1()
+        .min_h_0()
+        .relative()
+        .when(bounce.abs() > 0.1, |view| view.top(px(bounce)))
+        .flex()
+        .flex_col()
+        .when_some(position, |view, pos| view.child(pos.before_feed(handle)))
+        .child(feed)
+}
+
 pub(super) struct ReadingPosition {
     index: usize,
     offset: Pixels,
@@ -258,7 +277,7 @@ impl ReadingPosition {
 
     // Runs after layout but before the scrollable div clamps its offset and paints its children.
     // Using the previous frame's row heights here would expose one wrong frame per loaded image.
-    pub fn before_feed(self, handle: ScrollHandle) -> impl IntoElement {
+    fn before_feed(self, handle: ScrollHandle) -> impl IntoElement {
         canvas(
             move |viewport, window, _| {
                 if let Some(id) = self.layout.get() {
@@ -331,6 +350,64 @@ impl Element for TrackedRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overscroll_moves_the_view_without_changing_the_reading_position() {
+        use gpui::{AppContext, Context, InteractiveElement, Render, StatefulInteractiveElement};
+
+        struct Feed(ScrollHandle, Rc<Cell<f32>>);
+        impl Render for Feed {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let position = ReadingPosition::new(self.0.logical_scroll_top());
+                let row =
+                    ReadingPosition::row(Some(&position), 0, div().h(px(400.)).flex_shrink_0());
+                let feed = div()
+                    .id("messages")
+                    .track_scroll(&self.0)
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .child(row);
+                div().h(px(100.)).flex().flex_col().child(viewport(
+                    feed,
+                    Some(position),
+                    self.0.clone(),
+                    self.1.get(),
+                ))
+            }
+        }
+
+        gpui_platform::headless().run(|cx| {
+            let handle = ScrollHandle::new();
+            let bounce = Rc::new(Cell::new(0.));
+            let view = Feed(handle.clone(), bounce.clone());
+            let window = cx.open_window(Default::default(), |_, cx| cx.new(|_| view));
+            cx.spawn(async move |cx| {
+                let window = window.await.unwrap();
+                cx.update_window(window.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    assert_eq!(handle.max_offset().y, px(300.));
+                    let top = handle.bounds().top();
+                    for (y, shift) in [(-300., -6.), (0., 6.), (-135., -3.)] {
+                        handle.set_offset(point(px(0.), px(y)));
+                        for dy in [shift, shift / 2., 0.] {
+                            bounce.set(dy);
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                            // GPUI rounds the visual displacement to the nearest screen pixel.
+                            assert!((handle.bounds().top() - top - px(dy)).abs() <= px(0.5));
+                            assert_eq!(handle.offset().y, px(y));
+                        }
+                    }
+                    cx.quit();
+                })
+                .unwrap();
+            })
+            .detach();
+        });
+    }
 
     #[test]
     fn spacer_heights_follow_measured_rows_and_page_boundaries() {
