@@ -1,5 +1,14 @@
+use seika_core::models::ChatSummary;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+
+pub(crate) fn unread(chats: &[ChatSummary], now: i64) -> i64 {
+    chats
+        .iter()
+        .filter(|chat| !chat.muted_at(now))
+        .map(ChatSummary::unread_total)
+        .sum()
+}
 
 type Badge = (i64, bool);
 
@@ -77,6 +86,29 @@ fn emit((clamped, urgent): Badge) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn muted_chats_only_stop_contributing_to_the_taskbar() {
+    let chat = |muted_until, unread_count, manual_unread| {
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::now_v7(), "kind":"direct", "governance_mode":"direct",
+            "muted_until": muted_until, "unread_count": unread_count, "manual_unread": manual_unread
+        }))
+        .unwrap()
+    };
+    let mut chats = [
+        chat(-1, 7, true),
+        chat(120, 3, false),
+        chat(0, 2, false),
+        chat(0, 0, true),
+    ];
+    assert_eq!(unread(&chats[..2], 119), 0);
+    assert_eq!(unread(&chats, 119), 3);
+    assert_eq!(unread(&chats, 120), 6);
+    assert_eq!(chats.iter().map(ChatSummary::unread_total).sum::<i64>(), 13);
+    chats[0].muted_until = 0;
+    assert_eq!(unread(&chats, 120), 13);
 }
 
 #[test]

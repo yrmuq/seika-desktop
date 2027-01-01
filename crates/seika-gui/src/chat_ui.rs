@@ -22,16 +22,7 @@ fn message_actions(
             actions.push(292);
         }
         actions.push(89);
-    } else if msg.sender_user_id.is_none()
-        && let (Some(bot), Some(chat)) = (msg.sender_bot_id, chat)
-        && chat.id == msg.chat_id
-        && chat.kind == "direct"
-        && chat.is_bot_dm
-        && chat
-            .bots
-            .iter()
-            .any(|b| b.bot_id == bot && b.owner_id == user)
-    {
+    } else if chat.and_then(|c| c.owned_bot_sender(msg, user)).is_some() {
         actions.push(89);
     }
     actions

@@ -48,3 +48,4 @@
 | `SEIKA-DESK-5015` | An inactive account is refreshing its session. |
 | `SEIKA-DESK-5016` | Corrupt preferences were recovered and the original file was preserved. |
 | `SEIKA-DESK-5017` | Could not associate legacy draft directories with their original servers. The files are preserved. |
+| `SEIKA-DESK-5018` | A local bot file is missing, inaccessible, not a regular document, a desktop launcher, or cannot be opened by the default application. |

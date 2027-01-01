@@ -14,6 +14,7 @@
 
 - Show one bot token on creation or rotation. A missing token prefix means the owner needs to issue a token before using webhooks.
 - Offer Delete on bot posts only in the owner's direct chat with the sending bot. Keep Edit for the user's own messages.
+- Allow local file buttons only on clicks in the owner's direct chat with the sending bot. Show the decoded path in the animated confirmation, remember approval per server, user and bot on this device and clear it at sign-out. Do not fetch local previews.
 - Native Linux GUI built on GPUI (`gpui` + `gpui_platform` with `wayland` and `x11` backends) running natively on Wayland without XWayland and natively on X11 without a Wayland compositor.
 - Accepting `--window` opens the main GPUI window titled `Seika` (or `Seika dev` for development builds) cleanly for both normal launches and headless CI checks (`shared-ci/desktop/gui.sh`).
 - Bind each saved sign-in to its server and user. Commit the new address only with a successful login. Preserve inactive accounts through temporary network failures and distinguish local sign-out from server revocation.
@@ -58,6 +59,7 @@
 
 - Keep file names intact for downloads and accessibility. Only the displayed prefix may be truncated. Use local calendar days when showing relative dates.
 - Count manual unread chats alongside unread messages in badges and sections, render a dot when `unread_count` is zero, and clear the manual marker on opening the chat.
+- Exclude muted chats from the taskbar count until notifications resume. Preserve missed calls and the in-app unread indicators.
 - Pulse empty required bot creation fields in red instead of showing an error banner.
 - Mirror the mobile foldable layout on desktop: category pill with sliding indicator in the sidebar, hidden search above categories (Ctrl+K or a sustained pull starting at the top, never one wheel event), compact message search expanding to the left of its icon in the header, two-pane layout inside the draggable floating settings window, the sidebar compose action opening a centered directory with back navigation for creating groups and bots, right-click chat context menu with labeled icons starting with Select for multi-select, and a paperclip toggling file and available group/bot options.
 - Drive desktop UI animations and smooth scrolling via an on-demand 8ms async loop (`ensure_anim_loop` + `cx.notify()`) updating `ScrollHandle::set_offset` directly within `[-max_offset, 0]` (intercepting wheel events on inner children with `cx.stop_propagation()`); lock sidebar pull-to-search per gesture until idle plus cooldown and close open search on a fresh scroll in either direction; never apply `.top()`/`.left()` offsets to children inside `overflow_y_scroll()` containers (wrap scroll containers in outer `overflow_hidden()` clip divs so `ScrollHandle::max_offset` stays exact), and place the feed before painting. Follow the bottom or the saved message and pixel offset through delayed images and rich text without overriding wheel gestures, search or explicit navigation.

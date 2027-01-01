@@ -62,6 +62,13 @@ pub enum ConfigState {
     Blocked,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileButtonGrant {
+    pub server: String,
+    pub user: uuid::Uuid,
+    pub bot: uuid::Uuid,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(skip)]
@@ -158,6 +165,8 @@ pub struct AppConfig {
     pub refresh_token: Option<String>,
     #[serde(default)]
     pub accounts: Vec<SavedAccount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_button_grants: Vec<FileButtonGrant>,
 }
 
 fn default_delay() -> u16 {
@@ -259,6 +268,7 @@ impl Default for AppConfig {
             active_user: None,
             refresh_token: None,
             accounts: vec![],
+            file_button_grants: vec![],
         }
     }
 }

@@ -297,13 +297,9 @@ impl SeikaApp {
                     app.chats.retain(|c| !ids.contains(&c.id));
                 }
                 if action == "mute"
-                    && seconds != Some(0)
-                    && app
-                        .incoming_call
-                        .as_ref()
-                        .is_some_and(|c| ids.contains(&c.chat_id))
+                    && let Some(seconds) = seconds
                 {
-                    app.dismiss_incoming_call();
+                    app.apply_mute(&ids, seconds);
                 }
                 if app.fold.selected_chats == selected {
                     app.fold.selected_chats.clear();

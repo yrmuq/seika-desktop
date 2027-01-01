@@ -37,5 +37,6 @@ scraper = { version = "0.24", default-features = false }
 ego-tree = "0.10"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 url.workspace = true
+percent-encoding = "2"
 reqwest.workspace = true
 tempfile = "3"

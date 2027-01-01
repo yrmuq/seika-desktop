@@ -86,6 +86,7 @@ pub(crate) enum ConfirmAction {
     SignOut,
     DeleteBot,
     RerollBotToken,
+    OpenLocalFile(local_files::FileRequest),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +255,8 @@ mod auth_ui;
 pub(crate) mod chat;
 #[path = "composer.rs"]
 mod composer;
+#[path = "local_files.rs"]
+pub(crate) mod local_files;
 #[path = "voice.rs"]
 pub(crate) mod voice;
 #[derive(Default)]
@@ -1200,11 +1203,16 @@ impl SeikaApp {
             }
         }
         let now = chrono::Utc::now().timestamp();
+        let mut mute_expired = false;
         for chat in &mut self.chats {
             if chat.muted_until > 0 && chat.muted_until <= now {
                 chat.muted_until = 0;
+                mute_expired = true;
                 changed = true;
             }
+        }
+        if mute_expired {
+            self.sync_taskbar_badge();
         }
 
         if self.mic_test.is_some() && (self.settings_tab != SettingsTab::Sound || !self.prefs.open)
@@ -1631,16 +1639,13 @@ impl SeikaApp {
                     self.chats.retain(|c| !ids.contains(&c.id));
                 }
                 if ev.payload["action"] == "mute"
-                    && ev.payload["seconds"] != 0
-                    && self
-                        .incoming_call
-                        .as_ref()
-                        .is_some_and(|c| ids.contains(&c.chat_id))
+                    && let Some(seconds) = ev.payload["seconds"].as_i64()
                 {
-                    self.dismiss_incoming_call();
+                    self.apply_mute(&ids, seconds);
+                } else {
+                    self.sync_taskbar_badge();
                 }
                 self.refresh_chat_list();
-                self.sync_taskbar_badge();
             }
             "profile.updated" => {
                 if let (Some(session), Some(value)) =
@@ -1881,8 +1886,32 @@ impl SeikaApp {
         }
     }
 
+    pub(crate) fn apply_mute(&mut self, ids: &[Uuid], seconds: i64) {
+        let until = if seconds > 0 {
+            chrono::Utc::now().timestamp().saturating_add(seconds)
+        } else {
+            seconds
+        };
+        for chat in &mut self.chats {
+            if ids.contains(&chat.id) {
+                chat.muted_until = until;
+                self.lists.touch(chat.id);
+            }
+        }
+        if seconds != 0
+            && self
+                .incoming_call
+                .as_ref()
+                .is_some_and(|c| ids.contains(&c.chat_id))
+        {
+            self.dismiss_incoming_call();
+        } else {
+            self.sync_taskbar_badge();
+        }
+    }
+
     pub(crate) fn sync_taskbar_badge(&self) {
-        let unread_msgs: i64 = self.chats.iter().map(|c| c.unread_total()).sum();
+        let unread_msgs = crate::kde_badge::unread(&self.chats, chrono::Utc::now().timestamp());
         let total = unread_msgs + (self.missed_calls.len() as i64);
         let urgent = self.incoming_call.is_some();
         crate::kde_badge::update_taskbar_badge(total, urgent);
@@ -2674,7 +2703,10 @@ impl SeikaApp {
     }
 
     pub(crate) fn chat_unobstructed(&self) -> bool {
-        self.fold.dialog.is_none() && self.active_modal.is_none() && self.prefs.adding.is_none()
+        self.fold.dialog.is_none()
+            && self.active_modal.is_none()
+            && self.prefs.adding.is_none()
+            && self.pending_confirm.is_none()
     }
 
     fn can_auto_focus_composer(&self) -> bool {
@@ -2684,7 +2716,6 @@ impl SeikaApp {
             && self.selected_chat_id.is_some()
             && !self.search_open
             && self.menus.create.active().is_none()
-            && self.pending_confirm.is_none()
     }
 
     fn ensure_composer_focused_for_typing(&mut self) {
@@ -2702,6 +2733,14 @@ impl SeikaApp {
                 || self.fold.dialog_motion.closing())
                 && !self.prefs.focused
         {
+            cx.stop_propagation();
+            return;
+        }
+        if matches!(self.pending_confirm, Some(ConfirmAction::OpenLocalFile(_))) {
+            if event.keystroke.key == "escape" {
+                self.finish_confirmation(false);
+                cx.notify();
+            }
             cx.stop_propagation();
             return;
         }
@@ -4105,6 +4144,7 @@ impl SeikaApp {
             ConfirmAction::SignOut => self.sign_out(),
             ConfirmAction::DeleteBot => self.delete_profile_bot(),
             ConfirmAction::RerollBotToken => self.reroll_profile_bot_token(),
+            ConfirmAction::OpenLocalFile(request) => self.approve_local_file(request),
         }
     }
 
@@ -5170,6 +5210,11 @@ impl SeikaApp {
         }
     }
     fn detach(&mut self, revoke: bool) {
+        if revoke && let Some(session) = &self.session {
+            self.config.file_button_grants.retain(|grant| {
+                grant.user != session.user.id || grant.server != self.config.server_url
+            });
+        }
         self.chat.pending.clear();
         self.background_jobs.clear();
         self.pending_actions.clear();
