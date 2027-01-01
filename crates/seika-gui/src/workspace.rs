@@ -1,4 +1,5 @@
 use crate::app::hardware::Kind;
+use crate::app::local_files::ButtonTarget;
 use crate::app::motion::FoldDialog;
 #[path = "chat_ui.rs"]
 mod chat_ui;
@@ -168,7 +169,10 @@ impl SeikaApp {
 
     pub(crate) fn blur_chat(&self) -> bool {
         // Keep live video and incoming call controls current instead of freezing a call frame.
-        (self.fold.dialog.is_some() || self.active_modal.is_some() || self.settings_in_front())
+        (self.fold.dialog.is_some()
+            || self.active_modal.is_some()
+            || self.pending_confirm.is_some()
+            || self.settings_in_front())
             && self.active_call.is_none()
             && self.incoming_call.is_none()
     }
@@ -375,6 +379,8 @@ impl SeikaApp {
         }
         if let Some(modal) = self.active_modal {
             root = root.child(self.render_modal_overlay(modal, pal, cx));
+        } else if let Some(action @ ConfirmAction::OpenLocalFile(_)) = &self.pending_confirm {
+            root = root.child(self.render_confirm_overlay(action, pal, cx));
         }
 
         root
@@ -3412,8 +3418,8 @@ impl SeikaApp {
                 .buttons
                 .iter()
                 .filter_map(|b| {
-                    let target_url = crate::preview::web_url(&b.url)?;
-                    Some((b.sign.clone(), target_url.to_string()))
+                    let target = ButtonTarget::parse(&b.url, msg, chat, my_id)?;
+                    Some((b.sign.clone(), target))
                 })
                 .collect();
             let has_buttons = !valid_buttons.is_empty();
@@ -3735,7 +3741,7 @@ impl SeikaApp {
             if has_buttons {
                 stack = stack.w(px(limit.min(530.)));
                 let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(2.0));
-                let make_btn = |idx: usize, sign: String, target_str: String| {
+                let make_btn = |idx: usize, sign: String, target: ButtonTarget| {
                     div()
                         .id(SharedString::from(format!("bot-btn-{}-{idx}", msg.id)))
                         .relative()
@@ -3753,8 +3759,12 @@ impl SeikaApp {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.open_url(&target_str);
+                        .on_click(cx.listener(move |this, _, _, cx| match &target {
+                            ButtonTarget::Web(url) => cx.open_url(url),
+                            ButtonTarget::File { message, url } => {
+                                this.click_local_file(*message, url);
+                                cx.notify();
+                            }
                         }))
                         .child(div().truncate().child(sign))
                         .child(
@@ -5910,6 +5920,11 @@ impl SeikaApp {
                 self.i18n.t(102).to_string(),
                 false,
             ),
+            ConfirmAction::OpenLocalFile(_) => (
+                self.i18n.t(482).to_string(),
+                self.i18n.t(483).to_string(),
+                false,
+            ),
         };
 
         let (scale, reveal) = self.confirm_motion.frame();
@@ -5918,7 +5933,13 @@ impl SeikaApp {
             .opacity(reveal)
             .relative()
             .occlude()
-            .w(px(340. * scale))
+            .w(px(if matches!(action, ConfirmAction::OpenLocalFile(_)) {
+                420.
+            } else {
+                340.
+            } * scale))
+            .max_w(gpui::relative(0.94))
+            .max_h(gpui::relative(0.94))
             .p(px(20. * scale))
             .rounded(px(14.0))
             .bg(pal.surface)
@@ -5936,6 +5957,32 @@ impl SeikaApp {
                     .text_size(px(pal.metrics.get(Metric::Confirmation)))
                     .text_color(pal.text)
                     .child(prompt),
+            )
+            .when_some(
+                match action {
+                    ConfirmAction::OpenLocalFile(request) => Some(request),
+                    _ => None,
+                },
+                |card, request| {
+                    card.child(
+                        div()
+                            .id("local-file-details")
+                            .min_h_0()
+                            .max_h(px(215.))
+                            .overflow_y_scroll()
+                            .text_size(px(pal.metrics.get(Metric::Menu)))
+                            .text_color(pal.text)
+                            .child(self.i18n.t_fmt(484, &[("bot", &request.name)]))
+                            .child(
+                                div()
+                                    .mt(px(12.))
+                                    .rounded(px(8.))
+                                    .p(px(10.))
+                                    .bg(pal.surface_alt)
+                                    .child(request.path.clone()),
+                            ),
+                    )
+                },
             )
             .child(
                 div()

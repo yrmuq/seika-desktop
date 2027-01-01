@@ -6224,6 +6224,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "percent-encoding",
  "pulldown-cmark",
  "qrcode",
  "raw-window-handle",

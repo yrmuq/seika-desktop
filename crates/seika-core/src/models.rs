@@ -111,6 +111,21 @@ pub struct ChatSummary {
 }
 
 impl ChatSummary {
+    pub fn owned_bot_sender(&self, message: &ChatMessage, viewer: Uuid) -> Option<&ChatBot> {
+        if self.id != message.chat_id
+            || self.kind != "direct"
+            || !self.is_bot_dm
+            || message.sender_user_id.is_some()
+            || message.call_history.is_some()
+        {
+            return None;
+        }
+        let sender = message.sender_bot_id?;
+        self.bots
+            .iter()
+            .find(|b| b.bot_id == sender && b.owner_id == viewer)
+    }
+
     pub fn muted(&self) -> bool {
         self.muted_at(Utc::now().timestamp())
     }
