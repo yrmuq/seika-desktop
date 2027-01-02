@@ -44,6 +44,7 @@
 - Preserve each call card's original position and ignore older updates so completed calls stay stopped and later chat messages keep their preview.
 - Share only mute and zero playback flags with call participants to keep exact volume levels private.
 
+- Use the final pointer position for Wayland file drops. Wait for pending files after a confirmed drop, discard cancelled drags and redeem a portal grant only on release.
 - Stage files locally until explicit send. Scope private previews and drafts by server and account. Keep ambiguous legacy drafts intact and separate. Flush edits before sending or switching conversations.
 - Cancel unfinished sends when the chat is deleted or the account leaves. Remove only voice notes and clipboard images created by the client.
 - Keep the bot owner’s key dialog open until the creation or rotation request completes. Never persist the one-time key.

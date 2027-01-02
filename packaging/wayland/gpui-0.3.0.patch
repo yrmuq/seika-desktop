@@ -1,0 +1,362 @@
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -22,7 +22,11 @@
+ use filedescriptor::Pipe;
+ use gpui_util::{ResultExt as _, collections::FxHashMap};
+ use http_client::Url;
++#[cfg(test)]
+ use smallvec::SmallVec;
++
++#[path = "file_drop.rs"]
++mod file_drop;
+ use wayland_backend::client::ObjectId;
+ use wayland_backend::protocol::WEnum;
+ use wayland_client::event_created_child;
+@@ -427,10 +431,16 @@
+     window: Option<Window>,
+     position: Point<Pixels>,
+     uri_read_generation: u64,
++    // KWin sends leave immediately after a successful drop, even while the pipe is still being read.
++    dropped: bool,
++    portal_drop: Option<futures::channel::oneshot::Sender<()>>,
+ }
+
+ impl<DataOffer, Window> DragState<DataOffer, Window> {
+-    fn begin_uri_read(&mut self) -> u64 {
++    fn begin_uri_read(&mut self, position: Point<Pixels>) -> u64 {
++        self.position = position;
++        self.dropped = false;
++        self.portal_drop = None;
+         self.invalidate_uri_read();
+         self.uri_read_generation
+     }
+@@ -465,6 +475,10 @@
+     Window: Clone,
+ {
+     fn handle_leave(&mut self) -> Option<(Window, PlatformInput)> {
++        if self.dropped {
++            return None;
++        }
++        self.portal_drop = None;
+         self.invalidate_uri_read();
+         let window = self.window.clone()?;
+         let data_offer = self.data_offer.clone()?;
+@@ -475,6 +489,14 @@
+     }
+
+     fn handle_drop(&mut self) -> Option<(Window, PlatformInput)> {
++        if self.window.is_none() {
++            self.dropped = true;
++            if let Some(start) = self.portal_drop.take() {
++                let _ = start.send(());
++            }
++            return None;
++        }
++        self.dropped = false;
+         self.invalidate_uri_read();
+         let window = self.window.clone()?;
+         let data_offer = self.data_offer.clone()?;
+@@ -495,7 +517,6 @@
+         generation: u64,
+         data_offer: DataOffer,
+         window: Window,
+-        position: Point<Pixels>,
+         paths: gpui::ExternalPaths,
+     ) -> Option<(Window, PlatformInput)> {
+         if !self.is_uri_read_current(generation) {
+@@ -505,10 +526,12 @@
+
+         self.data_offer = Some(data_offer);
+         self.window = Some(window.clone());
+-        self.position = position;
+         Some((
+             window,
+-            PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }),
++            PlatformInput::FileDrop(FileDropEvent::Entered {
++                position: self.position,
++                paths,
++            }),
+         ))
+     }
+ }
+@@ -1096,6 +1119,8 @@
+                 window: None,
+                 position: Point::default(),
+                 uri_read_generation: 0,
++                dropped: false,
++                portal_drop: None,
+             },
+             external_drag: None,
+             click: ClickState {
+@@ -2932,22 +2957,56 @@
+                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
+                         return;
+                     };
+-                    let uri_read_generation = state.drag.begin_uri_read();
+-
++                    // Negotiate only a drag offer, and only with its own enter serial.
++                    let index = state
++                        .data_offers
++                        .iter()
++                        .position(|offer| offer.inner == data_offer);
++                    let Some(offer) = index.map(|i| state.data_offers.remove(i)) else {
++                        return;
++                    };
++                    let Some(mime) =
++                        file_drop::choose_mime(ashpd::is_sandboxed(), |m| offer.has_mime_type(m))
++                    else {
++                        data_offer.accept(serial, None);
++                        data_offer.destroy();
++                        return;
++                    };
++                    let Ok(pipe) = Pipe::new() else {
++                        data_offer.accept(serial, None);
++                        data_offer.destroy();
++                        return;
++                    };
++                    let uri_read_generation =
++                        state.drag.begin_uri_read(Point::new(x.into(), y.into()));
++                    data_offer.accept(serial, Some(mime.to_owned()));
++                    let release = if file_drop::is_portal(mime) {
++                        let (send, receive) = futures::channel::oneshot::channel();
++                        state.drag.portal_drop = Some(send);
++                        Some(receive)
++                    } else {
++                        None
++                    };
+                     const ACTIONS: DndAction = DndAction::Copy;
+                     data_offer.set_actions(ACTIONS, ACTIONS);
+
+-                    let pipe = Pipe::new().unwrap();
+-                    data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
++                    data_offer.receive(mime.to_owned(), unsafe {
+                         BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+                     });
+                     let fd = pipe.read;
+                     drop(pipe.write);
+
+-                    let read_task = state.common.borrow().background_executor.spawn(async {
++                    let read_task = state.common.borrow().background_executor.spawn(async move {
+                         let buffer = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)?;
+                         let text = String::from_utf8(buffer)?;
+-                        anyhow::Ok(text)
++                        if let Some(release) = release {
++                            // Retrieving a portal transfer consumes its one-time grant.
++                            if release.await.is_err() {
++                                return Ok(Default::default());
++                            }
++                            return file_drop::retrieve(&text).await;
++                        }
++                        Ok(file_drop::local_paths(&text))
+                     });
+
+                     let this = this.clone();
+@@ -2957,28 +3016,11 @@
+                         .foreground_executor
+                         .clone()
+                         .spawn(async move {
+-                            let file_list = match read_task.await {
+-                                Ok(list) => list,
+-                                Err(err) => {
+-                                    log::error!("error reading drag and drop pipe: {err:?}");
+-                                    return;
+-                                }
++                            let Ok(paths) = read_task.await else {
++                                log::warn!("Could not read the Wayland file drop");
++                                data_offer.destroy();
++                                return;
+                             };
+-
+-                            let paths: SmallVec<[_; 2]> = file_list
+-                                .lines()
+-                                .filter_map(|path| Url::parse(path).log_err())
+-                                .filter_map(|url| match url.to_file_path() {
+-                                    Ok(url) => Some(url),
+-                                    Err(()) => {
+-                                        log::error!("Failed turn {url:?} into a file path");
+-                                        None
+-                                    }
+-                                })
+-                                .collect();
+-                            let position = Point::new(x.into(), y.into());
+-
+-                            // Prevent dropping text from other programs.
+                             if paths.is_empty() {
+                                 data_offer.destroy();
+                                 return;
+@@ -2992,24 +3034,31 @@
+                                 uri_read_generation,
+                                 data_offer,
+                                 drag_window,
+-                                position,
+                                 gpui::ExternalPaths(paths),
+                             );
+
++                            let submit = if input.is_some() && state.drag.dropped {
++                                state.drag.handle_drop()
++                            } else {
++                                None
++                            };
+                             drop(state);
+                             if let Some((drag_window, input)) = input {
+                                 drag_window.handle_input(input);
+                             }
++                            if let Some((drag_window, input)) = submit {
++                                drag_window.handle_input(input);
++                            }
+                         })
+                         .detach();
+                 }
+             }
+             wl_data_device::Event::Motion { x, y, .. } => {
++                let position = Point::new(x.into(), y.into());
++                state.drag.position = position;
+                 let Some(drag_window) = state.drag.window.clone() else {
+                     return;
+                 };
+-                let position = Point::new(x.into(), y.into());
+-                state.drag.position = position;
+
+                 let input = PlatformInput::FileDrop(FileDropEvent::Pending { position });
+                 drop(state);
+@@ -3051,14 +3100,6 @@
+         let mut state = client.borrow_mut();
+
+         if let wl_data_offer::Event::Offer { mime_type } = event {
+-            // Drag and drop
+-            if mime_type == FILE_LIST_MIME_TYPE {
+-                let serial = state.serial_tracker.get(SerialKind::DataDevice);
+-                let mime_type = mime_type.clone();
+-                data_offer.accept(serial.as_raw(), Some(mime_type));
+-            }
+-
+-            // Clipboard
+             if let Some(offer) = state
+                 .data_offers
+                 .iter_mut()
+@@ -3332,6 +3373,8 @@
+             window: None,
+             position: Point::default(),
+             uri_read_generation: 0,
++            dropped: false,
++            portal_drop: None,
+         }
+     }
+
+@@ -3345,7 +3388,6 @@
+             generation,
+             data_offer,
+             window,
+-            Point::default(),
+             gpui::ExternalPaths(SmallVec::from_vec(vec![PathBuf::from("/tmp/file")])),
+         )
+     }
+@@ -3363,7 +3405,7 @@
+     fn leave_discards_pending_drag_uri_read() {
+         let mut drag = drag_state();
+         let data_offer = FakeDataOffer::new("A");
+-        let generation = drag.begin_uri_read();
++        let generation = drag.begin_uri_read(Point::default());
+         let mut entered_windows = Vec::new();
+
+         record_entered(drag.handle_leave(), &mut entered_windows);
+@@ -3379,37 +3421,58 @@
+     }
+
+     #[test]
+-    fn drop_then_leave_discards_pending_drag_uri_read() {
++    fn drop_then_leave_keeps_the_release_position_until_files_arrive() {
+         let mut drag = drag_state();
+-        let data_offer = FakeDataOffer::new("A");
+-        let generation = drag.begin_uri_read();
+-        let mut entered_windows = Vec::new();
+-
+-        record_entered(drag.handle_drop(), &mut entered_windows);
+-        assert_ne!(drag.uri_read_generation, generation);
+-        record_entered(drag.handle_leave(), &mut entered_windows);
+-        record_entered(
+-            complete_drag_uri_read(&mut drag, generation, data_offer.clone(), "window A"),
+-            &mut entered_windows,
++        let offer = FakeDataOffer::new("A");
++        let generation = drag.begin_uri_read(point(px(10.), px(15.)));
++        let end = point(px(410.), px(220.));
++        drag.position = end;
++        assert!(drag.handle_drop().is_none());
++        assert!(drag.handle_leave().is_none());
++        assert!(drag.dropped);
++        let (_, entered) =
++            complete_drag_uri_read(&mut drag, generation, offer.clone(), "A").unwrap();
++        assert!(
++            matches!(entered, PlatformInput::FileDrop(FileDropEvent::Entered {position, ..}) if position == end)
+         );
++        let (_, submitted) = drag.handle_drop().unwrap();
++        assert!(
++            matches!(submitted, PlatformInput::FileDrop(FileDropEvent::Submit {position}) if position == end)
++        );
++        assert!(offer.finished.get() && offer.destroyed.get());
++        assert!(drag.handle_leave().is_none());
++    }
+
+-        assert!(entered_windows.is_empty());
+-        assert!(!data_offer.finished.get());
+-        assert!(data_offer.destroyed.get());
+-        assert!(drag.data_offer.is_none());
+-        assert!(drag.window.is_none());
++    #[test]
++    fn portal_transfer_requires_a_drop() {
++        let mut drag = drag_state();
++        for dropped in [false, true] {
++            drag.begin_uri_read(Point::default());
++            let (send, mut receive) = futures::channel::oneshot::channel();
++            drag.portal_drop = Some(send);
++            assert_eq!(receive.try_recv().unwrap(), None);
++            if dropped {
++                assert!(drag.handle_drop().is_none());
++            }
++            assert!(drag.handle_leave().is_none());
++            if dropped {
++                assert_eq!(receive.try_recv().unwrap(), Some(()));
++            } else {
++                assert!(receive.try_recv().is_err());
++            }
++        }
+     }
+
+     #[test]
+     fn stale_completion_preserves_newer_drag_destination() {
+         let mut drag = drag_state();
+         let data_offer_a = FakeDataOffer::new("A");
+-        let generation_a = drag.begin_uri_read();
++        let generation_a = drag.begin_uri_read(Point::default());
+         let mut entered_windows = Vec::new();
+         record_entered(drag.handle_leave(), &mut entered_windows);
+
+         let data_offer_b = FakeDataOffer::new("B");
+-        let generation_b = drag.begin_uri_read();
++        let generation_b = drag.begin_uri_read(Point::default());
+         record_entered(
+             complete_drag_uri_read(&mut drag, generation_b, data_offer_b.clone(), "window B"),
+             &mut entered_windows,
+--- a/src/linux/wayland/clipboard.rs
++++ b/src/linux/wayland/clipboard.rs
+@@ -72,7 +72,7 @@
+         self.mime_types.push(mime_type)
+     }
+
+-    fn has_mime_type(&self, mime_type: &str) -> bool {
++    pub(super) fn has_mime_type(&self, mime_type: &str) -> bool {
+         self.mime_types.iter().any(|t| t == mime_type)
+     }
+
+--- a/src/linux/platform.rs
++++ b/src/linux/platform.rs
+@@ -1839,7 +1839,8 @@
+         ),);
+     }
+
+-    #[cfg(any(feature = "wayland", feature = "x11"))]
++    // These GPUI tests use TestAppContext, which requires the test-support feature.
++    #[cfg(all(feature = "test-support", any(feature = "wayland", feature = "x11")))]
+     mod idle_sleep_prevention {
+         use super::super::await_idle_sleep_prevention;
+         use anyhow::{Result, anyhow};

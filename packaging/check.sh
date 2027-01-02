@@ -17,8 +17,9 @@ LK_CUSTOM_WEBRTC=$(sh packaging/webrtc.sh)
 export LK_CUSTOM_WEBRTC
 
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+python3 packaging/wayland/cargo.py clippy --workspace --all-targets --locked -- -D warnings
+python3 packaging/wayland/cargo.py test --workspace --locked
+python3 packaging/wayland/cargo.py test --locked -p seika-gui -p gpui_platform_linux -- wayland::
 find packaging -type f -name '*.sh' -exec sh -ec 'for script do sh -n "$script"; done' sh {} +
 PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile packaging/collect-notices.py
 desktop-file-validate packaging/io.github.yrmuq.Seika.desktop
