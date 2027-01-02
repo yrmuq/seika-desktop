@@ -81,7 +81,8 @@
 - Provide a categorized searchable composer emoji picker backed by the Renovate-tracked `emojis` crate (`emoji.rs`), excluding skin-tone variants and feline emojis matching `utaru-mobile`.
 
 - Open settings directly in a separate window from My Account. Offer Add Account in My Account only, opening sign-in in a separate window. Center personal, contact and bot profiles over the chat to preserve its width. Use the same reversible bounce and fade for dialogs. Blur the main chat behind foreground settings outside calls. Keep the title in navigation only and start Appearance with the theme cards. Remember the settings navigation width.
-- Keep the composer caret hidden on chat entry until a click or text input. Keep time next to a standalone title, truncating only its display.
+- Keep the composer caret hidden on chat entry until a click or text input.
+- Wrap standalone titles in full, including above bot buttons. Keep the time at the right of the last line.
 - Preserve pasted line breaks in message drafts. Wrap to the available width, grow upward to three times the original panel height and scroll inside it. Shift+Enter inserts a break and Enter sends.
 - Show a single check on outgoing chat previews and two when all eligible peers have read the message. An older server may omit the outgoing flag. Only infer it from a matching loaded message.
 - Use the bundled emoji font for text fallback and the picker even on systems without an emoji font.

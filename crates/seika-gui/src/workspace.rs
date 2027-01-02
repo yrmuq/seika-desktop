@@ -3605,10 +3605,10 @@ impl SeikaApp {
                         .min_w_0()
                         .max_w_full()
                         .self_stretch()
-                        .items_center()
+                        .items_end()
                         .justify_between()
                         .gap(px(12.))
-                        .child(label.truncate().child(title.replace(['\r', '\n'], " ")))
+                        .child(label.child(title.to_owned()))
                         .child(metadata.flex_shrink_0());
                 } else {
                     content = content.child(label.mb(px(6.)).child(title.to_owned()));
