@@ -576,17 +576,19 @@ fn share_changes(old: &CallSnapshot, new: &CallSnapshot) -> (bool, bool) {
     (added(new, old), added(old, new))
 }
 
-fn new_screen_share(
+fn new_remote_share(
     previous: &mut HashSet<String>,
     tiles: &HashMap<String, RenderedVideoTile>,
-    auto_pip: bool,
 ) -> bool {
     previous.retain(|id| tiles.get(id).is_some_and(|tile| tile.is_screen));
     let mut started = false;
-    for tile in tiles.values().filter(|tile| tile.is_screen) {
+    for tile in tiles
+        .values()
+        .filter(|tile| tile.is_screen && !tile.id.starts_with("local:"))
+    {
         if !previous.contains(&tile.id) {
             previous.insert(tile.id.clone());
-            started |= !auto_pip || !tile.id.starts_with("local:");
+            started = true;
         }
     }
     started
@@ -2190,11 +2192,7 @@ impl SeikaApp {
             self.pip_was_open = open;
             dirty = true;
         }
-        let started = new_screen_share(
-            &mut self.previous_screens,
-            &self.video_tiles,
-            self.config.auto_pip,
-        );
+        let started = new_remote_share(&mut self.previous_screens, &self.video_tiles);
         if started && !open {
             if self.config.auto_pip {
                 self.toggle_pip_window(cx);
@@ -6269,26 +6267,31 @@ mod screen_tests {
     fn share_opens_once_per_start_even_if_the_viewer_collapses_it() {
         let mut seen = HashSet::new();
         let mut tiles = HashMap::from([("a:camera".to_owned(), tile("a:camera", false))]);
-        assert!(!new_screen_share(&mut seen, &tiles, false));
+        assert!(!new_remote_share(&mut seen, &tiles));
         tiles.insert("a:screen".into(), tile("a:screen", true));
-        assert!(new_screen_share(&mut seen, &tiles, false));
+        assert!(new_remote_share(&mut seen, &tiles));
         tiles.get_mut("a:screen").unwrap().seq += 1;
-        assert!(!new_screen_share(&mut seen, &tiles, false));
+        assert!(!new_remote_share(&mut seen, &tiles));
         tiles.clear();
-        assert!(!new_screen_share(&mut seen, &tiles, false));
+        assert!(!new_remote_share(&mut seen, &tiles));
         tiles.insert("a:screen".into(), tile("a:screen", true));
-        assert!(new_screen_share(&mut seen, &tiles, false));
+        assert!(new_remote_share(&mut seen, &tiles));
     }
 
     #[test]
-    fn local_preview_never_opens_auto_pip_and_changing_the_preference_is_not_a_start() {
+    fn local_preview_never_expands_the_call_or_opens_pip_but_an_incoming_share_does() {
         let mut seen = HashSet::new();
         let mut tiles = HashMap::from([("local:screen".to_owned(), tile("local:screen", true))]);
-        assert!(!new_screen_share(&mut seen, &tiles, true));
-        assert!(!new_screen_share(&mut seen, &tiles, false));
+        assert!(!new_remote_share(&mut seen, &tiles));
+        tiles.get_mut("local:screen").unwrap().seq += 1;
+        assert!(!new_remote_share(&mut seen, &tiles));
         tiles.insert("b:screen".into(), tile("b:screen", true));
-        assert!(new_screen_share(&mut seen, &tiles, true));
-        assert!(!new_screen_share(&mut seen, &tiles, true));
+        assert!(new_remote_share(&mut seen, &tiles));
+        assert!(!new_remote_share(&mut seen, &tiles));
+        tiles.insert("c:screen".into(), tile("c:screen", true));
+        tiles.insert("d:screen".into(), tile("d:screen", true));
+        assert!(new_remote_share(&mut seen, &tiles));
+        assert!(!new_remote_share(&mut seen, &tiles));
     }
 }
 

@@ -1,4 +1,4 @@
-"""Build with the Seika file-drop fix without modifying the Cargo registry or vendor tree."""
+"""Build with Seika's Wayland fixes without modifying the Cargo registry or vendor tree."""
 
 import hashlib
 import json
@@ -22,7 +22,7 @@ def patched_backend():
     metadata = json.loads(subprocess.check_output(args))
     package, = (p for p in metadata["packages"] if p["name"] == "gpui_platform_linux")
     if package["version"] != "0.3.0":
-        sys.exit("Recheck the Wayland file-drop fix against the new GPUI version")
+        sys.exit("Recheck the Wayland fixes against the new GPUI version")
 
     # Cargo paths overrides require the exact same manifest and dependency graph.
     root = Path(package["manifest_path"]).parent

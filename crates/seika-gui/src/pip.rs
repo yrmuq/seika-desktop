@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::app::{SeikaApp, motion::Menu, titlebar};
+use crate::metrics::Metric;
 use crate::theme::Palette;
 use crate::workspace::{
     render_mic_icon, render_monitor_icon, render_speaker_icon, render_stop_ring,
@@ -12,8 +13,9 @@ use crate::workspace::{
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Bounds, Context, InteractiveElement, IntoElement, MouseButton, ObjectFit,
-    ParentElement, PathBuilder, Pixels, Render, RenderImage, StatefulInteractiveElement, Styled,
-    StyledImage, Window, WindowBounds, WindowOptions, canvas, div, img, point, px, rgb, size,
+    ParentElement, PathBuilder, Pixels, Render, RenderImage, Size, StatefulInteractiveElement,
+    Styled, StyledImage, Window, WindowBounds, WindowOptions, canvas, div, img, point, px, rgb,
+    size,
 };
 use gpui::{WeakEntity, rgba};
 use uuid::Uuid;
@@ -32,6 +34,8 @@ fn percent_at(offset: Pixels) -> u16 {
 
 pub(crate) struct PipWindowView {
     frame: titlebar::WindowFrame,
+    focus: gpui::FocusHandle,
+    geometry: Geometry,
     volume: Menu<Volume>,
     dragging: bool,
     rail_left: Rc<Cell<Pixels>>,
@@ -58,6 +62,8 @@ impl PipWindowView {
         cx: &mut Context<Self>,
     ) {
         self.refresh_frame(false, cx);
+        window.focus(&self.focus, cx);
+        cx.on_release(|view, cx| view.save_dimensions(cx)).detach();
 
         cx.spawn_in(window, async move |this, cx| {
             let mut last = Instant::now();
@@ -75,6 +81,13 @@ impl PipWindowView {
                 let dt = now.duration_since(last).as_secs_f32().min(0.033);
                 last = now;
                 let keep_going = this.update(cx, |view, cx| {
+                    if view
+                        .geometry
+                        .pending
+                        .is_some_and(|(at, _)| at.elapsed() >= Duration::from_millis(300))
+                    {
+                        view.save_dimensions(cx);
+                    }
                     let mut changed = view.refresh_frame(false, cx);
                     changed |= view.volume.step(dt);
                     changed |= view.frame.pip_controls.step(dt);
@@ -148,6 +161,27 @@ impl PipWindowView {
         }
         self.current_tile = Some((frame.id.clone(), frame.seq, frame.image.clone()));
         true
+    }
+
+    fn save_dimensions(&mut self, cx: &mut gpui::App) {
+        let Some((_, content)) = self.geometry.pending.take() else {
+            return;
+        };
+        let width = f32::from(content.width) as u16;
+        let height = f32::from(content.height) as u16;
+        let _ = self.owner.update(cx, |app, cx| {
+            if (app.config.pip_width, app.config.pip_height) == (width, height) {
+                return;
+            }
+            app.config.pip_width = width;
+            app.config.pip_height = height;
+            app.numbers.insert(Metric::PipWidth, width.to_string());
+            app.numbers.insert(Metric::PipHeight, height.to_string());
+            if app.config.save().is_err() {
+                app.error_banner = Some(format!("[SEIKA-DESK-5003] {}", app.i18n.t(149)));
+            }
+            cx.notify();
+        });
     }
 }
 
@@ -453,6 +487,7 @@ impl PipWindowView {
             );
         div()
             .id("pip-tools")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .items_center()
@@ -484,7 +519,10 @@ impl Render for PipWindowView {
         if let Some(old) = self.retired.take() {
             let _ = window.drop_image(old);
         }
-        self.frame.prepare(window, cx);
+        let inset = self.frame.prepare(window, cx);
+        if let Some((_, _, image)) = &self.current_tile {
+            self.geometry.update(window, cx, image.size(0), inset);
+        }
         if window.is_window_hovered() {
             self.frame.pip_controls.show(());
         } else {
@@ -559,7 +597,16 @@ impl Render for PipWindowView {
                 )
             });
         self.frame.wrap(
-            div().size_full().font_family("Inter"),
+            div()
+                .size_full()
+                .font_family("Inter")
+                .track_focus(&self.focus)
+                .on_key_down(|ev, window, cx| {
+                    if ev.keystroke.key == "escape" && window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                        cx.stop_propagation();
+                    }
+                }),
             content,
             app,
             pal,
@@ -568,15 +615,156 @@ impl Render for PipWindowView {
     }
 }
 
+fn configured_size(config: &seika_core::config::AppConfig) -> Size<Pixels> {
+    size(px(config.pip_width as f32), px(config.pip_height as f32))
+}
+
+fn minimum() -> Size<Pixels> {
+    size(
+        px(Metric::PipWidth.spec().2 as f32),
+        px(Metric::PipHeight.spec().2 as f32),
+    )
+}
+
+fn limits(display: Option<Bounds<Pixels>>, border: Pixels) -> Size<Pixels> {
+    let max = size(
+        px(Metric::PipWidth.spec().3 as f32),
+        px(Metric::PipHeight.spec().3 as f32),
+    );
+    display.map_or(max, |b| {
+        size(
+            max.width.min(b.size.width - border),
+            max.height.min(b.size.height - border),
+        )
+    })
+}
+
+fn aspect(video: Size<gpui::DevicePixels>) -> f32 {
+    video.width.0.max(1) as f32 / video.height.0.max(1) as f32
+}
+
+fn proportional(width: Pixels, ratio: f32, limit: Size<Pixels>) -> Size<Pixels> {
+    let min = minimum();
+    let width = width
+        .max(min.width)
+        .max(min.height * ratio)
+        .min(limit.width)
+        .min(limit.height * ratio)
+        .max(px(1.));
+    // Round the long edge first so portrait windows do not lose a pixel on each reopen.
+    if ratio < 1. {
+        let height = (width / ratio).round();
+        size((height * ratio).round(), height)
+    } else {
+        let width = width.round();
+        size(width, (width / ratio).round().max(px(1.)))
+    }
+}
+
+fn fit_video(mut preferred: Size<Pixels>, ratio: f32, limit: Size<Pixels>) -> Size<Pixels> {
+    if (preferred.width < preferred.height) != (ratio < 1.) {
+        std::mem::swap(&mut preferred.width, &mut preferred.height);
+    }
+    let width = if ratio < 1. && (preferred.height * ratio - preferred.width).abs() <= px(0.5) {
+        preferred.height * ratio
+    } else if (preferred.width / ratio - preferred.height).abs() <= px(0.5) {
+        preferred.width
+    } else {
+        preferred.width.min(preferred.height * ratio)
+    };
+    proportional(width, ratio, limit)
+}
+
+fn resized_video(offered: Size<Pixels>, ratio: f32, limit: Size<Pixels>) -> Size<Pixels> {
+    let height = (offered.width * ratio + offered.height) / (ratio * ratio + 1.);
+    proportional(height * ratio, ratio, limit)
+}
+
+fn same_size(a: Size<Pixels>, b: Size<Pixels>) -> bool {
+    // Integer window coordinates can round the constrained dimension in either direction.
+    (a.width - b.width).abs() <= px(1.) && (a.height - b.height).abs() <= px(1.)
+}
+
+// Keep the windowed video size independent of shadows, fullscreen and transient display bounds.
+struct Geometry {
+    preferred: Size<Pixels>,
+    normal: Size<Pixels>,
+    last: Option<Size<Pixels>>,
+    ratio: f32,
+    inset: Pixels,
+    pending: Option<(Instant, Size<Pixels>)>,
+}
+
+impl Geometry {
+    fn new(preferred: Size<Pixels>) -> Self {
+        Self {
+            preferred,
+            normal: preferred,
+            last: None,
+            ratio: 0.,
+            inset: px(0.),
+            pending: None,
+        }
+    }
+
+    fn update(
+        &mut self,
+        window: &mut Window,
+        cx: &gpui::App,
+        video: Size<gpui::DevicePixels>,
+        inset: Pixels,
+    ) {
+        if window.is_fullscreen()
+            || window.is_maximized()
+            || titlebar::client_frame(window)
+                .is_some_and(|t| t.left || t.right || t.top || t.bottom)
+        {
+            self.last = None;
+            return;
+        }
+        let ratio = aspect(video);
+        let border = inset * 2.;
+        let viewport = window.viewport_size();
+        let content = size(viewport.width - border, viewport.height - border);
+        let changed = self.ratio != ratio || self.inset != inset;
+        if !changed && self.last == Some(content) {
+            return;
+        }
+        let max = limits(window.display(cx).map(|d| d.visible_bounds()), border);
+        if changed || self.last.is_none() {
+            self.inset = inset;
+            self.ratio = ratio;
+            if let Err(error) = set_x11_aspect(window, video, inset) {
+                tracing::warn!(%error, "Cannot set the PiP aspect ratio");
+            }
+            self.normal = fit_video(self.preferred, ratio, max);
+        } else if !same_size(content, self.normal) {
+            let target = resized_video(content, ratio, max);
+            if target != self.normal {
+                self.normal = target;
+                if target.width >= minimum().width && target.height >= minimum().height {
+                    self.preferred = target;
+                    self.pending = Some((Instant::now(), target));
+                }
+            }
+        }
+        self.last = Some(content);
+        if !same_size(self.normal, content) {
+            window.resize(size(
+                self.normal.width + border,
+                self.normal.height + border,
+            ));
+        }
+    }
+}
+
 fn placement(
     display: Bounds<Pixels>,
     config: &seika_core::config::AppConfig,
     client: bool,
+    content: Size<Pixels>,
 ) -> Bounds<Pixels> {
-    let outer = titlebar::panel_size(
-        size(px(config.pip_width as f32), px(config.pip_height as f32)),
-        client,
-    );
+    let outer = titlebar::panel_size(content, client);
     let w = outer.width.min(display.size.width);
     let h = outer.height.min(display.size.height);
     let x = if config.pip_corner % 2 == 1 {
@@ -592,26 +780,26 @@ fn placement(
     Bounds::new(display.origin + point(x, y), size(w, h))
 }
 
-// A server-drawn X11 border bypasses GPUI's client resize handles.
-fn lock_native_border(window: &Window) -> Result<(), Box<dyn std::error::Error>> {
+// X11 window managers also resize from their own borders and keyboard shortcuts.
+fn set_x11_aspect(
+    window: &Window,
+    video: Size<gpui::DevicePixels>,
+    inset: Pixels,
+) -> Result<(), Box<dyn std::error::Error>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use x11rb::{properties::WmSizeHints, protocol::xproto::ConnectionExt};
-
-    if !matches!(window.window_decorations(), gpui::Decorations::Server) {
-        return Ok(());
-    }
+    use x11rb::properties::{AspectRatio, WmSizeHints};
     let RawWindowHandle::Xcb(handle) = HasWindowHandle::window_handle(window)?.as_raw() else {
         return Ok(());
     };
     let id = handle.window.get();
     let (conn, _) = x11rb::connect(None)?;
-    let geometry = conn.get_geometry(id)?.reply()?;
-    let pixels = (i32::from(geometry.width), i32::from(geometry.height));
+    let border = (2. * f32::from(inset) * window.scale_factor()).round() as i32;
+    let ratio = AspectRatio::new(video.width.0, video.height.0);
     let mut hints = WmSizeHints::get_normal_hints(&conn, id)?
         .reply()?
         .unwrap_or_default();
-    hints.min_size = Some(pixels);
-    hints.max_size = Some(pixels);
+    hints.base_size = Some((border, border));
+    hints.aspect = Some((ratio, ratio));
     hints.set_normal_hints(&conn, id)?.check()?;
     Ok(())
 }
@@ -631,38 +819,43 @@ pub(crate) fn open_pip_window(
     }
     close_requested.store(false, Ordering::Relaxed);
     let flag = open_flag.clone();
+    let display = display.or_else(|| cx.primary_display().map(|d| d.visible_bounds()));
+    let initial = configured_size(config);
+    let content = app
+        .video_tiles
+        .values()
+        .filter(|t| t.is_screen)
+        .min_by_key(|t| (t.id.starts_with("local:"), &t.id))
+        .map(|tile| {
+            let video = tile.image.size(0);
+            let border = titlebar::panel_size(Size::default(), app.frame.client).width;
+            fit_video(initial, aspect(video), limits(display, border))
+        })
+        .unwrap_or(initial);
     let bounds = display
-        .or_else(|| cx.primary_display().map(|d| d.visible_bounds()))
-        .map(|b| placement(b, config, app.frame.client))
+        .map(|b| placement(b, config, app.frame.client, content))
         .unwrap_or_else(|| {
-            Bounds::centered(
-                None,
-                titlebar::panel_size(
-                    size(px(config.pip_width as f32), px(config.pip_height as f32)),
-                    app.frame.client,
-                ),
-                cx,
-            )
+            Bounds::centered(None, titlebar::panel_size(content, app.frame.client), cx)
         });
     let frame = titlebar::WindowFrame::new(titlebar::FrameStyle::Pip);
     let owner = cx.weak_entity();
     let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            is_resizable: false,
+            is_resizable: true,
+            window_min_size: Some(minimum()),
             focus: false,
             ..frame.options()
         },
         move |window, cx| {
-            if let Err(error) = lock_native_border(window) {
-                tracing::warn!(%error, "Cannot lock the native PiP border");
-            }
             cx.new(|cx| {
                 if let Some(app) = owner.upgrade() {
                     cx.observe(&app, |_, _, cx| cx.notify()).detach();
                 }
                 let mut view = PipWindowView {
                     frame,
+                    focus: cx.focus_handle(),
+                    geometry: Geometry::new(initial),
                     owner,
                     connection,
                     open_flag,
@@ -716,6 +909,55 @@ mod tests {
     }
 
     #[test]
+    fn windowed_video_follows_the_source_without_changing_the_preference() {
+        let preferred = size(px(640.), px(360.));
+        let max = size(px(1280.), px(720.));
+        assert_eq!(fit_video(preferred, 16. / 9., max), preferred);
+        assert_eq!(fit_video(preferred, 4. / 3., max), size(px(480.), px(360.)));
+        assert_eq!(
+            fit_video(preferred, 9. / 16., max),
+            size(px(360.), px(640.))
+        );
+        assert_eq!(fit_video(preferred, 1., max), size(px(360.), px(360.)));
+        assert_eq!(
+            fit_video(preferred, 16. / 9., size(px(500.), px(225.))),
+            size(px(400.), px(225.))
+        );
+    }
+
+    #[test]
+    fn corner_drag_tracks_both_axes_and_round_trips_without_shrinking() {
+        let max = limits(None, px(0.));
+        for ratio in [16. / 9., 9. / 16., 4. / 3., 21. / 9.] {
+            let previous = fit_video(size(px(640.), px(360.)), ratio, max);
+            for (dx, dy) in [(100., 0.), (0., 120.), (140., 30.), (-110., -40.)] {
+                let offered = size(previous.width + px(dx), previous.height + px(dy));
+                let target = resized_video(offered, ratio, max);
+                assert_eq!(target.width > previous.width, dx + dy > 0.);
+                assert!((target.width / ratio - target.height).abs() <= px(1.));
+                assert_eq!(fit_video(target, ratio, max), target);
+            }
+        }
+    }
+
+    #[test]
+    fn limits_include_the_shadow_once_and_leave_room_for_pip_controls() {
+        let small = size(px(1.), px(2.));
+        let max = limits(None, px(0.));
+        let min = minimum();
+        for ratio in [16. / 9., 9. / 16., 4. / 3.] {
+            let target = resized_video(small, ratio, max);
+            assert!(target.width >= min.width && target.height >= min.height);
+        }
+        let display = Bounds::new(point(px(-750.), px(0.)), size(px(676.), px(396.)));
+        let limit = limits(Some(display), px(36.));
+        assert_eq!(
+            resized_video(max, 16. / 9., limit),
+            size(px(640.), px(360.))
+        );
+    }
+
+    #[test]
     fn corners_use_display_origin_and_fit_small_monitors() {
         let mut cfg = seika_core::config::AppConfig::default();
         let display = Bounds::new(point(px(-1000.), px(10.)), size(px(1000.), px(750.)));
@@ -724,16 +966,25 @@ mod tests {
             .enumerate()
         {
             cfg.pip_corner = i as u8;
-            assert_eq!(placement(display, &cfg, false).origin, point(px(x), px(y)));
+            assert_eq!(
+                placement(display, &cfg, false, configured_size(&cfg)).origin,
+                point(px(x), px(y))
+            );
         }
         cfg.pip_corner = 0;
-        let pip = placement(display, &cfg, true);
+        let pip = placement(display, &cfg, true, configured_size(&cfg));
         assert_eq!(pip.right(), display.right());
         assert_eq!(pip.bottom(), display.bottom());
         assert_eq!(pip.size, size(px(676.), px(396.)));
         cfg.pip_width = 4000;
         cfg.pip_height = 3000;
-        assert_eq!(placement(display, &cfg, false), display);
-        assert_eq!(placement(display, &cfg, true), display);
+        assert_eq!(
+            placement(display, &cfg, false, configured_size(&cfg)),
+            display
+        );
+        assert_eq!(
+            placement(display, &cfg, true, configured_size(&cfg)),
+            display
+        );
     }
 }

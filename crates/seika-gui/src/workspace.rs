@@ -6761,27 +6761,25 @@ impl SeikaApp {
                     152.,
                 ));
             }
-            body = body
-                .child(appearance::preference_row(
-                    None,
-                    self.i18n.t(136).into(),
-                    corner,
-                    pal,
-                ))
-                .child(appearance::preference_row(
-                    None,
-                    self.i18n.t(141).into(),
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(self.number_box(Metric::PipWidth, pal, cx))
-                        .child("×")
-                        .child(self.number_box(Metric::PipHeight, pal, cx)),
-                    pal,
-                ));
+            body = body.child(appearance::preference_row(
+                None,
+                self.i18n.t(136).into(),
+                corner,
+                pal,
+            ));
         }
-        body
+        body.child(appearance::preference_row(
+            None,
+            self.i18n.t(141).into(),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(self.number_box(Metric::PipWidth, pal, cx))
+                .child("×")
+                .child(self.number_box(Metric::PipHeight, pal, cx)),
+            pal,
+        ))
     }
 
     fn preference_toggle(

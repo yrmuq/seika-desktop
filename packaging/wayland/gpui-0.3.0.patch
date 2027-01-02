@@ -360,3 +360,96 @@
      mod idle_sleep_prevention {
          use super::super::await_idle_sleep_prevention;
          use anyhow::{Result, anyhow};
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -143,6 +143,8 @@
+     pending_frame_callback: Option<wl_callback::WlCallback>,
+     in_progress_configure: Option<InProgressConfigure>,
+     resize_throttle: bool,
++    pip_minimum: Option<Size<Pixels>>,
++    pip_ratio: Option<f32>,
+     in_progress_window_controls: Option<WindowControls>,
+     window_controls: WindowControls,
+     client_inset: Option<Pixels>,
+@@ -570,6 +572,13 @@
+         parent: Option<WaylandWindowStatePtr>,
+     ) -> anyhow::Result<Self> {
+         let mut bounds = options.bounds;
++        // Only Seika's PiP title has this suffix. Keep the main window freely resizable.
++        let pip_minimum = options
++            .titlebar
++            .as_ref()
++            .and_then(|bar| bar.title.as_ref())
++            .filter(|title| title.ends_with(" PiP"))
++            .and(options.window_min_size);
+         if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
+             // Zero is a protocol request for layer-shell, but not a valid drawable dimension.
+             bounds.size = bounds
+@@ -640,6 +649,8 @@
+             window_bounds: bounds,
+             in_progress_configure: None,
+             resize_throttle: false,
++            pip_minimum,
++            pip_ratio: None,
+             client,
+             appearance,
+             handle,
+@@ -1299,6 +1310,18 @@
+                 }
+
+                 let mut state = self.state.borrow_mut();
++                // Constrain the drawable before allocating the next frame, while KWin still anchors the corner.
++                let mut size = size;
++                if let Some(minimum) = state.pip_minimum
++                    && resizing
++                    && !fullscreen
++                    && !maximized
++                {
++                    let inner = state.bounds.inset(state.inset()).size;
++                    let ratio = pip_aspect(state.pip_ratio, inner);
++                    state.pip_ratio = Some(ratio);
++                    size = size.map(|offered| pip_drag_size(offered, minimum, ratio));
++                }
+                 state.in_progress_configure = Some(InProgressConfigure {
+                     size,
+                     fullscreen,
+@@ -2599,6 +2622,39 @@
+     }
+ }
+
++// Reuse the initial ratio through subpixel rounding until a different source changes the shape.
++fn pip_aspect(previous: Option<f32>, inner: Size<Pixels>) -> f32 {
++    previous
++        .filter(|&r| (inner.width - inner.height * r).abs() <= px(r.max(1.)))
++        .unwrap_or_else(|| f32::from(inner.width).max(1.) / f32::from(inner.height).max(1.))
++}
++
++// Project both pointer axes onto the initial video diagonal instead of switching axes mid-drag.
++fn pip_drag_size(offered: Size<Pixels>, minimum: Size<Pixels>, ratio: f32) -> Size<Pixels> {
++    let height = ((offered.width * ratio + offered.height) / (ratio * ratio + 1.))
++        .max(minimum.height)
++        .max(minimum.width / ratio);
++    if ratio < 1. {
++        size((height.round() * ratio).round(), height.round())
++    } else {
++        let width = (height * ratio).round();
++        size(width, (width / ratio).round())
++    }
++}
++
++#[test]
++fn pip_resize_keeps_the_initial_ratio_for_both_axes() {
++    let min = size(px(200.), px(120.));
++    let landscape = pip_drag_size(size(px(760.), px(391.)), min, 16. / 9.);
++    assert_eq!(landscape, size(px(744.), px(419.)));
++    assert_eq!(pip_aspect(Some(16. / 9.), landscape), 16. / 9.);
++    assert_eq!(pip_aspect(Some(16. / 9.), size(px(300.), px(400.))), 0.75);
++    assert_eq!(
++        pip_drag_size(size(px(60.), px(90.)), min, 0.5),
++        size(px(200.), px(400.))
++    );
++}
++
+ /// The configuration event is in terms of the window geometry, which we are constantly
+ /// updating to account for the client decorations. But that's not the area we want to render
+ /// to, due to our intrusize CSD. So, here we calculate the 'actual' size, by adding back in the insets
