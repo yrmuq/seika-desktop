@@ -23,6 +23,9 @@ inputs:
   - languages/Russian.ini
   - LICENSE
   - packaging/check.sh
+  - packaging/wayland/cargo.py
+  - packaging/wayland/gpui-0.3.0.patch
+  - packaging/wayland/file_drop.rs
   - packaging/webrtc.sh
   - packaging/collect-notices.py
   - packaging/io.github.yrmuq.Seika.desktop

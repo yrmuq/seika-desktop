@@ -48,7 +48,7 @@ pub(crate) fn window_radius(window: &Window) -> f32 {
     }
 }
 
-pub(super) fn client_frame(window: &Window) -> Option<Tiling> {
+pub(crate) fn client_frame(window: &Window) -> Option<Tiling> {
     // The window manager may insist on drawing its own frame, e.g. on X11 without a compositor.
     match window.window_decorations() {
         Decorations::Client { tiling } if !window.is_fullscreen() => Some(tiling),
@@ -156,15 +156,40 @@ impl WindowFrame {
         window: &Window,
     ) -> Div {
         let (scale, reveal) = self.motion.borrow().frame();
-        let root = root.opacity(reveal);
+        let pip = self.style == FrameStyle::Pip;
+        let root = root.opacity(reveal).when(pip, |root| {
+            let start = self.drag.clone();
+            let end = self.drag.clone();
+            let outside = self.drag.clone();
+            root.on_mouse_down(MouseButton::Left, move |ev, window, _| {
+                if ev.click_count == 2 {
+                    start.set(None);
+                    window.toggle_fullscreen();
+                } else if !window.is_fullscreen() {
+                    start.set(Some(ev.position));
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, _| end.set(None))
+            .on_mouse_up_out(MouseButton::Left, move |_, _, _| outside.set(None))
+        });
+        let drag = self.drag.clone();
+        let root = root.on_mouse_move(move |ev, window, _| {
+            let Some(start) = drag.get() else { return };
+            let delta = ev.position - start;
+            if ev.pressed_button != Some(MouseButton::Left) {
+                drag.set(None);
+            } else if delta.x.abs() + delta.y.abs() >= px(3.) {
+                drag.set(None);
+                window.start_window_move();
+            }
+        });
         if let Some(tiling) = client_frame(window) {
             // Keep native bounds fixed throughout the animation.
             let inset = (inset(window) + px(100. * (1. - scale))).max(px(0.));
-            let drag = self.drag.clone();
             let main = self.style == FrameStyle::Main;
             let overlay = self.style == FrameStyle::Call
                 || (self.style == FrameStyle::Pip && self.pip_controls.visible().is_some());
-            let resizable = main && window.is_resizable() && !window.is_maximized();
+            let resizable = (main || pip) && window.is_resizable() && !window.is_maximized();
             let outset = if resizable {
                 px(RESIZE_OUTSET).min(inset)
             } else {
@@ -184,16 +209,6 @@ impl WindowFrame {
                             spread_radius: px(0.),
                             inset: false,
                         }])
-                })
-                .on_mouse_move(move |ev, window, _| {
-                    let Some(start) = drag.get() else { return };
-                    let delta = ev.position - start;
-                    if ev.pressed_button != Some(MouseButton::Left) {
-                        drag.set(None);
-                    } else if delta.x.abs() + delta.y.abs() >= px(3.) {
-                        drag.set(None);
-                        window.start_window_move();
-                    }
                 })
                 .when(main, |frame| frame.child(self.titlebar(app, pal, window)))
                 .child(
@@ -226,14 +241,23 @@ impl WindowFrame {
                     if pal.window_radius > 0.
                         && let Some(frame) = children.last()
                     {
-                        input.fit(window, *frame, px(pal.window_radius), outset);
+                        // Keep the entire corner reachable even where PiP's video is rounded.
+                        let radius = if pip && resizable {
+                            px(0.)
+                        } else {
+                            px(pal.window_radius)
+                        };
+                        input.fit(window, *frame, radius, outset);
                     } else {
                         input.reset(window);
                     }
                 })
         } else {
             self.input.reset(window);
-            root.child(body)
+            root.relative().child(body).when(
+                pip && window.is_resizable() && !window.is_fullscreen() && !window.is_maximized(),
+                |root| root.child(resize_handles(Tiling::default(), px(0.))),
+            )
         }
     }
 
@@ -262,6 +286,9 @@ impl WindowFrame {
             .font_weight(FontWeight::BOLD)
             .text_color(pal.text)
             .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, _| {
+                if pip {
+                    return;
+                }
                 if zoom && ev.click_count == 2 {
                     start.set(None);
                     window.zoom_window();
@@ -327,6 +354,7 @@ impl WindowFrame {
             .flex_shrink_0()
             .when(pip, |d| {
                 d.rounded_full()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .px(px(3.))
                     .py(px(2.))
                     .bg(gpui::rgba(0x191c20c2))

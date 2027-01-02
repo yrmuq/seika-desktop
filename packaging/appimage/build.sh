@@ -34,7 +34,7 @@ if [ "$CHANNEL" = test ]; then
 else
     unset SEIKA_DEV
 fi
-cargo build --release --locked -p seika-gui
+python3 packaging/wayland/cargo.py build --release --locked -p seika-gui
 
 mkdir -p "$root/dist"
 appdir=$(mktemp -d "$root/dist/.appimage.XXXXXX")
