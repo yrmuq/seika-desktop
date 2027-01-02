@@ -49,3 +49,6 @@
 | `SEIKA-DESK-5016` | Corrupt preferences were recovered and the original file was preserved. |
 | `SEIKA-DESK-5017` | Could not associate legacy draft directories with their original servers. The files are preserved. |
 | `SEIKA-DESK-5018` | A local bot file is missing, inaccessible, not a regular document, a desktop launcher, or cannot be opened by the default application. |
+| `SEIKA-DESK-5019` | The desktop notification service or portal rejected a request. Only the error name is logged. |
+| `SEIKA-DESK-5020` | The notification service could not be reached or did not respond in time. |
+| `SEIKA-DESK-5021` | The desktop session or notification reply could not be processed. |

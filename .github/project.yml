@@ -35,6 +35,7 @@ inputs:
   - packaging/flatpak/test.sh
   - packaging/flatpak/upgrade.sh
   - packaging/tests/gear-lever.sh
+  - packaging/tests/notifications.py
   - .github/flatpak/io.github.yrmuq.Seika.yml
   - .github/flatpak/io.github.yrmuq.Seika.metainfo.xml
 commands:

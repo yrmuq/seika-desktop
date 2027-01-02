@@ -40,3 +40,4 @@ url.workspace = true
 percent-encoding = "2"
 reqwest.workspace = true
 tempfile = "3"
+zbus = "5"
