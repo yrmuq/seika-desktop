@@ -1,10 +1,9 @@
-use std::path::PathBuf;
-use std::process::Stdio;
-
 use seika_core::{APP_ID, APP_NAME};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Condvar;
-use std::sync::{LazyLock, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::Duration;
+use zbus::{blocking::connection::Builder, zvariant::Value};
 
 struct Notice {
     summary: String,
@@ -40,12 +39,10 @@ static WORKER: std::sync::Once = std::sync::Once::new();
 const MAX_SUMMARY_CHARS: usize = 120;
 const MAX_BODY_CHARS: usize = 400;
 
-/// Sends a standard freedesktop desktop notification via session D-Bus (`gdbus call`).
-/// Works natively on KDE Plasma and other Linux desktops without extra crates.
 pub(crate) fn send(summary: &str, body: &str, priority: &str, key: Option<String>) {
     let notice = Notice {
-        summary: truncate_chars(summary, MAX_SUMMARY_CHARS),
-        body: truncate_chars(body, MAX_BODY_CHARS),
+        summary: notification_text(summary, MAX_SUMMARY_CHARS),
+        body: notification_text(body, MAX_BODY_CHARS),
         urgent: matches!(priority, "critical" | "high"),
         key,
     };
@@ -54,7 +51,7 @@ pub(crate) fn send(summary: &str, body: &str, priority: &str, key: Option<String
     }
     WORKER.call_once(|| {
         std::thread::spawn(|| {
-            let mut ids = HashMap::new();
+            let mut delivery = Delivery::default();
             loop {
                 let notice = {
                     let Ok(guard) = QUEUE.pending.lock() else {
@@ -65,56 +62,118 @@ pub(crate) fn send(summary: &str, body: &str, priority: &str, key: Option<String
                     };
                     queue.pop_front().unwrap()
                 };
-                deliver(notice, &mut ids);
+                if let Err(error) = delivery.send(notice) {
+                    report_error(&error);
+                }
             }
         });
     });
     QUEUE.wake.notify_one();
 }
 
-fn deliver(notice: Notice, ids: &mut HashMap<String, u32>) {
-    let urgency = if notice.urgent { 2 } else { 1 };
-    let replace = notice
-        .key
-        .as_ref()
-        .and_then(|k| ids.get(k))
-        .copied()
-        .unwrap_or_default();
-    let reply = crate::material::host_command("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--timeout",
-            "4",
-            "--dest",
-            "org.freedesktop.Notifications",
-            "--object-path",
-            "/org/freedesktop/Notifications",
-            "--method",
-            "org.freedesktop.Notifications.Notify",
-            &gvariant_string(APP_NAME),
-            &replace.to_string(),
-            &gvariant_string(&resolve_app_icon()),
-            &gvariant_string(&notice.summary),
-            &gvariant_string(&escape_markup(&notice.body)),
-            "[]",
-            &format!("{{'desktop-entry': <'{APP_ID}'>, 'urgency': <byte {urgency}>}}"),
-            "5000",
-        ])
-        .stderr(Stdio::null())
-        .output();
-    if let (Some(key), Ok(out)) = (notice.key, reply)
-        && out.status.success()
-        && let Some(id) = String::from_utf8_lossy(&out.stdout)
-            .split("uint32 ")
-            .nth(1)
-            .and_then(|v| v.split(',').next()?.parse().ok())
-    {
-        if ids.len() >= 256 {
-            ids.clear()
+enum NotificationId {
+    Native(u32),
+    Portal(String),
+}
+
+#[derive(Default)]
+struct Delivery {
+    ids: HashMap<String, NotificationId>,
+}
+
+impl Delivery {
+    fn send(&mut self, notice: Notice) -> zbus::Result<()> {
+        let bus = Builder::session()?
+            .method_timeout(Duration::from_secs(4))
+            .build()?;
+        let previous = notice.key.as_ref().and_then(|key| self.ids.get(key));
+        let id = if Path::new("/.flatpak-info").exists() || std::env::var_os("FLATPAK_ID").is_some()
+        {
+            // Keep the server, chat and bot collapse key private.
+            let id = match previous {
+                Some(NotificationId::Portal(id)) => id.clone(),
+                _ => uuid::Uuid::now_v7().to_string(),
+            };
+            let fields = HashMap::from([
+                ("title", Value::from(notice.summary.as_str())),
+                ("body", Value::from(notice.body.as_str())),
+                (
+                    "priority",
+                    Value::from(if notice.urgent { "urgent" } else { "normal" }),
+                ),
+            ]);
+            bus.call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.portal.Notification"),
+                "AddNotification",
+                &(&id, fields),
+            )?;
+            NotificationId::Portal(id)
+        } else {
+            let replace = match previous {
+                Some(NotificationId::Native(id)) => *id,
+                _ => 0u32,
+            };
+            let hints = HashMap::from([
+                ("desktop-entry", Value::from(APP_ID)),
+                (
+                    "urgency",
+                    Value::from(if notice.urgent { 2u8 } else { 1u8 }),
+                ),
+            ]);
+            let reply = bus.call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    APP_NAME,
+                    replace,
+                    resolve_app_icon(),
+                    notice.summary,
+                    escape_markup(&notice.body),
+                    Vec::<String>::new(),
+                    hints,
+                    5000i32,
+                ),
+            )?;
+            NotificationId::Native(reply.body().deserialize()?)
+        };
+        if let Some(key) = notice.key {
+            if self.ids.len() >= 256 && !self.ids.contains_key(&key) {
+                self.ids.clear();
+            }
+            self.ids.insert(key, id);
         }
-        ids.insert(key, id);
+        Ok(())
     }
+}
+
+pub(crate) fn report_error(error: &zbus::Error) {
+    // Service error descriptions can include private message content.
+    match error {
+        zbus::Error::MethodError(name, ..) => {
+            tracing::warn!(%name, "[SEIKA-DESK-5019] Desktop notification rejected")
+        }
+        zbus::Error::InputOutput(e) => {
+            tracing::warn!(kind = ?e.kind(), "[SEIKA-DESK-5020] Notification service unavailable")
+        }
+        _ => tracing::warn!("[SEIKA-DESK-5021] Desktop notification exchange failed"),
+    }
+}
+
+pub(crate) fn check() -> zbus::Result<()> {
+    let mut delivery = Delivery::default();
+    for urgent in [false, true] {
+        delivery.send(Notice {
+            summary: APP_NAME.to_string(),
+            body: "Test <1> & 2".to_string(),
+            urgent,
+            key: Some("delivery-check".to_string()),
+        })?;
+    }
+    Ok(())
 }
 
 fn resolve_app_icon() -> String {
@@ -138,8 +197,10 @@ fn resolve_app_icon() -> String {
     APP_ID.to_string()
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
+fn notification_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'));
     let prefix: String = chars.by_ref().take(max_chars).collect();
     if chars.next().is_some() {
         format!("{prefix}…")
@@ -158,24 +219,6 @@ fn escape_markup(text: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
-}
-
-fn gvariant_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out.push('"');
     out
 }
 
@@ -212,23 +255,14 @@ mod tests {
     }
 
     #[test]
-    fn gvariant_string_escapes_special_chars_and_strips_controls() {
-        assert_eq!(
-            gvariant_string("Hi \"bot\"\\ok\nline\t2\u{0007}"),
-            "\"Hi \\\"bot\\\"\\\\ok\\nline\\t2\""
-        );
-        assert_eq!(gvariant_string(""), "\"\"");
-        assert_eq!(gvariant_string("--flag"), "\"--flag\"");
+    fn notification_text_removes_invalid_controls_before_truncating() {
+        assert_eq!(notification_text("a\0b\n\tc", 5), "ab\n\tc");
+        assert_eq!(notification_text("Привет мир", 6), "Привет…");
+        assert_eq!(notification_text("Привет", 6), "Привет");
     }
 
     #[test]
     fn escape_markup_preserves_plain_text() {
         assert_eq!(escape_markup("a < b & c > d"), "a &lt; b &amp; c &gt; d");
-    }
-
-    #[test]
-    fn truncate_chars_handles_utf8() {
-        assert_eq!(truncate_chars("Привет мир", 6), "Привет…");
-        assert_eq!(truncate_chars("Привет", 6), "Привет");
     }
 }

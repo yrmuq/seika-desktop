@@ -135,9 +135,16 @@ fn main() {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "{APP_NAME} {} — Native GPUI Linux client\n\nUsage:\n  seika-desktop [--window] [--check-media] [--version] [--help]",
+            "{APP_NAME} {} — Native GPUI Linux client\n\nUsage:\n  seika-desktop [--window] [--check-media] [--check-notifications] [--version] [--help]",
             env!("CARGO_PKG_VERSION")
         );
+        return;
+    }
+    if args.iter().any(|a| a == "--check-notifications") {
+        if let Err(error) = notifications::check() {
+            notifications::report_error(&error);
+            std::process::exit(1);
+        }
         return;
     }
     if args.iter().any(|a| a == "--check-media") {
