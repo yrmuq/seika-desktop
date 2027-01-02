@@ -6199,7 +6199,7 @@ dependencies = [
 
 [[package]]
 name = "seika-core"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "chrono",
  "futures-util",
@@ -6216,7 +6216,7 @@ dependencies = [
 
 [[package]]
 name = "seika-gui"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "chrono",
  "ego-tree",
@@ -6250,7 +6250,7 @@ dependencies = [
 
 [[package]]
 name = "seika-media"
-version = "1.2.1"
+version = "1.2.2"
 dependencies = [
  "ashpd 0.14.3",
  "base64 0.22.1",
